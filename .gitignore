@@ -1,0 +1,14 @@
+# Build output
+build/
+build-*/
+# The player's own game files, saves, mods and the built exe
+bin/
+game_data/
+# Local, game-derived files (the app icon)
+local/
+# Downloaded tools
+tools/dxc/
+__pycache__/
+# Shortcuts (they hold this PC's paths)
+*.lnk
+build_*/

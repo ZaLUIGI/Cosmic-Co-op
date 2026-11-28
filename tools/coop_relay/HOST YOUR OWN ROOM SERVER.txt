@@ -1,0 +1,76 @@
+HOST YOUR OWN ROOM SERVER
+=========================
+
+WHAT A ROOM SERVER IS
+A room server is a small program that introduces players to each other. It
+hands out room codes, shows the public session list, and passes game messages
+along when two players cannot reach each other directly. It never sends game
+files, saves or your copy of the game. Only the small live messages of a session.
+
+You need your own when the default server is far away (laggy) or down, or when
+a group of friends wants a server of its own.
+
+OPTION A: IN THE GAME (EASIEST, FREE)
+1. In the game, open Host Co-op or Join Co-op > Advanced, and turn on
+   "Run a room server on this PC".
+2. Windows asks whether to allow it through the firewall. Click Allow.
+3. The game tries to open UDP port 27016 on your router by itself. If friends
+   can't connect, forward it by hand (search "port forwarding" plus your
+   router's name). A mobile (4G/5G) connection, or any connection where
+   forwarding is not possible (CGNAT), can't run a room server. Use a Linux
+   server instead (Option B).
+4. Friends type "<your public IP>:27016" in their Room server box
+   (Advanced). Search "what is my IP" to find your public IP.
+5. The server runs while your game is open.
+
+OPTION A2: WITHOUT THE GAME (A PC THAT DOESN'T PLAY)
+1. Double-click "Start Room Server.bat" in this folder. A black window opens.
+   Leave it open. It is the server.
+2. Windows asks whether to allow it through the firewall. Click Allow.
+3. Make it reachable from the internet: in your router's settings, forward
+   UDP port 27016 to this PC. A mobile (4G/5G) connection, or any connection
+   where forwarding is not possible (CGNAT), can't run a room server. Use a
+   Linux server instead (Option B).
+4. The address to share is your public IP and the port, like
+   203.0.113.5:27016.
+5. The PC must stay on, with the window open, while people play.
+
+OPTION B: ON A LINUX SERVER (A VPS OR A FREE CLOUD SERVER)
+This suits Debian or Ubuntu. Oracle Cloud's free tier is one free option (it
+is not always available, so capacity is not guaranteed). Cheap VPS plans work too.
+1. Copy "coop_relay.cpp" and "setup_server.sh" from this folder to the server.
+2. On the server, run:  sudo sh setup_server.sh
+   It builds the program and installs it as a service that starts at boot.
+3. In your provider's firewall page (for example the Oracle "security list"),
+   allow incoming UDP port 27016. The script opens the server's own firewall,
+   but not the provider's.
+4. The address to share is the server's IP, or its name, followed by :27016.
+
+TELLING PLAYERS
+Every player has to point their game at the address, or they will use the
+default server. Each player does this once, in the game:
+1. Open the Host Co-op or Join Co-op page.
+2. Type your address in the "Room server" box, under the name, for example
+      your.address.here:27016
+   The game saves it. Host Co-op and Join Co-op now use your server.
+If you have a name address (a domain name), use that rather
+than a bare IP. Then you can move the server later and only the name changes.
+
+Several addresses separated by commas are tried in order, so the second one
+works as a backup server:
+      your.address.here:27016,backup.address.here:27016
+
+Fallback: the same setting is the relay_server line in settings.ini. Close the
+game, press Windows key + R, type %APPDATA%\Galaxy2Coop and press Enter, open
+settings.ini in Notepad, set the line, save, and start the game.
+
+CHECKING THAT IT WORKS
+The game's log (or the server window) prints a line when a room opens and when someone joins. Host
+a room yourself: you should see the line appear, and a room code in the game.
+If the game says "Can't reach room server", check the address, the firewall
+and the port forwarding.
+
+PRIVACY AND SAFETY
+The server sees the IP address of every player who uses it. Only run it for
+people you trust, or who are fine with you seeing that. Likewise, only use a
+server run by someone you trust. It cannot see your files or your game.

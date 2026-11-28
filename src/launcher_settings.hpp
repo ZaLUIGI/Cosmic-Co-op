@@ -1,0 +1,108 @@
+#pragma once
+
+// Launcher preferences, stored as key=value lines in %APPDATA%/Galaxy2Coop/settings.ini.
+
+#include "input_binds.hpp"
+#include "qol.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+
+namespace g2c {
+
+// Developer tools (F1 panel, Debug Warp): a -DG2C_DEV_TOOLS=ON build, or G2C_DEV=1 in the environment.
+inline bool devTools() {
+#ifdef G2C_DEV_TOOLS
+    static const bool on = true;
+#else
+    static const bool on = std::getenv("G2C_DEV") != nullptr;
+#endif
+    return on;
+}
+
+// The room server (tools/coop_relay; one or more, comma-separated) that hands out room codes and lists public sessions: the
+// build's G2C_DEFAULT_RELAY_SERVER (CMake), else one on this PC. "127.0.0.1:27016" was the only
+// default before a public one existed; settings files still holding it move to the build's when it
+// names a real one (the same value: nothing changes).
+#ifdef G2C_DEFAULT_RELAY_SERVER
+inline constexpr const char* kDefaultRelayServer = G2C_DEFAULT_RELAY_SERVER;
+#else
+inline constexpr const char* kDefaultRelayServer = "127.0.0.1:27016";
+#endif
+inline constexpr const char* kOldRelayServer = "127.0.0.1:27016";
+
+enum class WindowMode { Windowed = 0, Borderless = 1, Fullscreen = 2 };
+
+struct LauncherSettings {
+    static constexpr int kDefaultsVersion = 4;  // see load(): older files get the newer defaults once
+    bool checkUpdates = true;     // look for a newer release at startup
+    bool playIntro = true;        // play the title fly-in on startup
+    bool showLogo = true;         // show the Cosmic Co-op title logo (patched TitleLogo layout)
+    bool rememberMenu = true;     // reopen the main menu on the last selected item
+    WindowMode windowMode = WindowMode::Windowed;
+    bool smoothFrames = false;    // interpolated rendering up to the monitor's refresh rate
+    std::string gpuBackend = "auto";  // graphics API: "auto", "direct3d12" or "vulkan" (next start)
+    // Picture shape: "auto" fills the window, or "4:3", "16:9", "16:10", "21:9", "32:9".
+    // Switching between 4:3 and the wider shapes applies the next time the game starts.
+    std::string aspectRatio = "auto";
+    // Internal resolution: "auto" draws as many pixels as the picture takes in the window, or
+    // "1x" (the Wii's own 640x528) to "4x". Wider shapes widen it so pixels stay square.
+    std::string resolution = "auto";
+    bool gyroPointer = true;      // aim the pointer by turning a gamepad that has a gyroscope
+    bool tiltStickOverride = true;  // steer the Rolling Ball and Fluzzard with the stick instead of remote tilt
+    bool skipRideTutorials = true;  // skip the Rolling Ball and Fluzzard tutorials (they teach remote tilting)
+    int saveProfile = 1;            // saves/profile<N> next to the executable (see save_manager.hpp)
+    float gyroSensitivity = 1.0f; // gyro aiming speed (1 = about 35 degrees of turn per half screen)
+    float gyroDeadzone = 0.015f;  // turning slower than this (rad/s) is ignored, so a still hand holds the pointer
+    int lastMenuItem = 0;
+    // Host Co-op / Join Co-op: the name shown above this player, the address joined last, the
+    // port hosted on and the player limit when hosting.
+    std::string coopName;
+    std::string coopAddress;                       // a room code (or IP:Port)
+    std::string relayServer = kDefaultRelayServer;  // room codes: the relay/matchmaker (tools/coop_relay)
+    bool roomServerHere = false;                   // run a room server inside the game (UDP 27016)
+    std::string roomServers() const {              // this PC's own first
+        return roomServerHere && relayServer.rfind("127.0.0.1:27016", 0) != 0 ? "127.0.0.1:27016," + relayServer : relayServer;
+    }
+    bool coopDirectIp = false;                     // hosting: IP:Port only (LAN), no room code
+    bool coopPublic = false;                       // hosting with a room code: listed on everyone's Join page
+    int coopPort = 27015;
+    int coopMaxPlayers = 4;
+    // When hosting: Shared Campaign (everyone follows the host's stage) or Free Roam, and stars
+    // shared (anyone's star is everyone's) or a race.
+    bool coopSharedCampaign = true;  // (either way nobody is pulled along: Shared Campaign only starts a guest in the host's stage)
+    bool coopSharedStars = true;
+    int coopInteraction = 1;  // players touching: 0 Off, 1 Co-op (head bounce), 2 PvP
+    // The save profile played last (save_profiles.hpp), for Play Solo and Host Co-op; the game
+    // boots on it. "" none yet.
+    std::string lastProfile;
+    // Play Solo goes to the game's own file select (its three files, saves/profile<N>) instead of
+    // the save profiles.
+    bool classicFileSelect = false;
+    bool debugPanel = false;      // F1: the developer panel (log, milestones, renderer)
+    InputBinds binds;             // keyboard and gamepad controls
+    std::array<int, kQolCount> qol = defaultQol();  // Settings > Gameplay (see runtime/qol.hpp)
+
+    static std::array<int, kQolCount> defaultQol() {
+        std::array<int, kQolCount> v{};
+        for (int i = 0; i < kQolCount; i++) v[i] = kQolTable[i].def;
+        return v;
+    }
+
+    static std::filesystem::path defaultPath();
+    bool load(const std::filesystem::path& path);
+    bool save(const std::filesystem::path& path) const;
+};
+
+const char* windowModeName(WindowMode m);
+// Width / height for an aspect ratio setting, or 0 for "auto" (the window's own shape).
+float aspectRatioValue(const std::string& setting);
+std::string nextAspectRatio(const std::string& setting);
+std::string aspectRatioLabel(const std::string& setting);
+// Scale of the Wii's 640x528 for a resolution setting, or 0 for "auto".
+float resolutionValue(const std::string& setting);
+std::string nextResolution(const std::string& setting);
+std::string resolutionLabel(const std::string& setting);
+
+}  // namespace g2c

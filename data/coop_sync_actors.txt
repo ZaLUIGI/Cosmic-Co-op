@@ -1,0 +1,136 @@
+# Online co-op: placed actors shared by everyone in a stage (runtime/coop_world.cpp). One a line,
+# by its name in the stage's placement files, under its section; '#' starts a comment. When one
+# is defeated or taken (its dead flag goes up), it goes for every player in that stage, and a
+# player who arrives later finds it gone. Bosses aren't here (data/coop_sync_bosses.txt).
+
+[items]
+# taken: gone for everyone (the coin, purple coin and life counters are shared on their own)
+Coin
+PurpleCoin
+TicoCoin
+BenefitItemOneUp
+BenefitItemLifeUp
+BenefitItemInvincible
+KinokoOneUp
+KinokoLifeUp
+# broken or taken: gone for everyone (a cage's content goes to whoever broke it); crackable
+# chests: opened for everyone (coop_world.cpp, TreasureBoxCracked::makeOpen)
+CrystalCageS
+CrystalCageM
+CrystalCageL
+KeySwitch
+TreasureBoxCracked
+TreasureBoxCrackedAirBubble
+TreasureBoxCrackedBlueChip
+TreasureBoxCrackedCoin
+TreasureBoxCrackedEmpty
+TreasureBoxCrackedKinokoLifeUp
+TreasureBoxCrackedKinokoOneUp
+TreasureBoxCrackedPowerStar
+TreasureBoxCrackedYellowChip
+
+[chips]
+# star chips: one got counts for everyone's group (five make the star)
+YellowChip
+
+[silver stars]
+# the Silver Stars' holder (CollectTico): each one rescued is rescued for everyone
+CollectTico
+
+[enemies]
+# defeated for everyone; one that comes back (respawns) comes back for everyone
+Kuribo
+KuriboMini
+Patakuri
+Karon
+Teresa
+Jugem
+Gesso
+Takobo
+Unizo
+Dossun
+Wanwan
+Kiraira
+Hanachan
+Meramera
+Mogucchi
+Pukupuku
+Petari
+Kameck
+KameckKuriboMini
+KameckMeramera
+CocoNutBall
+NokonokoLand
+BombHei
+Bikubiku
+Poihana
+Karikari
+Mogu
+PackunPetit
+KoteBug
+Kabokuri
+Metbo
+Menbo
+TakoHei
+Kanina
+KaninaRed
+WanwanSearch
+TeresaAtomic
+TeresaWater
+HammerHeadPackun
+HammerHeadPackunSpike
+StringSpider
+JumpSpider
+BasaBasa
+MechanicKoopaMini
+Birikyu
+BigBirikyu
+Chorobon
+KuriboChief
+Jellyfish
+JellyfishElectric
+StinkBugSmall
+StinkBugParent
+BegomanBaby
+JumpBeamer
+BombBird
+SamboHead
+UnizoLand
+Snakehead
+SnakeheadSmall
+DossunBig
+HammerBros
+BoomerangBros
+Battan
+PatakuriBig
+HanachanBig
+NokonokoLandBig
+
+[projectiles]
+# launchers: their shots (the actors each makes) fire as the host's do and fly where the host's
+# do; any player can stop one. Moving enemies ([enemies]) go where the host's do too.
+HomingKiller
+MagnumKiller
+Torpedo
+BombHeiLauncher
+# (fixed sets made as the stage loads: Spiky/Spring Topmen, Bullet Bill shooters, rolling Chomps;
+# a spawner that makes its actors mid-stage isn't shared, each player's runs on its own)
+BegomanLauncher
+TogeBegomanLauncher
+BegomanBabyLauncher
+KillerShooter
+GliderShooter
+WanwanRolling
+WanwanRollingMini
+WanwanRollingGold
+
+[thrown]
+# actors another throws from a placed set (Lakitu's Spinies): they appear as the stage's lead's
+# do (the player who runs its bosses), and fly where the driver's do; Lakitu himself is an
+# [enemies] one (his init is caught on its own: Jugem::init)
+Togezo
+
+[fed]
+# Gourmet Lumas (the hungry Luma that becomes a planet): star bits fed by anyone count on one
+# meter for everyone
+TicoFatStarPiece

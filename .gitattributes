@@ -1,0 +1,2 @@
+# Shell scripts run on Linux servers too: keep them LF on every checkout
+*.sh text eol=lf

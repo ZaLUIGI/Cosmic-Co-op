@@ -1,0 +1,162 @@
+# Online co-op: bosses run by the host (runtime/coop_world.cpp). One boss a line:
+#   <placement name> states=<its state objects (NerveExecutors)> actors=<its sub-actors with spines>
+#                    parts=<its part actors (dead flags)> hitparts=<actors that take hits for it>
+#                    sync=<field>:<bytes>,... hp=<field>:<bytes>,... code=<first>-<end of its code>
+#                    demos=<its nerves that play a scene> scenes=<states whose nerve is checked too>
+#                    calls=<functions in which it is hit other than by a message> hits=local
+# Objects are paths from the boss actor, in hex: "A0" is the pointer at boss+0xA0, "9C>18" the
+# pointer at (that pointer)+0x18, "D0>18*6" six pointers in an array there. A field is a path, then
+# its offset ("9C>18>20:4": 4 bytes at +0x20 of the object at 9C>18; "120:4": at boss+0x120).
+# The host sends the boss's nerves (its own, its states', its actors') and its parts' dead flags when
+# they change; its position, rotation and sync= fields 20 times a second. The others' boss changes
+# nerve only as the host's does, except while its top nerve (or a scenes= state's) is in demos=: then
+# each player plays the scene out, and follows again after it. Each player's boss goes into its
+# scenes on its own (the host's scene nerves aren't applied), so demos= lists only scenes and the
+# waits before a fight, never a damage nerve (a hit there would stay that player's own).
+# A guest's hit on it goes to the host:
+#   - hits=local: decided by the guest's own game (its own fireball, rock, Spiny, coconut, its own
+#     position), inside the boss's (or a hitparts=/actors= actor's) receiveMessage or a calls=
+#     function. What it asked for goes to the host: the nerves it was refused there, its hp=
+#     counters' changes, the parts it killed. The host applies them if its boss still had the
+#     nerves the guest's had.
+#   - Scenes a hit starts on the host (a power-up, its defeat) reach the others through follow=:
+#     those of its scenes a guest's boss is taken into by the host's (never its intro: a host whose
+#     boss started over would pull the guest's back into it). A guest's own hit that asks for a scene
+#     waits for the host's too (and the scene is followed from then on).
+#   - otherwise: the message (spin, trample, ground pound, Star Bit) is replayed by the host
+#     (MR::getPlayerPos, asked by the boss's code between code= addresses, gives the hitter's
+#     position).
+# Fight starts (for tests): most bosses wait for their SW_A (G2C_WORLD_TEST "bossswitch" turns it on).
+
+# Peewee Piranha (Sky Station, IslandFleetGalaxy:1): states DemoBattleStart, Battle1st, DemoPowerUp,
+# Battle2nd, DemoDeath; parts its shells (left, right, hip, center); +0x90 its front. Tested in play.
+DinoPackunBaby states=A0,A4,A8,AC,B0 parts=B4,B8,BC,C0 sync=90:12 code=800B7800-800BC000 demos=807D134C,807D1354,807D135C follow=807D1354,807D135C
+
+# Gobblegut (Bowser Jr.'s Fiery Flotilla VsKoopaJrLv1Galaxy:1, :2 starts on its planet; Battle Belt
+# MagicGalaxy:1 as BellyDragonLv2). Starts on switch 10 (a SwitchArea over the planet). Hurt through
+# its six bumps (anonymous LiveActors at [[+0xD0]+0x18][i], sensor Body): a spin breaks a bump (its
+# nerve 0F6C) and the bump passes the hit to the dragon (sender type 0x39), whose battle state
+# (+0xDC / +0xE0) ends (0F1C) on the third. Its health is its bumps' nerves, so they are followed.
+# Front +0x94. Known gap: a bump broken on the other side is broken (nerve) but not hidden.
+BellyDragon states=DC,E0 actors=D0>18*6 hits=local sync=94:12 code=8008E8A0-80097F50 demos=807D0EB8,807D0EC0,807D0EC8 follow=807D0EC0,807D0EC8
+BellyDragonLv2 states=DC,E0 actors=D0>18*6 hits=local sync=94:12 code=8008E8A0-80097F50 demos=807D0EB8,807D0EC0,807D0EC8 follow=807D0EC0,807D0EC8
+
+# Digga-Leg (Spin-Dig DigMineGalaxy:1, :3 starts on its planet). In its opening (1C50) from load: it
+# starts when it comes into view. Hurt by the drill (message 0x10 from ItemDrill) on Body in Wait /
+# Walk (WalkChance after the first): hit count +0x90 (3), nerve Damage 1C48 / DemoExplosion 1C54.
+# States: Bullet C4, ChangeSide C8, Damage CC, Jump D0, Walk D4, WalkChance D8; +0xBC..C3 its choices.
+TwoLegs states=C4,C8,CC,D0,D4,D8 hits=local hp=90:4 sync=90:4,BC:8 code=80102CA0-8010A3D0 demos=807D1C50,807D1C54 follow=807D1C54
+
+# Rollodillo (Boulder Bowl GoroRockGalaxy:1). Waits (14AC, model hidden) for switch 1005 (global; a
+# SwitchArea on the planet's -x side), then its opening. Hurt by Rock Mario (message 0x11 from his
+# Attack sensor) on Body (its rear): nerve 14C0 / 14C4, which take its health +0xB0 (4). Its helpers
+# before the class (getPlayerPos at 800C53F4) are part of its code. Front +0x94.
+KingTossin hits=local sync=94:12,B0:4 code=800C53D0-800C8980 demos=807D14AC,807D14B0,807D14B4,807D14B8 follow=807D14B4,807D14B8
+
+# Glamdozer (Flipsville OmoteuLandGalaxy:1). Waits (0F78) for switch 1005 (global; a SwitchArea over
+# the disc's top side), then sleeps (0F7C); the first ground pound (message 3, from the other side of
+# the disc: gravity opposite its own) takes its health +0x108 (4) and starts its opening (0FA8).
+# Kept states: Sleep 9C, Shot A0, Dash A4. +0xE8 an up vector (+0xAC is worked out each frame).
+BossBussun states=9C,A0,A4 hits=local hp=108:4 sync=E8:12,108:4 code=80097F50-8009D310 demos=807D0F78,807D0FA8,807D0FAC follow=807D0FAC
+
+# Squizzard (Slipsand QuicksandGalaxy:3, or :1 from far away). Appears on switch 100 (a SwitchArea at
+# the pit). Hurt only by Fire Mario's fireballs (message 0xB) in its open mouth, from in front: its
+# battle state (+0x90 / +0x94 / +0x98) goes to Damage, whose sub-state ([state]+0x10) counts the
+# fireballs in the Mouth (+0x10 of it; 4 end the phase). Its two SandyMini (+0xBC, +0xC0) are hurt by
+# fireballs too (their nerve 1B80, down 1B84) and gate its last phase, so they are followed. Pose:
+# quaternions +0xCC, +0xDC.
+Sandy states=90,94,98 actors=BC,C0 hits=local hp=90>10>10:4,94>10>10:4,98>10>10:4 sync=CC:16,DC:16 code=800FAC80-80102CA0 demos=807D1B20,807D1B24,807D1B28 follow=807D1B24,807D1B28
+
+# King Lakitu (Yoshi Star YosshiHomeGalaxy:2 only). Waits (1030) for switch 5 (a SwitchArea), then its
+# opening. Hurt by what Yoshi spits (message 8: a Spiny) or a shell (7) on Body / Bottom: health
+# +0x134 (3), nerve Damage 1054 / ending 106C. States: Move A0, ThrowOne A4, ThrowTwo A8, ThrowAll AC,
+# Dash B0, Sleep B4. Front +0x128.
+BossJugem states=A0,A4,A8,AC,B0,B4 hits=local hp=134:4,138:4 sync=128:12,134:8 code=8009D310-800A31D0 demos=807D1030,807D1034,807D106C,807D1070 follow=807D106C,807D1070
+
+# Sorbetti (Freezy Flake WhiteSnowGalaxy:2). Appears on switch 0 (a SwitchArea round its planet). Hurt
+# by a spin (1, or the Co-Star's 0x13) on its Nose while in 1D24: health +0x120 (3), hits +0x13C,
+# nerve 1D28 / 1D3C. Pose: quaternion +0xC4, front +0xE4.
+Yukkina hits=local hp=120:4,13C:4 sync=C4:16,E4:12,120:4,13C:4 code=8010A3D0-8010BE80 demos=807D1D18,807D1D1C,807D1D20,807D1D40,807D1D44,807D1D48 follow=807D1D40,807D1D44,807D1D48
+
+# Whomp King (Whomp's Dusty Domain LongForCastleGalaxy:1). Hidden and waiting (0E68) for switch 38
+# (from 35, then 37 and a timer: the fall under the fortress; "bossswitch" turns 38 on). Hurt by a
+# ground pound (message 4) on its back's weak spot, through its collision actors: hits +0x1A8 (3),
+# nerve Damage 0EA4 / 0EA8, then its down scene 0EAC. Front +0x19C.
+BattanKing hits=local hp=1A8:4,1CC:1 sync=19C:12,1A8:4 code=8008A400-8008E8A0 demos=807D0E68,807D0E6C,807D0EAC follow=807D0EAC
+
+# Prince Pikante (Shiverburn KachikochiLavaGalaxy:1). Patrols (2D78..2D84) until switch 1 (a
+# SwitchArea over the ice planet), then its opening (2D8C). Hurt by its own coconut hit back at it
+# (message 0x61 from a CocoNutBall, +0xD4) on any sensor: health +0xB0 (3), nerve 2DCC / 2DD0, then
+# its down scene (2DD4, 2DD8).
+OtaRockTank hits=local hp=B0:4 sync=B0:4 code=801DD430-801E1D20 demos=807D2D78,807D2D7C,807D2D80,807D2D84,807D2D8C,807D2DD4,807D2DD8 follow=807D2DD4,807D2DD8
+
+# Megahammer (Bowser Jr.'s Fearsome Fleet KoopaJrLv2Galaxy:1, :2 starts by it). Appears on switch 10
+# (a SwitchArea at its arrival point). Hurt by its own Bullet Bills (message 0x64, Yoshi spits them)
+# on its four weak points: their pods (NerveExecutors +0x90..+0x9C: 17E8 intact, 17EC, 17F0, 17F4
+# broken) and its phase states (D8, DC, E0) change. Its pods' code is after the class.
+KoopaJrRobot states=D8,DC,E0,90,94,98,9C hits=local code=800DA9D0-800E2AF0 demos=807D16CC,807D16D0,807D16D4 follow=807D16D0,807D16D4
+
+# Boomsday Machine (Bowser Jr.'s Boom Bunker VsKoopaJrLv3Galaxy:1). Starts on switch 10 (a SwitchArea
+# over the arena). Hurt by a ground pound (message 4) on its capsule (a part actor, +0xB0, which
+# passes it on): PhaseBattle (+0xC0) goes to Damage (1604), whose state ([+0xC0]+0x1C) takes its
+# health ([+0xC0]+0x20, 3). Its power-up scene (1608) is in PhaseBattle, its down scene (1694, 1698)
+# in the Damage state. That state is a scene only while it runs (livescenes=): done, it keeps its
+# last nerve, and a guest whose own damage played out there took no more of the host's nerves.
+KoopaJrCastle states=BC,C0,C0>1C hitparts=A8,AC,B0 hits=local scenes=C0 livescenes=C0>1C code=800CC560-800DA9D0 demos=807D1540,807D1608,807D1694,807D1698 follow=807D1608,807D1694,807D1698
+
+# Bouldergeist (Boss Blitz KingOfKingsGalaxy:1, its fourth boss). No spine of its own: its sequencer
+# (+0x9C: WaitStart 1A20, OpeningDemo 1A24, BattleLv1 1A28, PowerUpDemo 1A2C, BattleLv2 1A30, DownDemo
+# 1A34) runs its battles ([+0x9C]+0x18, +0x1C), whose body health is +0x20 / +0x28. Starts on switch
+# 50 (a SwitchArea at its planet). Hurt only by explosions (message 0x64, a Bomb Boo) on its body
+# sensors, then its Core. Its arms (+0x94, +0x98) have nerves and health (+0xCC) of their own, and come
+# back (they don't die). Pose: quaternion +0xB8, front +0xC8.
+Polta states=9C,9C>18,9C>1C actors=94,98 hits=local hp=9C>18>20:4,9C>1C>28:4,94>CC:4,98>CC:4 sync=B8:16,C8:12,9C>18>20:4,9C>1C>28:4 code=800F2620-800FAC80 demos=807D1A24,807D1A2C,807D1A34 follow=807D1A2C,807D1A34
+
+# Bugaboom (Puzzle Plank HomeCenterGalaxy:1; star 3 is played with scenario 1's layers). Asleep until
+# switch 1004 (global), then starts on switch 0 (a SwitchArea over its planet). No spine of its own:
+# its sequencer (+0xD4: WaitStart 1170, OpeningDemo 1174, Ground 1178, FlyDemo 117C, FlyLow 1180,
+# AngryDemo 1184, FlyHigh 1188, FinishDemo 118C, End 1190) runs its actions (Ground [+0xD4]+0x14,
+# FlyLow +0x1C, FlyHigh +0x24). Hurt by a ground pound (message 4) on BodyHipDrop. Pose: quaternion
+# +0xE0, front +0xF0.
+BossStinkBug states=D4,D4>14,D4>1C,D4>24 hits=local sync=E0:16,F0:12 code=800A31D0-800AAF50 demos=807D1174,807D117C,807D1184,807D118C follow=807D117C,807D1184,807D118C
+
+# King Kaliente (Boss Blitz KingOfKingsGalaxy:1, its second boss). Waits (19A8) for switch 10 (a
+# SwitchArea over the ring platform), then its appear scene. Hurt by its own coconut hit back at it
+# (message 0x61, sender type 0x1B) on Body, once the rally is long enough: hits +0xEC (3), nerve
+# Damage 19C4 / PowerUp 19C8 / Down 19CC, then its down scene 19D0.
+OtaKing hits=local hp=EC:4 sync=EC:8 code=800ED900-800F1400 demos=807D19A8,807D19AC,807D19D0,807D19E8 follow=807D19D0
+
+# Bowser (Bowser's Lava Lair VsKoopaLv1Galaxy:1 "Koopa", Gravity Gauntlet VsKoopaGravityGalaxy:1
+# "KoopaLv2", Galaxy Generator VsKoopaLv3Galaxy:1 "KoopaLv3", whose last phase is the final battle).
+# Starts on switch 1000 / 1001 (the KoopaSealField gate). His actor's nerve stays 1520: his level
+# sequence (+0x90) runs his scenes (DemoOpening, DemoPowerUp, DemoDown; Lv3 LastBattleStart and its
+# end) and his battle states ([+0x90]+0x10, +0x14; Lv3 +0x1C the last battle), each with sub-states
+# (+0x10 start, +0x14 fire, +0x18 quake, +0x1C meteor, +0x20 damage; the last battle's +0x10 chase
+# with its own +0x10 / +0x14, +0x14 damage, +0x18 attack, +0x1C rush). Hurt only by the rocks the
+# player knocks back at him (message 0xC9 from AttackRock) on any sensor but his shell: health
+# [battle]+0x38 (2), nerve 180C; the last battle counts its hits at +0x24. Pose: quaternion +0xDC.
+Koopa states=90,90>10,90>14,90>10>10,90>10>14,90>10>18,90>10>1C,90>10>20,90>14>10,90>14>14,90>14>18,90>14>1C,90>14>20 hits=local hp=90>10>38:4,90>14>38:4,90>10>20>18:1,90>14>20>18:1 sync=DC:16,90>10>38:4,90>14>38:4 scenes=90 code=800C8980-800CC560 demos=807D1958,807D1960,807D1968 follow=807D1960,807D1968
+KoopaLv2 states=90,90>10,90>14,90>10>10,90>10>14,90>10>18,90>10>1C,90>10>20,90>14>10,90>14>14,90>14>18,90>14>1C,90>14>20 hits=local hp=90>10>38:4,90>14>38:4,90>10>20>18:1,90>14>20>18:1 sync=DC:16,90>10>38:4,90>14>38:4 scenes=90 code=800C8980-800CC560 demos=807D1970,807D1978,807D1980 follow=807D1978,807D1980
+KoopaLv3 states=90,90>10,90>14,90>1C,90>10>10,90>10>14,90>10>18,90>10>1C,90>10>20,90>14>10,90>14>14,90>14>18,90>14>1C,90>14>20,90>1C>10,90>1C>14,90>1C>18,90>1C>1C,90>1C>10>10,90>1C>10>14 hits=local hp=90>10>38:4,90>14>38:4,90>1C>24:4,90>10>20>18:1,90>14>20>18:1 sync=DC:16,90>10>38:4,90>14>38:4,90>1C>24:4 scenes=90 code=800C8980-800CC560 demos=807D1988,807D1990,807D1998,807D19A0 follow=807D1990,807D1998,807D19A0
+
+# Major Burrows (Boss Blitz KingOfKingsGalaxy:1, its third boss). Starts on switch 1 (a SwitchArea
+# over his planet), then 30 frames. No spine of his own: his states are actors in an array (+0xD4:
+# Wait, DemoOpening, Lv1, DemoAppear, Lv2, DemoAngry, Lv3, DemoDown), the running one picked by +0xD0
+# (active=); each player's game moves on to the next itself. A ground pound is noticed by polling
+# (catchHipDrop: 800C1090 Lv1, 800C2FF0 Lv2 and Lv3, this = the state), not by a message; then a
+# spin on him while he's down (SpinOut 1440 / KnockDown 147C). Pose: his base matrix +0x90.
+Dodoryu actors=D4,D8,DC,E0,E4,E8,EC,F0 active=D0:D4 hits=local sync=90:48 code=800BB600-800C55B0 calls=800C1090,800C2FF0 demos=807D13E8,807D13EC,807D13F0,807D13F4,807D13F8,807D13FC,807D1400,807D1404,807D1408,807D140C,807D1410,807D1414,807D1418 follow=807D1404,807D1408,807D140C,807D1410,807D1414,807D1418
+
+# Dino Piranha and Fiery Dino Piranha (Boss Blitz KingOfKingsGalaxy:1, its first and last: DinoPackunVs1
+# in DinoPackunLv1Zone, which starts as a player arrives; DinoPackunVs2 in DinoPackunZone, on switch 0, a
+# SwitchArea round its planet). No spine of their own: a sequencer (+0xB4: WaitStart, OpeningDemo,
+# BattleEgg, CryDemo, BattleLv1, AngryDemo, BattleLv2, BattleLv3, DownDemo) runs their battles ([+0xB4]
+# +0x14, +0x18, +0x1C), each with a damage state (+0x14 of it) whose damage plays as a scene (from
+# TryPulledDemo 12C4). Hurt only by a spin on the tail ball (an actor, +0x94: sensor body; Fiery's
+# refuses it while burning, +0x129), which knocks it out (its nerve Shoot 11EC) and sends the battle
+# to Damage; four hits (egg, Lv1, Lv2, Lv3). Their damage states count as scenes only while they run
+# (livescenes=: a finished one keeps its last nerve). Pose: quaternion +0xC0, front +0xEC.
+DinoPackunVs1 states=B4,B4>14,B4>18,B4>1C,B4>14>14,B4>18>14,B4>1C>14 actors=94 hits=local sync=C0:16,EC:12 livescenes=B4>14>14,B4>18>14,B4>1C>14 code=800AAF50-800B7880 demos=807D12F8,807D12FC,807D1304,807D130C,807D1318,807D12C4,807D12C8,807D12CC,807D12D0,807D12D4 follow=807D1304,807D130C,807D1318,807D12C4,807D12C8,807D12CC,807D12D0,807D12D4
+DinoPackunVs2 states=B4,B4>14,B4>18,B4>14>14,B4>18>14,B4>14>1C,B4>18>24 actors=94 hits=local sync=C0:16,EC:12,94>129:1 livescenes=B4>14>14,B4>18>14 code=800AAF50-800B7880 demos=807D1320,807D1324,807D132C,807D1334,807D1340,807D12C4,807D12C8,807D12CC,807D12D0,807D12D4 follow=807D132C,807D1334,807D1340,807D12C4,807D12C8,807D12CC,807D12D0,807D12D4
+
+# Not on yet: none.

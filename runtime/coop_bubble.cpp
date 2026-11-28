@@ -1,0 +1,370 @@
+// Online co-op: the bubble (as in Super Mario 3D World). A player who would die while a teammate in
+// the same stage is still up doesn't: they lose a life and float in a bubble, which they steer
+// (the stick, along the ground as the camera sees it; A rises, B sinks). A teammate's touch pops
+// it (either player's game finds the touch): they come out there, safe for two seconds. A bubble
+// far from every teammate is taken to the nearest. With no teammate up (all in bubbles, or the
+// last one died for good) the bubble's player dies for good too, and everyone in the stage starts
+// it again.
+//   - The death, caught where it starts: health reaching 0 (fn_803CA210 then fn_803D9740, from the
+//     damage that takes the last point or MarioActor::decLife) and MarioActor::forceKill (death
+//     areas, drowning: MR::forceKillPlayer and the like). Both skipped, health back to 3.
+//   - And the game over itself, for the deaths that never pass there: a black hole, sinking in sand
+//     or poison, freezing, a crush's game over (set for 60 frames later, +0x54C / +0x550): Mario's
+//     game-over nerves, set by forceGameOver*, forceGameOverAbyss, forceGameOverNonStop and his own
+//     message handling, are turned into his Wait nerve. The game-over scene (MarioAbyssDamage's,
+//     after a forceKill already caught) is skipped too, in case.
+//   - A death caught also clears a game over waiting to happen (+0x54C / +0x550) and the crush
+//     counter (+0x6BC, which keeps him flat), and a game over in the two safe seconds after a pop is
+//     nothing (a crush's, popped before its 60 frames, was a second bubble and a second life)
+//   - In the bubble, Mario is hidden as a scene hides him (MR::hidePlayer: no model, no touching,
+//     MR::offPlayerControl) and put where the bubble is each frame (MR::setPlayerPos), so the
+//     camera follows it. The bubble itself is drawn over the game (coop_panel.cpp: a bubble with
+//     the character's head in it), for this player and the others (PlayerState's kCoopBubble).
+#include "characters.hpp"
+#include "coop_net.hpp"
+#include "machine.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace g2c {
+
+namespace {
+constexpr u32 kActorPos = 0x14, kActorGravity = 0x44;
+constexpr u32 kMarioLife = 0x6B0;    // MarioActor: health (MR::getPlayerLife)
+constexpr u32 kMarioDeathCount = 0x6B4;  // MarioActor: frames to a death under way (0: none; decLife sets it)
+constexpr u32 kMarioCenter = 0x5F4;  // MarioActor: its centre (MR::getPlayerCenterPos)
+constexpr u32 kMarioLaterNerve = 0x54C, kMarioLaterSteps = 0x550;  // MarioActor: a nerve set that many frames later (u16)
+constexpr u32 kMarioPress = 0x6BC;    // MarioActor: frames left flattened (a crush sets 1000)
+constexpr u32 kBubbleAt = 0x80002E60;  // free low memory: where Mario is put (MR::setPlayerPos's argument)
+constexpr u32 kBubbleAnim = 0x80002E6C;  // ... and the name of his pose in the bubble (up to 0x80002E80)
+constexpr const char* kBubblePose = "WaterBulletWait";  // Mario's own pose inside a water cannon's bubble (WaterPressureBullet)
+constexpr float kRise = kCoopBubbleRise;  // a player's middle above their feet (where a bubble reaches them)
+constexpr float kFloat = 120.0f;  // a bubble's centre above the feet of the player in it (Mario's water bubble is ~105 round; times the character's bubble size)
+constexpr float kPopReach = 190.0f;    // a teammate's centre this close to it pops it
+constexpr float kTooFar = 2500.0f;     // farther than this from every teammate: taken to the nearest
+constexpr float kSpeed = 11.0f;        // steering, a frame
+// MarioActor's nerves (static objects): Wait, its usual one, and its game overs (GameOver, Abyss,
+// Abyss2, Fire, BlackHole, NonStop and the two after; TimeWait, 0x807D4E58, only leads to one)
+constexpr u32 kMarioNrvWait = 0x807D4E34, kMarioNrvGameOverFirst = 0x807D4E38, kMarioNrvGameOverLast = 0x807D4E54;
+
+struct V3 {
+    float x = 0, y = 0, z = 0;
+};
+V3 operator+(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+V3 operator*(V3 a, float k) { return {a.x * k, a.y * k, a.z * k}; }
+float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+float len(V3 a) { return std::sqrt(dot(a, a)); }
+V3 norm(V3 a, V3 fallback) {
+    const float l = len(a);
+    return l > 1e-4f ? a * (1.0f / l) : fallback;
+}
+
+// A teammate in this stage, as their newest state has them.
+struct Mate {
+    u8 id = 0;
+    std::string name;
+    V3 pos, up;
+    bool bubble = false;
+};
+}  // namespace
+
+struct CoopBubbleState {
+    bool active = false;  // this player is in a bubble
+    bool enter = false;   // a death was just caught: into the bubble this frame
+    bool skipDead = false;  // fn_803CA210 skipped: skip the fn_803D9740 after it too
+    bool dying = false;   // dying for good (no one left to pop it): the game's own death runs
+    int grace = 0;        // frames safe after coming out
+    int noOne = 0;        // frames with no teammate up
+    int age = 0;          // frames in the bubble (it rises a moment before it can be popped)
+    u32 idle = 0, frame = 0;
+    int lastHealth = -1;  // testing: health as last logged ([health] lines with G2C_COOP_LOG)
+    u32 mario = 0;        // this player's MarioActor (as the frame pass last had it; 0: none yet)
+    V3 pos, up{0, 1, 0};
+    u32 popSent[kCoopMaxPlayers] = {};
+    std::string galaxy;
+    s32 scenario = 0;
+    std::vector<Mate> mates;
+};
+
+void Machine::installCoopBubble() {
+    mCoopBubble = std::make_shared<CoopBubbleState>();
+    auto b = mCoopBubble;
+    static const bool trace = std::getenv("G2C_COOP_LOG") != nullptr;
+    // a teammate up in this stage (as last seen)
+    auto canBubble = [this, b] {
+        if (!coopNet || !coopNet->active() || b->galaxy.empty() || b->galaxy == "FileSelect") return false;
+        return std::any_of(b->mates.begin(), b->mates.end(), [](const Mate& m) { return !m.bubble; });
+    };
+    // a death caught: into a bubble, unless no one could pop it (or it's the bubble's own end); the
+    // caller skips or changes what it was going to do. `mario`: the MarioActor (0: r3 is)
+    auto caught = [this, b, canBubble](CpuContext& c, const char* how, u32 mario = 0) {
+        if (!mario) mario = c.gpr[3];
+        if (b->dying) return false;
+        if (!b->active && b->grace <= 0 && !canBubble()) {
+            // dying for good (no teammate up): teammates in bubbles start the stage again with it
+            b->dying = true;
+            if (std::any_of(b->mates.begin(), b->mates.end(), [](const Mate& m) { return m.bubble; })) {
+                coopWorldSend(kWorldBubbleRestartKind, 0);
+                if (trace) log(std::string("[bubble] died for good (") + how + ") with teammates in bubbles: everyone starts again");
+            }
+            return false;
+        }
+        if (!b->active && !b->enter) {
+            b->enter = true;
+            if (trace) {
+                const FuncSym* by = mSyms.containing(c.lr);
+                char m[160];
+                std::snprintf(m, sizeof m, "[bubble] a death caught (%s, from %s, health %d): into a bubble", how, by ? by->name.c_str() : "?",
+                              mMem->isMapped(mario + kMarioLife, 4) ? static_cast<int>(mMem->read32(mario + kMarioLife)) : -1);
+                log(m);
+            }
+        }
+        // health back, no death counting down, no game over waiting to happen, not flattened
+        if (mMem->isMapped(mario + kMarioPress, 4)) {
+            mMem->write32(mario + kMarioLife, 3), mMem->write32(mario + kMarioDeathCount, 0);
+            mMem->write32(mario + kMarioLaterNerve, 0), mMem->write16(mario + kMarioLaterSteps, 0), mMem->write32(mario + kMarioPress, 0);
+        }
+        return true;
+    };
+    // fn_803CA210 takes one health point (MarioActor +0x6B0, if above 0), on every hit
+    // (MarioActor::decLife, fn_803C34F0): only the last point's is a death. Each hit was taken for
+    // one before, so the first hit at full health put a player in a bubble
+    hook("fn_803CA210", [this, b, caught](CpuContext& c) {
+        if (mMem->isMapped(c.gpr[3] + kMarioLife, 4) && static_cast<s32>(mMem->read32(c.gpr[3] + kMarioLife)) > 1) return false;
+        if (!caught(c, "health")) return false;
+        b->skipDead = true;
+        c.pc = c.lr;
+        return true;
+    });
+    hook("fn_803D9740", [b](CpuContext& c) {
+        if (!b->skipDead) return false;
+        b->skipDead = false;
+        c.pc = c.lr;
+        return true;
+    });
+    hook("forceKill__10MarioActorFUl", [caught](CpuContext& c) {
+        if (!caught(c, "instant")) return false;
+        c.pc = c.lr;
+        return true;
+    });
+    // the game over itself: this player's MarioActor into a game-over nerve. It goes to its Wait
+    // nerve instead (skipping the call would leave it in TimeWait, which leads to one, for good)
+    hook("setNerve__9LiveActorFPC5Nerve", [b, caught](CpuContext& c) {
+        if (!b->mario || c.gpr[3] != b->mario || c.gpr[4] < kMarioNrvGameOverFirst || c.gpr[4] > kMarioNrvGameOverLast) return false;
+        // (in the safe seconds after a pop: nothing, as damage is then)
+        if ((!b->active && b->grace > 0) || caught(c, "game over")) c.gpr[4] = kMarioNrvWait;
+        return false;
+    });
+    // the game-over scene (MarioAbyssDamage's, after a forceKill already caught: in case)
+    hook("requestStartGameOverDemo__2MRFv", [b, caught](CpuContext& c) {
+        if (!b->mario || !caught(c, "a fall", b->mario)) return false;
+        c.pc = c.lr;
+        return true;
+    });
+    // in the bubble and just out of it: no damage
+    for (const char* fn : {"fn_803C34F0", "decLife__10MarioActorFUs"})
+        hook(fn, [b](CpuContext& c) {
+            if (!b->active && b->grace <= 0) return false;
+            c.pc = c.lr;
+            return true;
+        });
+    // G2C_COOP_LOG=1 (testing): the lives count as the game reads it, when it changes
+    if (trace)
+        hookAfter("getPlayerLeft__16GameDataFunctionFv", [this](CpuContext& c) {
+            static s32 last = -1000;
+            if (static_cast<s32>(c.gpr[3]) != last) last = static_cast<s32>(c.gpr[3]), log("[bubble] lives: " + std::to_string(last));
+        });
+    // G2C_COOP_LOG=1 (testing): every change to the lives count, with what made it
+    if (trace)
+        for (const char* fn : {"addPlayerLeft__16GameDataFunctionFi", "addPlayerLeft__2MRFi", "decPlayerLeft__2MRFv"})
+            hook(fn, [this, fn](CpuContext& c) {
+                const FuncSym* by = mSyms.containing(c.lr);
+                log(std::string("[bubble] lives call ") + fn + (fn[0] == 'd' ? std::string() : " " + std::to_string(static_cast<s32>(c.gpr[3]))) + " from " + (by ? by->name : "?"));
+                return false;
+            });
+    // a new scene: the bubble (or the death) is over
+    hook("__ct__9GameSceneFv", [b](CpuContext&) {
+        b->active = b->enter = b->skipDead = b->dying = false, b->grace = 0, b->noOne = 0, b->mario = 0;
+        return false;
+    });
+}
+
+bool Machine::coopBubbleSelf(float center[3]) const {
+    if (!mCoopBubble || !mCoopBubble->active) return false;
+    center[0] = mCoopBubble->pos.x, center[1] = mCoopBubble->pos.y, center[2] = mCoopBubble->pos.z;
+    return true;
+}
+
+void Machine::coopBubbleFrame(u32 actor, const std::string& galaxy, s32 scenario, std::vector<GuestChain::Call>& calls) {
+    if (!mCoopBubble) return;
+    CoopBubbleState& b = *mCoopBubble;
+    static const bool trace = std::getenv("G2C_COOP_LOG") != nullptr;
+    static const u32 hide = mSyms.addressOf("hidePlayer__2MRFv"), show = mSyms.addressOf("showPlayer__2MRFv");
+    static const u32 offCtl = mSyms.addressOf("offPlayerControl__2MRFv"), onCtl = mSyms.addressOf("onPlayerControl__2MRFb");
+    static const u32 setPos = mSyms.addressOf("setPlayerPos__2MRFRCQ29JGeometry8TVec3<f>");
+    static const u32 gravity = mSyms.addressOf("updateGravityVec__10MarioActorFbb");
+    static const u32 decLeft = mSyms.addressOf("decPlayerLeft__2MRFv"), kill = mSyms.addressOf("forceKillPlayer__2MRFv");
+    // (lives straight in the game's data: MR::addPlayerLeft is a 1-Up, shared with the others)
+    static const u32 addLeft = mSyms.addressOf("addPlayerLeft__16GameDataFunctionFi");
+    // in the bubble he is seen floating in it, as in a water cannon's bubble (his WaterBulletWait, his
+    // base at its centre: WaterPressureBullet::updateSuffererMtx), but touches nothing (his sensors off)
+    static const u32 startBck = mSyms.addressOf("startBckPlayer__2MRFPCcPCc");
+    static const u32 sensorsOff = mSyms.addressOf("invalidateHitSensors__2MRFP9LiveActor"), sensorsOn = mSyms.addressOf("validateHitSensors__2MRFP9LiveActor");
+    b.frame++;
+    if (b.grace > 0) b.grace--;
+    // (a pop or a restart counts only for a bubble that's there)
+    const bool popped = mBubblePopped.exchange(false), restart = mBubbleRestart.exchange(false);
+    if (b.galaxy != galaxy || b.scenario != scenario) b.dying = false;
+    b.galaxy = galaxy, b.scenario = scenario;
+    // the teammates in this stage
+    b.mates.clear();
+    if (coopNet && coopNet->active())
+        for (const CoopRemote& r : coopNet->remotes()) {
+            if (!r.info.present || r.info.id == coopNet->localId() || r.states.empty() || r.info.galaxy != galaxy || r.info.scenario != scenario) continue;
+            const PlayerState& s = r.states.back();
+            Mate m;
+            m.id = r.info.id, m.name = r.info.name, m.bubble = (s.actionFlags & kCoopBubble) != 0;
+            m.pos = {s.pos[0], s.pos[1], s.pos[2]};
+            const float x = s.rotQuat[0], y = s.rotQuat[1], z = s.rotQuat[2], w = s.rotQuat[3];
+            m.up = norm({2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x)}, {0, 1, 0});
+            b.mates.push_back(m);
+        }
+    if (!mMem->isMapped(actor + kMarioLife, 4)) return;
+    // testing (G2C_COOP_LOG): every change of this player's health, so a run shows each hit taken
+    if (trace) {
+        const int hp = static_cast<int>(mMem->read32(actor + kMarioLife));
+        if (hp != b.lastHealth) {
+            if (b.lastHealth >= 0) log("[health] " + std::to_string(b.lastHealth) + " -> " + std::to_string(hp) + (b.active ? " (in a bubble)" : b.grace > 0 ? " (safe after a pop)" : ""));
+            b.lastHealth = hp;
+        }
+    }
+    b.mario = actor;
+    auto readV = [this](u32 at) { return V3{mMem->read_f32(at), mMem->read_f32(at + 4), mMem->read_f32(at + 8)}; };
+    auto put = [&](V3 feet) {
+        mMem->write32(kBubbleAt, std::bit_cast<u32>(feet.x)), mMem->write32(kBubbleAt + 4, std::bit_cast<u32>(feet.y)), mMem->write32(kBubbleAt + 8, std::bit_cast<u32>(feet.z));
+        if (setPos) calls.push_back({setPos, {kBubbleAt}});
+    };
+
+    // teammates' bubbles: this player's touch pops them
+    if (!b.active) {
+        const V3 me = readV(actor + kMarioCenter);
+        for (const Mate& m : b.mates) {
+            if (!m.bubble || len(m.pos - me) > kPopReach || b.frame - b.popSent[m.id % kCoopMaxPlayers] < 30) continue;
+            b.popSent[m.id % kCoopMaxPlayers] = b.frame;
+            coopWorldSend(kWorldBubblePopKind, m.id);
+            const float at[3] = {m.pos.x, m.pos.y, m.pos.z}, up[3] = {m.up.x, m.up.y, m.up.z};
+            coopParticleBurst(at, up);
+            coopNotice("you popped " + m.name + "'s bubble");
+            if (trace) log("[bubble] popped " + m.name + "'s bubble");
+        }
+    }
+
+    // into the bubble: a life less, Mario hidden where he was
+    if (b.enter) {
+        b.enter = false, b.active = true, b.idle = 0, b.noOne = 0, b.age = 0;
+        b.up = norm(readV(actor + kActorGravity) * -1.0f, {0, 1, 0});
+        b.pos = readV(actor + kActorPos) + b.up * (kFloat * bubbleScaleOf(static_cast<int>(qolValue(Qol::Character))));
+        if (decLeft) calls.push_back({decLeft});
+        if (offCtl) calls.push_back({offCtl});
+        if (sensorsOff) calls.push_back({sensorsOff, {actor}});
+        coopNotice("In a bubble: a teammate's touch pops it");
+        if (trace) log("[bubble] into a bubble (a life less)");
+    }
+    if (!b.active) return;
+
+    b.age++;
+    // his pose: started again whenever his own moves put another (he is in the air, with no control)
+    if (startBck && mMem->isMapped(actor + 0x54, 4)) {
+        const u32 mm = mMem->read32(actor + 0x54);  // LiveActor::mModelManager -> XanimePlayer (+0x18) -> its bck's name (+0x58)
+        const u32 xp = mMem->isMapped(mm + 0x18, 4) ? mMem->read32(mm + 0x18) : 0;
+        const u32 nameAt = xp && mMem->isMapped(xp + 0x58, 4) ? mMem->read32(xp + 0x58) : 0;
+        if (!nameAt || !mMem->isMapped(nameAt, 1) || guest_string(*mMem, nameAt, 31) != kBubblePose) {
+            for (std::size_t i = 0; i <= std::strlen(kBubblePose); i++) mMem->write8(kBubbleAnim + static_cast<u32>(i), static_cast<u8>(kBubblePose[i]));
+            calls.push_back({startBck, {kBubbleAnim, 0}});
+        }
+    }
+    const Mate* nearest = nullptr;
+    float nearDist = 1e30f;
+    for (const Mate& m : b.mates)
+        if (!m.bubble && len(m.pos - b.pos) < nearDist) nearest = &m, nearDist = len(m.pos - b.pos);
+    // no one up to pop it (or the others started the stage again): dying for good, as the game does
+    b.noOne = nearest ? 0 : b.noOne + 1;
+    if (restart || b.noOne > 30) {
+        b.active = false, b.dying = true;
+        if (show) calls.push_back({show});
+        if (sensorsOn) calls.push_back({sensorsOn, {actor}});
+        if (onCtl) calls.push_back({onCtl, {1}});
+        if (addLeft) calls.push_back({addLeft, {1}});  // the bubble's life back: this death takes it
+        if (kill) calls.push_back({kill});
+        coopWorldSend(kWorldBubbleRestartKind, 0);
+        coopNotice("No one left to pop the bubble: starting again");
+        if (trace) log("[bubble] no one up: dying for good, the stage starts again");
+        return;
+    }
+    // popped: by a teammate's touch (their game or this one's), out where the bubble is
+    // (not in its first half second: a teammate who died at the same moment may not show as a
+    // bubble here yet, and it rises off the spot first; a teammate's game sends the pop again)
+    if (b.age > 30 && (popped || (nearest && len(nearest->pos + nearest->up * kRise - b.pos) < kPopReach))) {
+        b.active = false, b.grace = 120;
+        put(b.pos - b.up * (kFloat * bubbleScaleOf(static_cast<int>(qolValue(Qol::Character)))));
+        if (gravity) calls.push_back({gravity, {actor, 1, 1}});
+        if (show) calls.push_back({show});
+        if (sensorsOn) calls.push_back({sensorsOn, {actor}});
+        if (onCtl) calls.push_back({onCtl, {1}});
+        const float at[3] = {b.pos.x, b.pos.y, b.pos.z}, up[3] = {b.up.x, b.up.y, b.up.z};
+        coopParticleBurst(at, up);
+        coopNotice("Popped!");
+        if (trace) log("[bubble] popped: out of the bubble");
+        return;
+    }
+    // too far from everyone: to the nearest teammate, just above them
+    if (nearest && nearDist > kTooFar) {
+        b.pos = nearest->pos + nearest->up * (kRise + 160.0f), b.up = nearest->up;
+        put(b.pos);
+        if (gravity) calls.push_back({gravity, {actor, 1, 1}});
+        if (trace) log("[bubble] taken to " + nearest->name + " (too far)");
+        return;
+    }
+    // steered: along the ground as the camera sees it (its right and forward, flattened against
+    // the bubble's up); A rises, B sinks; left alone, it drifts towards the nearest teammate
+    if (b.frame % 15 == 0) {
+        const V3 g = readV(actor + kActorGravity);
+        if (len(g) > 0.5f) b.up = norm(norm(g * -1.0f, b.up) + b.up * 3.0f, b.up);
+    }
+    V3 right{1, 0, 0}, fwd{0, 0, -1};
+    if (mCoopViewSet) right = {mCoopView[0], mCoopView[1], mCoopView[2]}, fwd = {-mCoopView[8], -mCoopView[9], -mCoopView[10]};
+    right = norm(right - b.up * dot(right, b.up), {1, 0, 0});
+    fwd = norm(fwd - b.up * dot(fwd, b.up), {0, 0, -1});
+    const float sx = pad.stickX.load(), sy = pad.stickY.load();
+    const u32 buttons = pad.buttons.load() | pad.inject.load();
+    V3 move = (right * sx + fwd * sy) * kSpeed;
+    if (buttons & 0x800) move = move + b.up * 6.0f;  // A
+    if (buttons & 0x400) move = move - b.up * 6.0f;  // B
+    if (std::fabs(sx) + std::fabs(sy) < 0.2f && !(buttons & 0xC00)) b.idle++;
+    else b.idle = 0;
+    // left alone, it drifts to the nearest teammate and waits just out of their reach: only their
+    // touch pops it (measured as the pop is, from their middle; from their feet it stopped right at
+    // the edge, and a teammate standing still popped it or not by chance)
+    if (b.idle > 90 && nearest) {
+        V3 to = nearest->pos + nearest->up * kRise - b.pos;
+        if (len(to) > kPopReach + 60.0f) {
+            // (never down: it goes through the ground, and a teammate further down a slope drew it
+            // into the sand; up to a teammate higher up it may)
+            if (const float d = dot(to, b.up); d < 0) to = to - b.up * d;
+            move = move + norm(to, {0, 0, 0}) * 4.0f;
+        }
+    }
+    b.pos = b.pos + move;
+    put(b.pos);  // (his base at the bubble's centre: the pose holds him round it)
+    if (gravity && b.frame % 15 == 0) calls.push_back({gravity, {actor, 1, 1}});
+}
+
+}  // namespace g2c
