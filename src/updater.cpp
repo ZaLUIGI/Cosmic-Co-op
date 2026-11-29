@@ -3,6 +3,7 @@
 #include "build_info.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -36,6 +37,8 @@ UpdateStatus updateStatus() { return {}; }
 std::string updatePageUrl() { return {}; }
 bool updateRelaunch() { return false; }
 int updateSelftest(const fs::path&) { return 1; }
+void roomServersInit(const fs::path&, bool) {}
+std::string roomServersFetched() { return {}; }
 
 #else
 
@@ -52,6 +55,9 @@ UpdateStatus gStatus;
 std::string gAssetUrl, gAssetSha;  // the release found by the last check
 unsigned long long gAssetSize = 0;
 std::string gTestUrl;              // G2C_UPDATE_URL, read once
+bool gRoomTest = false;            // G2C_ROOM_SERVERS_URL is set
+std::mutex gRoomLock;
+std::string gRoomList;             // the room-server list, "host:port,host:port"
 
 void setState(UpdateStatus::State s, float progress = 0) {
     std::lock_guard<std::mutex> g(gLock);
@@ -77,11 +83,12 @@ std::string narrow(const std::wstring& w) {
     return s;
 }
 
-// Only GitHub (https) is trusted with an update; a test can add a local server with G2C_UPDATE_URL.
+// Only GitHub (https) is trusted with an update; a test can add a local server with G2C_UPDATE_URL
+// (or G2C_ROOM_SERVERS_URL for the room-server list).
 bool allowedHost(const std::string& host, bool https) {
     const std::string tail = ".githubusercontent.com";
     if (https && (host == "api.github.com" || host == "github.com" || (host.size() > tail.size() && host.compare(host.size() - tail.size(), tail.size(), tail) == 0))) return true;
-    return !gTestUrl.empty() && !https && host == "127.0.0.1";
+    return (!gTestUrl.empty() || gRoomTest) && !https && host == "127.0.0.1";
 }
 
 struct Handle {
@@ -380,6 +387,7 @@ bool place(const fs::path& src, const fs::path& dst, std::vector<Renamed>& renam
     fs::remove(old, ec);
     if (!MoveFileExW(dst.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) return false;
     renamed.push_back({dst, old});
+    say("in use, kept as", narrow(old.wstring()));
     if (MoveFileExW(src.c_str(), dst.c_str(), flags)) return true;
     return false;
 }
@@ -530,10 +538,55 @@ bool updateRelaunch() {
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
+    say("relaunching");
     if (!CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return false;
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
+}
+
+// At most 4 lines of host:port (blank lines and # comment lines skipped), joined with commas. One
+// line that isn't host:port rejects the whole file ("").
+std::string parseRoomServers(const std::string& text) {
+    std::string out;
+    int count = 0;
+    std::size_t at = 0;
+    while (at < text.size()) {
+        std::size_t end = text.find('\n', at);
+        if (end == std::string::npos) end = text.size();
+        std::string line = text.substr(at, end - at);
+        at = end + 1;
+        while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back()))) line.pop_back();
+        while (!line.empty() && std::isspace(static_cast<unsigned char>(line.front()))) line.erase(0, 1);
+        if (line.empty() || line[0] == '#') continue;
+        const std::size_t colon = line.find(':');
+        if (colon == std::string::npos || colon < 1 || colon > 63 || line.size() - colon - 1 < 1 || line.size() - colon - 1 > 5) return {};
+        for (std::size_t i = 0; i < line.size(); i++) {
+            const unsigned char c = static_cast<unsigned char>(line[i]);
+            if (i < colon ? !(std::isalnum(c) || c == '.' || c == '-') : i > colon && !std::isdigit(c)) return {};
+        }
+        const int port = std::atoi(line.c_str() + colon + 1);
+        if (port < 1 || port > 65535) return {};
+        if (count++ < 4) out += (out.empty() ? "" : ",") + line;
+    }
+    return out;
+}
+
+void setRoomList(const std::string& list) {
+    std::lock_guard<std::mutex> g(gRoomLock);
+    gRoomList = list;
+}
+
+void roomServersFetch(const fs::path& cacheFile, const std::string& url) {
+    std::string body, err;
+    const bool ok = httpGet(url, L"text/plain", 5000, [&](const char* p, std::size_t n) { return body.size() + n <= 4096 && (body.append(p, n), true); }, err);
+    const std::string list = ok ? parseRoomServers(body) : std::string();
+    if (list.empty()) return say("room servers not updated", ok ? "unusable file" : err);
+    setRoomList(list);
+    std::error_code ec;
+    fs::create_directories(cacheFile.parent_path(), ec);
+    std::ofstream(cacheFile, std::ios::binary | std::ios::trunc) << body;
+    say("room servers", list);
 }
 
 int updateSelftest(const fs::path& dir) {
@@ -550,6 +603,25 @@ int updateSelftest(const fs::path& dir) {
     s = updateStatus();
     std::printf("update: after the install: %s\n", stateName(s.state));
     return s.state == UpdateStatus::Restart ? 0 : 1;
+}
+
+void roomServersInit(const fs::path& cacheFile, bool wait) {
+    std::ifstream in(cacheFile, std::ios::binary);
+    std::string cached(4097, '\0');
+    cached.resize(static_cast<std::size_t>(in.read(cached.data(), 4097).gcount()));
+    if (cached.size() <= 4096) setRoomList(parseRoomServers(cached));
+    std::string url;
+    if (const char* e = std::getenv("G2C_ROOM_SERVERS_URL")) url = e, gRoomTest = true;
+    else if (kRepo[0]) url = std::string("https://raw.githubusercontent.com/") + kRepo + "/main/room_servers.txt";
+    if (url.empty()) return;
+    std::thread t(roomServersFetch, cacheFile, url);
+    if (wait) t.join();
+    else t.detach();
+}
+
+std::string roomServersFetched() {
+    std::lock_guard<std::mutex> g(gRoomLock);
+    return gRoomList;
 }
 
 #endif

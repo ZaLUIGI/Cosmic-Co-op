@@ -353,6 +353,7 @@ struct CoopState {
     std::map<u32, std::string> animNames;  // animation names by coopAnimHash (the ones this player's Mario played)
     u32 lastAnim = 0;
     u32 standIns = 0;         // the players shown by a spare (bits by id)
+    std::array<u64, kCoopMaxPlayers> lateUntil{};  // VI frame until which a spare stays hidden: their own model is being made mid-stage
     std::vector<u32> faceData;                     // the puppets' face and hand models' data (joints 1..n: one shows)
     // Faces' and hands' model data as dressed in earlier scenes, by archive (kept across scenes):
     // the data stays loaded while the player's own character still uses it (Luigi's hands are
@@ -740,7 +741,7 @@ void Machine::installCoop() {
         mCoopViewSet = false;  // (its view: once it draws)
         mCoopInStage = false;
         st->roomMade = false, st->late = st->lateStart = false, st->allocAt = 0, st->heapGddr = 0, st->drawHolder = st->execHolder = 0;
-        st->lateMade = 0, st->fileCache = 0, st->lateTried.clear(), st->lateConnect.clear(), st->latePending.clear();
+        st->lateMade = 0, st->fileCache = 0, st->lateUntil.fill(0), st->lateTried.clear(), st->lateConnect.clear(), st->latePending.clear();
         st->actor = 0, st->built = false, st->probing = false, st->rides.clear();
         st->galaxy.clear(), st->scenario = 0;  // (the next frame's chain reads the new stage's)
         st->puppets.clear(), st->jobs.clear(), st->job = 0;
@@ -1500,10 +1501,12 @@ void Machine::installCoop() {
                 if (cur) cur->bound = false;
                 pick->bound = true, pick->player = id, pick->name = r.info.name;
                 for (PuppetPart& part : pick->parts) part.warned = false;
-                log("[coop] " + r.info.name + " shown by " + (pick->spare ? std::string("a spare (Mario, or Yoshi) until the next stage") : "their puppet (" + pick->parts[0].archive + ")"));
+                log("[coop] " + r.info.name + " shown by " + (pick->spare ? std::string("a spare (Mario, or Yoshi) until the next stage") : "their puppet (" + pick->parts[0].archive + ")") + " at VI " + std::to_string(mMmio.viFrames()));
             }
             Puppet& p = *pick;
-            if (p.spare) st->standIns |= 1u << id;
+            // (a spare is hidden while their own model is being made: a Mario for a moment would be wrong)
+            bool waiting = p.spare && mMmio.viFrames() < st->lateUntil[id];
+            if (p.spare && !waiting) st->standIns |= 1u << id;
             // their power-up's look on a costume of their own (a copy only puppets use)
             for (PuppetPart& part : p.parts) {
                 // Mario's and Luigi's Fire suit on their body (its puppets' own copy)
@@ -1581,8 +1584,9 @@ void Machine::installCoop() {
                     log("[coop] " + what + " can't be made mid-stage: " + mem);
                 } else {
                     st->lateMade += parts, st->lateStart = true;
-                    log("[coop] making " + what + " mid-stage (" + mem + ")");
+                    log("[coop] making " + what + " mid-stage at VI " + std::to_string(mMmio.viFrames()) + " (" + mem + ")");
                     st->latePending.push_back(std::move(np));
+                    if (p.spare) st->lateUntil[id] = mMmio.viFrames() + 300, waiting = true;
                 }
             }
             // a spare's Yoshi in their Yoshi colour (every spare's Yoshi shares one model data, made
@@ -1612,6 +1616,7 @@ void Machine::installCoop() {
             p.bubble = (s.actionFlags & kCoopBubble) != 0;
             for (PuppetPart& part : p.parts) {
                 part.posed = false;
+                if (waiting) continue;
                 if (riderHidden && part.archive.rfind("Yoshi", 0) != 0) continue;  // (Yoshi's hands show: they are his)
                 if (part.archive == kCoopBubbleArchive) {  // the water bubble: round them while they are in one
                     if (p.bubble && part.joints > 0) {

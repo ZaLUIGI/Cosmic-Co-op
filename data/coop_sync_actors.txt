@@ -19,6 +19,13 @@ CrystalCageS
 CrystalCageM
 CrystalCageL
 KeySwitch
+TreasureBox
+TreasureBoxEmpty
+TreasureBoxKinokoOneUp
+TreasureBoxKinokoLifeUp
+TreasureBoxCoin
+TreasureBoxGold
+TreasureBoxGoldEmpty
 TreasureBoxCracked
 TreasureBoxCrackedAirBubble
 TreasureBoxCrackedBlueChip
@@ -105,6 +112,19 @@ Battan
 PatakuriBig
 HanachanBig
 NokonokoLandBig
+BakuBaku
+Nyoropon
+Popo
+Pyudon
+Grapyon
+Peto
+Nigero
+Terebo
+Buzz
+Tongari
+Tongari2D
+KirairaRail
+Unbaba
 
 [projectiles]
 # launchers: their shots (the actors each makes) fire as the host's do and fly where the host's
@@ -129,6 +149,11 @@ WanwanRollingGold
 # do (the player who runs its bosses), and fly where the driver's do; Lakitu himself is an
 # [enemies] one (his init is caught on its own: Jugem::init)
 Togezo
+
+[panels]
+# Fiery Flotilla's flip panels: one turned yellow by anyone is yellow for everyone
+FlipPanel
+FlipPanelReverse
 
 [fed]
 # Gourmet Lumas (the hungry Luma that becomes a planet): star bits fed by anyone count on one

@@ -29,4 +29,11 @@ bool updateRelaunch();        // starts this program again with the same command
 // Check and install into `dir`, no relaunch, each step printed (--update-selftest). 0: updated.
 int updateSelftest(const std::filesystem::path& dir);
 
+// The room-server list published in the repository's room_servers.txt (G2C_UPDATE_REPO; the test
+// override is G2C_ROOM_SERVERS_URL). Reads the cache file at once, then fetches on a background thread
+// (`wait`: here, for the self-test) and keeps the cache. Any failure leaves the cached list, or none.
+void roomServersInit(const std::filesystem::path& cacheFile, bool wait = false);
+// The list as "host:port,host:port", or "" when there is none.
+std::string roomServersFetched();
+
 }  // namespace g2c

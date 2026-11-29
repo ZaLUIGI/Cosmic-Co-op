@@ -50,7 +50,7 @@ private:
 // Play Solo with save profiles: the list, then Play (or the game's own file select).
 class SavePicker {
 public:
-    enum class Result { None, Play, ClassicFileSelect, Closed };
+    enum class Result { None, Play, Closed };
     void open() { mOpen = true; }
     void close() { mOpen = false; }
     bool isOpen() const { return mOpen; }

@@ -4,6 +4,7 @@
 
 #include "input_binds.hpp"
 #include "qol.hpp"
+#include "updater.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -63,7 +64,14 @@ struct LauncherSettings {
     std::string relayServer = kDefaultRelayServer;  // room codes: the relay/matchmaker (tools/coop_relay)
     bool roomServerHere = false;                   // run a room server inside the game (UDP 27016)
     std::string roomServers() const {              // this PC's own first
-        return roomServerHere && relayServer.rfind("127.0.0.1:27016", 0) != 0 ? "127.0.0.1:27016," + relayServer : relayServer;
+        std::string list = relayServer;
+        // the repository's list replaces the built-in default (kept last) unless the player set their own
+        if (relayServer == kDefaultRelayServer)
+            if (const std::string fetched = roomServersFetched(); !fetched.empty()) {
+                list = fetched;
+                if ((',' + fetched + ',').find(std::string(",") + kDefaultRelayServer + ",") == std::string::npos) list += std::string(",") + kDefaultRelayServer;
+            }
+        return roomServerHere && relayServer.rfind("127.0.0.1:27016", 0) != 0 ? "127.0.0.1:27016," + list : list;
     }
     bool coopDirectIp = false;                     // hosting: IP:Port only (LAN), no room code
     bool coopPublic = false;                       // hosting with a room code: listed on everyone's Join page

@@ -868,6 +868,14 @@ int main(int argc, char** argv) {
                         g2c::describeLastPlayed(pr.lastPlayed).c_str());
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--room-servers-selftest") {  // fetch the room-server list, print the one in use; no window
+        const fs::path settingsFile = g2c::LauncherSettings::defaultPath();
+        g2c::LauncherSettings st;
+        st.load(settingsFile);
+        g2c::roomServersInit(settingsFile.parent_path() / "room_servers.txt", true);
+        std::printf("room servers: %s\n", st.roomServers().c_str());
+        return 0;
+    }
     if (argc == 3 && std::string(argv[1]) == "--update-selftest") return g2c::updateSelftest(argv[2]);  // check + install into a folder, no relaunch
     if (argc == 3 && std::string(argv[1]) == "--import") {
         // Headless first-boot import (same path as the launcher's folder picker).
@@ -929,6 +937,8 @@ int main(int argc, char** argv) {
     settings.load(settingsPath);
     g2c::updateCleanup(exeDir());  // what the last update left behind
     if (settings.checkUpdates) g2c::updateCheck();
+    // the repository's room-server list, unless the player set their own server
+    if (settings.relayServer == g2c::kDefaultRelayServer) g2c::roomServersInit(settingsPath.parent_path() / "room_servers.txt");
     if (!g2c::devTools()) settings.debugPanel = false;  // an old settings.ini can not leave a player in the panel
     // Save profiles (save_profiles.hpp). The game's own file select with its three files instead
     // ("classic"): the setting, --classic, or a test's own NAND folder (G2C_NAND).
@@ -1301,6 +1311,15 @@ int main(int argc, char** argv) {
         const g2c::u64 nowTicks = SDL_GetTicksNS();
         const float frameDt = static_cast<float>((nowTicks - lastTicks) / 1e9);
         lastTicks = nowTicks;
+        // G2C_TEST_UPDATE (tools/update_restart_test.sh): take the update with no menu, then quit when it is done.
+        {
+            static const bool testUpdate = std::getenv("G2C_TEST_UPDATE") != nullptr;
+            using US = g2c::UpdateStatus;
+            const US::State st = testUpdate ? g2c::updateStatus().state : US::Off;
+            if (st == US::Available) g2c::updateInstall(exeDir());
+            else if (st == US::Restart) restartAfterExit = true, running = false;
+            else if (st == US::UpToDate || st == US::Failed || st == US::NotWritable) running = false;
+        }
         // G2C_INPUT_SCRIPT=t:key,t:key,... (testing): key presses t seconds after the main menu
         // first opens (keys: up down left right return escape space f11 f2, or one character).
         {
@@ -1942,7 +1961,6 @@ int main(int argc, char** argv) {
                 if (savePicker.isOpen()) {
                     const auto r = savePicker.frame(mi, profiles, settings.lastProfile, g0, g1);
                     if (r == g2c::SavePicker::Result::Play) playProfile(settings.lastProfile, "");
-                    if (r == g2c::SavePicker::Result::ClassicFileSelect) playClassic();
                     if (r != g2c::SavePicker::Result::None) settings.save(settingsPath);
                 }
                 if (menu.usingLayouts()) {

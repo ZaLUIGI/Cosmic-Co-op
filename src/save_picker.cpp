@@ -214,8 +214,6 @@ SavePicker::Result SavePicker::frame(const MenuInput& in, SaveProfiles& profiles
     ImGui::BeginDisabled(selected.empty() || list.editing());
     if (menuPanelButton("Play", 150 * ui) || (in.confirm && !ImGui::GetIO().WantTextInput && !list.editing())) r = Result::Play;
     ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (menuPanelButton("Classic File Select", 210 * ui)) r = Result::ClassicFileSelect;
     ImGui::SameLine(size.x - 18 * ui - 110 * ui);
     if (menuPanelButton("Back", 110 * ui) || (!list.editing() && ((in.back && !ImGui::GetIO().WantTextInput) || ImGui::IsKeyPressed(ImGuiKey_Escape)))) r = Result::Closed;
     endMenuPanel();

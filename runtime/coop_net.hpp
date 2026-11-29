@@ -43,7 +43,7 @@ constexpr int kCoopMaxJoints = 160;    // joints per model
 constexpr int kCoopNameLen = 24;       // player name, NUL included
 constexpr int kCoopArchiveLen = 32;    // model archive name (ObjectData/<name>.arc), NUL included
 constexpr int kCoopGalaxyLen = 48;     // stage name, NUL included
-constexpr u32 kCoopProtocol = 23;  // 23: kMsgQol (the host's gameplay options apply to everyone)
+constexpr u32 kCoopProtocol = 24;  // 24: flip panels, chests and keys, Bullet Bill drivers; 23: kMsgQol (the host's gameplay options apply to everyone)
                                      // 22: kWorldStarKept (Odyssey mode / non-stop Green Stars in co-op)
                                      // 21: character 5 is Princess Luigi (was Cosmic Mario); suits and costume copies on puppets
 constexpr u8 kCoopEveryone = 0xFF;

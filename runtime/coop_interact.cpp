@@ -207,7 +207,7 @@ bool Machine::coopInteractFrame(u32 actor, const std::string& galaxy, s32 scenar
         const float height = (s.actionFlags & kCoopRidingYoshi ? 200.0f : 150.0f) * characterInfo(r.info.characterId).height * (s.scale > 0 ? s.scale : 1.0f);
         // (not off one going up themselves: two players on one spot would bounce off each other for good)
         const bool theyRise = dot(V3{s.vel[0], s.vel[1], s.vel[2]}, up) > 2.0f;
-        if (trample && inAir && !theyRise && !st.bounceWait && side < 70.0f && h > height * 0.55f && h < height + 60.0f && dot(vel, up) < -0.5f) {
+        if (trample && inAir && !theyRise && !st.bounceWait && side < 70.0f && h > height * 0.55f && h < height + 25.0f && dot(vel, up) < -0.5f) {
             const u32 table = mMem->read32(actor + kMarioConst);
             const u32 consts = mMem->isMapped(table + 12, 4) ? mMem->read32(table + mMem->read32(table + 12) * 4) : 0;
             float jump = mMem->isMapped(consts + kTrampleJump, 8) ? mMem->read_f32(consts + kTrampleJump) : 19.0f;
@@ -217,8 +217,8 @@ bool Machine::coopInteractFrame(u32 actor, const std::string& galaxy, s32 scenar
             GuestChain::Call c{trample, {actor}};
             c.hasF1 = true, c.f1 = jump * 1.3f, c.hasF2 = true, c.f2 = extra;
             calls.push_back(c);
-            st.bounceWait = 90, acted = true;  // once per drop (no trampoline on a teammate standing still)
-            if (trace) log("[interact] bounced off " + r.info.name + "'s head (jump " + std::to_string(jump * 1.3f) + ")");
+            st.bounceWait = 10, acted = true;  // each landing on their head bounces again, as on an NPC's (only the rise is skipped)
+            if (trace) log("[interact] bounced off " + r.info.name + "'s head (jump " + std::to_string(jump * 1.3f) + ", " + std::to_string(static_cast<int>(h)) + " over their feet)");
         }
 
         // PvP: their spin or ground pound close by pushes this player away

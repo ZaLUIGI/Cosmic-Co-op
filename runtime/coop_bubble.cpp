@@ -7,7 +7,8 @@
 // it again.
 //   - The death, caught where it starts: health reaching 0 (fn_803CA210 then fn_803D9740, from the
 //     damage that takes the last point or MarioActor::decLife) and MarioActor::forceKill (death
-//     areas, drowning: MR::forceKillPlayer and the like). Both skipped, health back to 3.
+//     areas, drowning: MR::forceKillPlayer and the like). Both skipped, health back to 3 (or to his
+//     maximum when that is lower: 1 under Daredevil).
 //   - And the game over itself, for the deaths that never pass there: a black hole, sinking in sand
 //     or poison, freezing, a crush's game over (set for 60 frames later, +0x54C / +0x550): Mario's
 //     game-over nerves, set by forceGameOver*, forceGameOverAbyss, forceGameOverNonStop and his own
@@ -38,6 +39,7 @@ namespace g2c {
 namespace {
 constexpr u32 kActorPos = 0x14, kActorGravity = 0x44;
 constexpr u32 kMarioLife = 0x6B0;    // MarioActor: health (MR::getPlayerLife)
+constexpr u32 kMarioLifeMax = 0x1AC; // MarioActor: maximum health (3, 6, or 1 under Daredevil)
 constexpr u32 kMarioDeathCount = 0x6B4;  // MarioActor: frames to a death under way (0: none; decLife sets it)
 constexpr u32 kMarioCenter = 0x5F4;  // MarioActor: its centre (MR::getPlayerCenterPos)
 constexpr u32 kMarioLaterNerve = 0x54C, kMarioLaterSteps = 0x550;  // MarioActor: a nerve set that many frames later (u16)
@@ -129,7 +131,8 @@ void Machine::installCoopBubble() {
         }
         // health back, no death counting down, no game over waiting to happen, not flattened
         if (mMem->isMapped(mario + kMarioPress, 4)) {
-            mMem->write32(mario + kMarioLife, 3), mMem->write32(mario + kMarioDeathCount, 0);
+            const u32 maxLife = mMem->read32(mario + kMarioLifeMax);
+            mMem->write32(mario + kMarioLife, maxLife >= 1 && maxLife < 3 ? maxLife : 3), mMem->write32(mario + kMarioDeathCount, 0);
             mMem->write32(mario + kMarioLaterNerve, 0), mMem->write16(mario + kMarioLaterSteps, 0), mMem->write32(mario + kMarioPress, 0);
         }
         return true;

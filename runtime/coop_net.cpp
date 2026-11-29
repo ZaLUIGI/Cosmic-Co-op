@@ -1347,16 +1347,22 @@ void CoopNet::connectViaRelay() {
 // entries: code[6], flags (1 public, 2 full), players, the limit, scenario, name, stage (a length
 // byte and text each)}. tools/coop_relay/README.md has the protocol.
 
+// Every server in the list is asked, each with its own nonce on the one socket, and the rooms of
+// those that answered within 5 s are merged (a duplicate code is shown once).
 struct RoomBrowser::Impl {
+    struct Server {
+        std::string text;
+        ENetAddress addr{};
+        bool known = false;
+        u32 nonce = 0;
+        u64 answerNs = 0;
+        std::vector<PublicRoom> rooms;
+    };
     ENetSocket sock = ENET_SOCKET_NULL;
-    std::string relayText;
-    ENetAddress relay{};
-    bool relayKnown = false, badRelay = false;
-    u32 nonce = 0;
-    u64 askedNs = 0, firstAskNs = 0, answerNs = 0;
-    std::string list;  // the room-server list as given; relayText is its ix-th entry
-    int ix = 0;
-    u64 switchNs = 0;
+    std::string list;  // the room-server list as given; servers has one entry per item
+    std::vector<Server> servers;
+    u64 askedNs = 0, firstAskNs = 0;
+    bool stale = false;  // rooms need rebuilding from the servers
 };
 
 RoomBrowser::RoomBrowser() : mImpl(std::make_unique<Impl>()) {}
@@ -1370,31 +1376,30 @@ void RoomBrowser::refresh(const std::string& relayHostPort) {
     const u64 now = nowNs();
     if (m.askedNs && now - m.askedNs < 1000000000ull) return;
     if (!enetReady()) return;
-    if (relayHostPort != m.list) m.list = relayHostPort, m.ix = 0, m.relayText.clear();
-    // shortcut: fails over only when a server is silent, so a public room on the backup is hidden
-    // while the first answers; merge LIST from all of them if the backup sees real use
-    const u64 since = std::max({m.answerNs, m.switchNs, m.firstAskNs});
-    if (!relayAt(m.list, 1).empty() && (m.badRelay || (since && now - since > 2500000000ull))) {
-        m.ix = relayAt(m.list, m.ix + 1).empty() ? 0 : m.ix + 1, m.switchNs = now;
-        say("[coop] room server %s didn't answer, trying %s\n", m.relayText.c_str(), relayAt(m.list, m.ix).c_str());
+    if (relayHostPort != m.list || m.servers.empty()) {
+        m.list = relayHostPort, m.servers.clear();
+        for (int i = 0; !relayAt(m.list, i).empty(); i++) {
+            Impl::Server s;
+            s.text = relayAt(m.list, i);
+            s.known = resolveHostPort(s.text, 27016, s.addr);
+            m.servers.push_back(std::move(s));
+        }
+        m.stale = true;
     }
-    if (const std::string one = relayAt(m.list, m.ix); one != m.relayText) {
-        m.relayText = one, m.relayKnown = false, m.badRelay = false;
-        if (resolveHostPort(one, 27016, m.relay)) m.relayKnown = true;
-        else m.badRelay = true;
-    }
-    if (!m.relayKnown) return;
     if (m.sock == ENET_SOCKET_NULL) {
         m.sock = enet_socket_create(ENET_SOCKET_TYPE_DATAGRAM);
         if (m.sock == ENET_SOCKET_NULL) return;
         enet_socket_set_option(m.sock, ENET_SOCKOPT_NONBLOCK, 1);
     }
-    m.nonce = static_cast<u32>(std::random_device{}());
-    std::vector<u8> msg = roomMsg(10);
-    be32(msg, m.nonce);
-    ENetBuffer buf;
-    buf.data = msg.data(), buf.dataLength = msg.size();
-    enet_socket_send(m.sock, &m.relay, &buf, 1);
+    for (Impl::Server& s : m.servers) {
+        if (!s.known) continue;
+        s.nonce = static_cast<u32>(std::random_device{}());
+        std::vector<u8> msg = roomMsg(10);
+        be32(msg, s.nonce);
+        ENetBuffer buf;
+        buf.data = msg.data(), buf.dataLength = msg.size();
+        enet_socket_send(m.sock, &s.addr, &buf, 1);
+    }
     m.askedNs = now;
     if (!m.firstAskNs) m.firstAskNs = now;
 }
@@ -1408,9 +1413,12 @@ void RoomBrowser::poll() {
         ENetBuffer buf;
         buf.data = data, buf.dataLength = sizeof data;
         const int n = enet_socket_receive(m.sock, &from, &buf, 1);
-        if (n <= 0) return;
-        if (n < 11 || std::memcmp(data, "G2CR", 4) != 0 || data[4] != 11 || from.host != m.relay.host || from.port != m.relay.port) continue;
-        if (rd32(data + 5) != m.nonce) continue;  // an older request's answer
+        if (n <= 0) break;
+        if (n < 11 || std::memcmp(data, "G2CR", 4) != 0 || data[4] != 11) continue;
+        Impl::Server* srv = nullptr;
+        for (Impl::Server& s : m.servers)
+            if (s.known && from.host == s.addr.host && from.port == s.addr.port) srv = &s;
+        if (!srv || rd32(data + 5) != srv->nonce) continue;  // not a listed server, or an older request's answer
         std::vector<PublicRoom> rooms;
         std::size_t at = 11;
         const auto text = [&](std::string& out) {
@@ -1432,16 +1440,36 @@ void RoomBrowser::poll() {
             if (!text(r.host) || !text(r.stage) || !CoopNet::isRoomCode(r.code)) break;
             rooms.push_back(std::move(r));
         }
-        mRooms = std::move(rooms), mAnswered = true, m.answerNs = nowNs();
+        srv->rooms = std::move(rooms), srv->answerNs = nowNs(), mAnswered = true, m.stale = true;
     }
+    // the rooms of every server that answered lately; a server gone silent drops out
+    const u64 now = nowNs();
+    bool dropped = false;
+    for (const Impl::Server& s : m.servers)
+        if (!s.answerNs || now - s.answerNs > 5000000000ull) dropped |= !s.rooms.empty();
+    if (!m.stale && !dropped) return;
+    m.stale = false;
+    std::vector<PublicRoom> merged;
+    for (Impl::Server& s : m.servers) {
+        if (!s.answerNs || now - s.answerNs > 5000000000ull) {
+            s.rooms.clear();
+            continue;
+        }
+        for (const PublicRoom& r : s.rooms)
+            if (std::none_of(merged.begin(), merged.end(), [&](const PublicRoom& o) { return o.code == r.code; })) merged.push_back(r);
+    }
+    mRooms = std::move(merged);
 }
 
 std::string RoomBrowser::problem() const {
     const Impl& m = *mImpl;
-    if (m.badRelay) return "Couldn't load public sessions. Check your internet.";
+    if (!m.servers.empty() && std::none_of(m.servers.begin(), m.servers.end(), [](const Impl::Server& s) { return s.known; }))
+        return "Couldn't load public sessions. Check your internet.";
     if (!m.firstAskNs) return "";
     const u64 now = nowNs();
-    const u64 since = m.answerNs ? m.answerNs : m.firstAskNs;
+    u64 last = 0;  // the latest answer from any server
+    for (const Impl::Server& s : m.servers) last = std::max(last, s.answerNs);
+    const u64 since = last ? last : m.firstAskNs;
     if (now - since > 5000000000ull) return "Couldn't load public sessions. Check your internet.";
     if (!mAnswered) return "Looking for public sessions...";
     return "";

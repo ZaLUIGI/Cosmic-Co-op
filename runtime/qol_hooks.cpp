@@ -37,6 +37,31 @@ void Machine::installQol() {
         if (!hook(name, std::move(fn))) log(std::string("[qol] symbol not found, option inactive: ") + name);
     };
 
+    // Testing: G2C_AIR=<0..1> (or -1: a 20 s drain) forces the air meter's ratio (what the game passes to setOxygenRatio).
+    if (const char* air = std::getenv("G2C_AIR")) {
+        const double r = std::atof(air);
+        hook("setOxygenRatio__21GameSceneLayoutHolderFf", [this, r](CpuContext& c) {
+            // a negative value drains from full to empty over 20 s (1200 VI frames), then holds empty
+            c.fpr[1].ps0 = r >= 0 ? r : std::max(0.0, 1.0 - static_cast<double>(mMmio.viFrames() % 1500) / 1200.0);
+            return false;
+        });
+    }
+
+    // The name tag in the power-up messages and NPC lines ("Fire Mario"): the character's own name, for
+    // those the game has no name for (exeLocalizeGroupPlayerName: r3 the 16-bit text out, returns its length).
+    need("exeLocalizeGroupPlayerName__19ReplaceTagProcessorFPwUc", [this](CpuContext& c) {
+        const int who = qolValue(Qol::Character);
+        if (who == static_cast<int>(Character::Mario) || who == static_cast<int>(Character::Luigi) || who == static_cast<int>(Character::Yoshi)) return false;
+        const char* name = characterInfo(who).name;
+        u32 n = 0;
+        for (; name[n] && n < 31; ++n) mMem->write16(c.gpr[3] + n * 2, static_cast<u8>(name[n]));
+        mMem->write16(c.gpr[3] + n * 2, 0);
+        static const bool trace = std::getenv("G2C_COOP_LOG") != nullptr;
+        if (trace) log(std::string("[qol] player name tag: ") + name);
+        c.gpr[3] = n, c.pc = c.lr;
+        return true;
+    });
+
     // Where the pause menu is (observe only; added first so it runs before the pause shortcuts below,
     // which can take over exeSelecting): the launcher shows its Settings button while it is up.
     need("exeSelecting__9PauseMenuFv", [this](CpuContext&) {
