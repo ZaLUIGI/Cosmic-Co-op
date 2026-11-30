@@ -4,7 +4,7 @@ A native PC port of Super Mario Galaxy 2 built by static recompilation. `tools/d
 
 **No game code or data is included in this repository.** You provide your own legally dumped SMG2 (USA, `SB4E01`). The lifted C++ is generated into the build directory from your DOL; don't commit it or redistribute it.
 
-See [ROADMAP.md](ROADMAP.md) for the feature plan, and [Build](#build-windows-vs-2022-build-tools--cmake) below for how to build.
+See [Build](#build-windows-vs-2022-build-tools--cmake) below for how to build.
 
 ## Status: Phase 3 (first pixels): in-game, Mario playable in the opening stage
 With a Dolphin-extracted SB4E01 disc, the retail `main.dol` boots under the PowerPC interpreter. It runs through:
