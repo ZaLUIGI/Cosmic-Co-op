@@ -108,6 +108,7 @@ struct BossCfg {
     std::vector<BossField> sync;     // more fields sent with its moves
     std::vector<BossField> hp;       // its counters (hits=local: a guest's hit's change to them goes to the host)
     std::vector<u32> calls;          // functions in which it is hit other than by a message (hits=local)
+    std::vector<u32> own;            // functions in its code where the player is this player's own (its camera)
     u32 codeLo = 0, codeHi = 0;      // its code (MR::getPlayerPos is the hitter's there)
     std::vector<u32> demos;          // its nerves that play a scene: each player plays it out
     std::vector<u32> follow;         // of those, the ones a guest's boss is taken into by the host's
@@ -576,6 +577,7 @@ void Machine::installCoopWorld() {
                 else if (k == "livescenes") cfg.liveScenes = paths(v);
                 else if (k == "demos") cfg.demos = hexList(v);
                 else if (k == "calls") cfg.calls = hexList(v);
+                else if (k == "own") cfg.own = hexList(v);
                 else if (k == "follow") cfg.follow = hexList(v);
                 else if (k == "active" && v.find(':') != std::string::npos)
                     cfg.activeIndex = static_cast<u32>(std::stoul(v.substr(0, v.find(':')), nullptr, 16)), cfg.activeArray = static_cast<u32>(std::stoul(v.substr(v.find(':') + 1), nullptr, 16));
@@ -777,6 +779,14 @@ void Machine::installCoopWorld() {
         const auto it = w->actors.find(d->second);
         const u64 now = mMmio.viFrames();
         if (it == w->actors.end() || now > it->second.shownAt + 2 || now < it->second.holdUntil) return false;
+        c.pc = c.lr;
+        return true;
+    });
+    // A followed Kamek put into its Attack nerve by the driver's never made a beam of its own
+    // (Kameck::tryAttackWait does, before AttackWait): exeAttack fires a null mBeam (+0x90), which
+    // read low memory as a beam and crashed in EffectKeeper. No beam: no shot.
+    hook("requestShootToPlayerCenter__10KameckBeamFf", [](CpuContext& c) {
+        if (c.gpr[3]) return false;
         c.pc = c.lr;
         return true;
     });
@@ -1125,7 +1135,7 @@ void Machine::installCoopWorld() {
     // A boss goes for its aim, the nearest player (chosen each frame, below): MR::getPlayerPos and
     // getPlayerCenterPos asked by its code, directly or through MR's player helpers (calcVecToPlayerH,
     // isNearPlayer, turnDirectionToPlayerDegree...), give that teammate's position. Never inside a
-    // message or a hit (receiveMsg*, attackSensor, calls=: those are about this player's own Mario)
+    // message or a hit (receiveMsg*, attackSensor, calls=, own=: those are about this player's own Mario)
     // nor in its scenes.
     // what = 0 its feet, 1 its middle (getPlayerCenterPos), 2 its gravity (getPlayerGravity: down
     // from its base matrix), 3 its base matrix (getPlayerBaseMtx), 4 on the ground or not
@@ -1140,7 +1150,8 @@ void Machine::installCoopWorld() {
             const std::string n = f ? f->name : std::string();
             u8 k = kOther;
             bool call = false;
-            for (const BossCfg& cfg : w->bossCfgs) call = call || (f && std::find(cfg.calls.begin(), cfg.calls.end(), f->addr) != cfg.calls.end());
+            for (const BossCfg& cfg : w->bossCfgs)
+                call = call || (f && (std::find(cfg.calls.begin(), cfg.calls.end(), f->addr) != cfg.calls.end() || std::find(cfg.own.begin(), cfg.own.end(), f->addr) != cfg.own.end()));
             if (call || n.find("receiveMsg") != std::string::npos || n.find("receiveMessage") != std::string::npos || n.find("receiveOtherMsg") != std::string::npos || n.find("attackSensor") != std::string::npos)
                 k = kMsg;
             else if (std::any_of(w->bossCfgs.begin(), w->bossCfgs.end(), [ret](const BossCfg& cfg) { return ret >= cfg.codeLo && ret < cfg.codeHi; }))
@@ -1602,7 +1613,9 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
             continue;
         }
         if (a.kind == kWorldBubbleRestart) {
-            mBubbleRestart = true;
+            // (1: a death on a ride: everyone, bubble or not)
+            if (r.u32_() == 1 && r.ok) mBubbleRideRestart = true;
+            else mBubbleRestart = true;
             continue;
         }
         switch (a.kind) {

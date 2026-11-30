@@ -1380,8 +1380,12 @@ int main(int argc, char** argv) {
             static bool parsedVpad = false;
             static double gameAt = -1;
             if (!parsedVpad) parsedVpad = true, vpad.parse(vpadScript);
-            if (gameAt < 0 && guest.running && startup.state() == g2c::AppState::Game) gameAt = SDL_GetTicks() / 1000.0;
-            vpad.update(gameAt < 0 ? -1.0 : SDL_GetTicks() / 1000.0 - gameAt);
+            // G2C_VPAD_VI=1: t counts the game's own frames (VI / 60), not wall-clock seconds, so a
+            // script lands on the same moment however fast the game runs (recording slows it).
+            static const bool viClock = std::getenv("G2C_VPAD_VI") != nullptr;
+            const double now = viClock && guest.machine ? guest.machine->mmio().viFrames() / 60.0 : SDL_GetTicks() / 1000.0;
+            if (gameAt < 0 && guest.running && startup.state() == g2c::AppState::Game) gameAt = now;
+            vpad.update(gameAt < 0 ? -1.0 : now - gameAt);
         }
         SDL_Event e;
         g2c::MenuInput mi;
@@ -2312,12 +2316,39 @@ int main(int argc, char** argv) {
             const bool unchanged = gameView && appState == g2c::AppState::Game && !menuOpen && skipBlack <= 0.0f && !guest.machine->fileListActive.load() &&
                                    picture == lastPicture && pictureCount == lastPictureCount && curW == lastW && curH == lastH && !shotDue &&
                                    !ImGui::GetIO().WantCaptureMouse;
+            // G2C_DUMP_WINDOW=<file>.mkv (testing, trailer footage): the whole window (the game with the
+            // name tags, World Map heads and menus over it) into ffmpeg at 60 fps of game time, each new
+            // picture written once per VI frame since the last; G2C_AUDIO_WAV starts with it.
+            static const char* dumpWindow = std::getenv("G2C_DUMP_WINDOW");
+            static FILE* windowPipe = nullptr;
+            static int windowW = 0, windowH = 0;
+            static g2c::u64 windowVi = 0;
+            const bool windowDue = dumpWindow && guest.machine && appState == g2c::AppState::Game && pictureCount != lastPictureCount;
+            std::vector<g2c::u32> windowShot;
             if (!unchanged && canvas->begin(0.06f, 0.06f, 0.10f)) {
                 if (gameView && picture) canvas->image(picture, gameRect);
                 if (gameView && menuOpen && menu.usingLayouts()) menu.render();
                 if (gameView) menu.renderBackButton();
                 if (gameView) menu.renderPauseButtons();
-                canvas->end(ImGui::GetDrawData(), shotDue ? &shot : nullptr);
+                canvas->end(ImGui::GetDrawData(), shotDue ? &shot : windowDue ? &windowShot : nullptr);
+                if (windowDue && shotDue) windowShot = shot;
+                if (windowDue && !windowShot.empty()) {
+                    const g2c::u64 vi = guest.machine->mmio().viFrames();
+                    if (!windowPipe) {
+                        windowW = canvas->width(), windowH = canvas->height();
+                        const char* ff = std::getenv("G2C_FFMPEG");
+                        const std::string cmd = std::string("\"") + (ff ? ff : "ffmpeg") + "\" -y -loglevel error -f rawvideo -pix_fmt rgba -s " +
+                            std::to_string(windowW) + "x" + std::to_string(windowH) + " -r 60 -i - -vf scale=1920:1080:flags=lanczos" +
+                            " -c:v libx264 -preset veryfast -crf 14 -pix_fmt yuv420p \"" + dumpWindow + "\"";
+                        windowPipe = _popen(("\"" + cmd + "\"").c_str(), "wb");
+                        windowVi = vi - 1;
+                        guest.machine->markRecordStart(vi);
+                    }
+                    if (windowPipe && canvas->width() == windowW && canvas->height() == windowH) {
+                        for (g2c::u64 k = std::min<g2c::u64>(vi - windowVi, 600); k > 0; k--) std::fwrite(windowShot.data(), 4, windowShot.size(), windowPipe);
+                        windowVi = std::max(windowVi, vi);
+                    }
+                }
                 lastPicture = picture, lastPictureCount = pictureCount, lastW = curW, lastH = curH;
             } else if (unchanged) {
 #ifdef _WIN32

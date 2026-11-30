@@ -195,13 +195,42 @@ Machine::Machine() : mMem(std::make_unique<WiiMemory>()) {
         mRenderer->poke(x, y, z, v);
     };
     // G2C_DUMP_FRAMES=<dir> [G2C_DUMP_EVERY=n]: write displayed frames as PNGs.
+    // G2C_DUMP_FRAMES=<file>.mkv: every frame into ffmpeg (G2C_FFMPEG, default "ffmpeg"), scaled to
+    // 1920x1080 at 60 fps of game time: a picture is written once per VI frame since the last one
+    // (repeated over frames the game drew nothing new), frames of another size than the first full
+    // one (loading screens) as black. G2C_AUDIO_WAV starts with it (outputAudio), so the two line up.
     if (const char* dir = std::getenv("G2C_DUMP_FRAMES")) {
         const char* every = std::getenv("G2C_DUMP_EVERY");
         const u64 n = every ? std::max<u64>(1, std::strtoull(every, nullptr, 10)) : 30;
         const std::string out = dir;
-        mRenderer->onFrame = [this, out, n] {
+        const bool video = out.size() > 4 && out.compare(out.size() - 4, 4, ".mkv") == 0;
+        mRenderer->onFrame = [this, out, n, video] {
             GxBackend& r = *mRenderer;
             std::lock_guard<std::mutex> g(r.frameLock);
+            if (video) {
+                static FILE* pipe = nullptr;
+                static u32 pw = 0, ph = 0;
+                static u64 lastVi = 0;
+                static std::vector<u32> black;
+                const u64 vi = mMmio.viFrames();
+                if (!pipe && r.frameW >= 1000) {
+                    const char* ff = std::getenv("G2C_FFMPEG");
+                    const std::string cmd = std::string("\"") + (ff ? ff : "ffmpeg") + "\" -y -loglevel error -f rawvideo -pix_fmt rgba -s " +
+                        std::to_string(r.frameW) + "x" + std::to_string(r.frameH) + " -r 60 -i - -vf scale=1920:1080:flags=lanczos" +
+                        " -c:v libx264 -preset veryfast -crf 14 -pix_fmt yuv420p \"" + out + "\"";
+                    pipe = _popen(("\"" + cmd + "\"").c_str(), "wb");  // cmd /c drops the outer quotes
+                    pw = r.frameW, ph = r.frameH;
+                    black.assign(static_cast<std::size_t>(pw) * ph, 0xFF000000u);
+                    lastVi = vi - 1;
+                    mRecordStartVi.store(vi);
+                }
+                if (!pipe) return;
+                const bool fits = r.frameW == pw && r.frameH == ph;
+                const u32* px = fits ? r.frame.data() : black.data();
+                for (u64 k = std::min<u64>(vi - lastVi, 600); k > 0; k--) std::fwrite(px, 4, black.size(), pipe);
+                lastVi = std::max(lastVi, vi);
+                return;
+            }
             if (r.frameCount % n == 0) {
                 char name[64];
                 std::snprintf(name, sizeof(name), "/frame_%05llu.png", static_cast<unsigned long long>(r.frameCount));
@@ -1620,15 +1649,35 @@ void Machine::outputAudio(const u8* be, u32 bytes) {
     // The characters' voice clips, at the effects volume (voice_pack.hpp).
     voices.mix(pcm.data(), pcm.size() / 2, static_cast<float>(qolValue(Qol::SfxVolume)) / 10.0f);
     // G2C_AUDIO_WAV=<file> (testing): raw little-endian PCM, 32 kHz stereo.
+    // With a video recording (G2C_DUMP_FRAMES=<file>.mkv) it starts when the video does, led by
+    // silence for any VI frames the video has already written, so both are in game time.
+    static u64 recSamples = 0, recNextLog = 0;  // frames written to the file (lead included)
     if (!mAudioWav) {
         static const char* wav = std::getenv("G2C_AUDIO_WAV");
-        if (wav) mAudioWav = std::fopen(wav, "wb");
+        static const char* dump = std::getenv("G2C_DUMP_FRAMES");
+        static const bool withVideo = std::getenv("G2C_DUMP_WINDOW") || (dump && std::strlen(dump) > 4 && std::strcmp(dump + std::strlen(dump) - 4, ".mkv") == 0);
+        const u64 start = mRecordStartVi.load();
+        if (wav && (!withVideo || start != ~0ull)) {
+            mAudioWav = std::fopen(wav, "wb");
+            if (mAudioWav && withVideo) {
+                const std::vector<s16> lead(static_cast<std::size_t>((mMmio.viFrames() - start) * 32028 / 60) * 2, 0);
+                std::fwrite(lead.data(), 2, lead.size(), mAudioWav);
+                recSamples = lead.size() / 2;
+            }
+        }
     }
     if (mAudioWav) {
         std::fwrite(pcm.data(), 2, pcm.size(), mAudioWav);
         std::fflush(mAudioWav);
+        static u64 samples = 0, nextLog = 0;
+        samples += pcm.size() / 2;
+        if (const u64 start = mRecordStartVi.load(); start != ~0ull && samples >= nextLog) {
+            std::fprintf(stderr, "[rec] audio %.3f s, game %.3f s since the video began\n", samples / 32028.0, (mMmio.viFrames() - start) / 60.0);
+            nextLog = samples + 32028 * 10;
+        }
     }
-    if (!playAudio.load(std::memory_order_relaxed) || mAudioOpenFailed) return;
+    static const bool muted = std::getenv("G2C_MUTE") != nullptr;  // testing: nothing to the speakers (G2C_AUDIO_WAV still writes)
+    if (muted || !playAudio.load(std::memory_order_relaxed) || mAudioOpenFailed) return;
     if (!mAudioStream) {
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
             mAudioOpenFailed = true;
@@ -1636,7 +1685,25 @@ void Machine::outputAudio(const u8* be, u32 bytes) {
             return;
         }
         const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, 32028};
-        mAudioStream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+        // Testing: G2C_AUDIO_DEVICE=<part of a device name> plays into that device instead of the
+        // default one (e.g. a virtual device nobody listens to, while OBS captures the process).
+        SDL_AudioDeviceID dev = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+        if (const char* want = std::getenv("G2C_AUDIO_DEVICE")) {
+            int n = 0;
+            if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
+                for (int i = 0; i < n; i++) {
+                    const char* name = SDL_GetAudioDeviceName(ids[i]);
+                    if (name && std::strstr(name, want)) { dev = ids[i]; std::fprintf(stderr, "[audio] device: %s\n", name); break; }
+                }
+                SDL_free(ids);
+            }
+            if (dev == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
+                mAudioOpenFailed = true;  // stay silent rather than fall back to the speakers
+                std::fprintf(stderr, "[audio] no device matches \"%s\", no sound\n", want);
+                return;
+            }
+        }
+        mAudioStream = SDL_OpenAudioDeviceStream(dev, &spec, nullptr, nullptr);
         if (!mAudioStream) {
             mAudioOpenFailed = true;
             std::fprintf(stderr, "[audio] no output device: %s\n", SDL_GetError());

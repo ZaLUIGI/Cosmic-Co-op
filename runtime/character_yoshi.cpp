@@ -924,6 +924,17 @@ void Machine::installYoshi() {
         st->asideAsk = mMem->read32(a + kMarioMario), st->asideItem = c.gpr[3];
         return false;
     });
+    // A tube slide (Tall Trunk's) carries Mario on foot only: on Yoshi it held him still. Its
+    // rush (message 0x93, auto rush begin) is refused while riding; Mario steps off, the slide takes
+    // him at the next touch, and Yoshi comes back once the ride is over (as for the drill).
+    hook("receiveOtherMsg__10TubeSliderFUlP9HitSensorP9HitSensor", [this, st](CpuContext& c) {
+        const u32 a = st->lastActor;
+        if (c.gpr[4] != 0x93 || !st->on || st->aside || st->footPower || !a || !mMem->isMapped(a + kMarioPlayerMode, 2) || mMem->read16(a + kMarioPlayerMode) != kModeYoshi) return false;
+        if (!st->asideAsk) log("[yoshi] a tube slide: Mario steps off Yoshi for it");
+        st->asideAsk = mMem->read32(a + kMarioMario), st->asideItem = 0;
+        c.gpr[3] = 0, c.pc = c.lr;
+        return true;
+    });
     // Fire Yoshi's fireball: shootFireBall (called every frame from the swing action) throws one when
     // the delay at MarioActor +0xF94 counts down to 0; a shake sets it to 1.
     hook("shootFireBall__10MarioActorFv", [this, st](CpuContext& c) {

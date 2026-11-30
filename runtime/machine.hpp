@@ -173,6 +173,7 @@ public:
     std::atomic<bool> limitSpeed{false};
     // Play the game's audio on the default output device (off for headless runs).
     std::atomic<bool> playAudio{false};
+    void markRecordStart(u64 vi) { mRecordStartVi.store(vi); }  // a video recording began (G2C_AUDIO_WAV starts with it)
     // Audio output since the last call: underruns (times the device asked for more than was
     // queued, and the milliseconds of silence that filled the shortfall: gaps you can hear),
     // milliseconds dropped because the queue was full, queue depth range (ms) and the playback
@@ -398,6 +399,7 @@ private:
     std::shared_ptr<struct CoopBubbleState> mCoopBubble;
     std::atomic<bool> mBubblePopped{false};   // a teammate popped this player's bubble (their message)
     std::atomic<bool> mBubbleRestart{false};  // a teammate died for good: this player's bubble too
+    std::atomic<bool> mBubbleRideRestart{false};  // a teammate died on a ride: this player too
     // a shared-world event of this stage (coop_world.cpp): a bubble popped (the player's id), the
     // stage started again by everyone
     static constexpr u8 kWorldBubblePopKind = 14, kWorldBubbleRestartKind = 15;
@@ -441,6 +443,7 @@ private:
     bool mAudioOpenFailed = false;
     bool mAudioPlaying = false;
     std::FILE* mAudioWav = nullptr;
+    std::atomic<u64> mRecordStartVi{~0ull};  // VI frame the video recording (G2C_DUMP_FRAMES=*.mkv) began
     std::mutex mAudioStatLock;
     AudioStats mAudioStats;
     std::atomic<u32> mAudioShortEvents{0};

@@ -64,6 +64,10 @@ V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 V3 operator*(V3 a, float k) { return {a.x * k, a.y * k, a.z * k}; }
 float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 float len(V3 a) { return std::sqrt(dot(a, a)); }
+// the stages with a Star Ball or a Fluzzard (coop_players.cpp: the only ones that place one)
+bool rideStage(const std::string& g) {
+    return g == "TamakoroPlanetGalaxy" || g == "TamakoroSliderGalaxy" || g == "JungleGliderGalaxy" || g == "ChallengeGliderGalaxy";
+}
 V3 norm(V3 a, V3 fallback) {
     const float l = len(a);
     return l > 1e-4f ? a * (1.0f / l) : fallback;
@@ -87,6 +91,7 @@ struct CoopBubbleState {
     int noOne = 0;        // frames with no teammate up
     int age = 0;          // frames in the bubble (it rises a moment before it can be popped)
     u32 idle = 0, frame = 0;
+    u32 rideAt = 0;       // frame last carried by something (MarioActor +0xE24: a Star Ball, a Fluzzard)
     int lastHealth = -1;  // testing: health as last logged ([health] lines with G2C_COOP_LOG)
     u32 mario = 0;        // this player's MarioActor (as the frame pass last had it; 0: none yet)
     V3 pos, up{0, 1, 0};
@@ -110,6 +115,14 @@ void Machine::installCoopBubble() {
     auto caught = [this, b, canBubble](CpuContext& c, const char* how, u32 mario = 0) {
         if (!mario) mario = c.gpr[3];
         if (b->dying) return false;
+        // on a Star Ball or a Fluzzard (or just thrown off one): no bubble, it got stuck there. The
+        // game's own death, and everyone in the stage starts again with it, a life less each
+        if (!b->active && b->rideAt && rideStage(b->galaxy) && b->frame - b->rideAt < 120) {
+            b->dying = true;
+            coopWorldSend(kWorldBubbleRestartKind, 1);
+            if (trace) log(std::string("[bubble] died on a ride (") + how + "): no bubble, everyone starts again");
+            return false;
+        }
         if (!b->active && b->grace <= 0 && !canBubble()) {
             // dying for good (no teammate up): teammates in bubbles start the stage again with it
             b->dying = true;
@@ -224,7 +237,8 @@ void Machine::coopBubbleFrame(u32 actor, const std::string& galaxy, s32 scenario
     b.frame++;
     if (b.grace > 0) b.grace--;
     // (a pop or a restart counts only for a bubble that's there)
-    const bool popped = mBubblePopped.exchange(false), restart = mBubbleRestart.exchange(false);
+    const bool popped = mBubblePopped.exchange(false), rideRestart = mBubbleRideRestart.exchange(false);
+    const bool restart = mBubbleRestart.exchange(false) || rideRestart;
     if (b.galaxy != galaxy || b.scenario != scenario) b.dying = false;
     b.galaxy = galaxy, b.scenario = scenario;
     // the teammates in this stage
@@ -250,6 +264,15 @@ void Machine::coopBubbleFrame(u32 actor, const std::string& galaxy, s32 scenario
         }
     }
     b.mario = actor;
+    if (mMem->read8(actor + 0xE24)) b.rideAt = b.frame;
+    // a teammate died on a ride: this player too (the game's own death: a life less, the stage again)
+    if (rideRestart && !b.active && !b.dying) {
+        b.dying = true;
+        if (kill) calls.push_back({kill});
+        coopNotice("A teammate fell on the ride: starting again");
+        if (trace) log("[bubble] a teammate died on a ride: dying too, the stage starts again");
+        return;
+    }
     auto readV = [this](u32 at) { return V3{mMem->read_f32(at), mMem->read_f32(at + 4), mMem->read_f32(at + 8)}; };
     auto put = [&](V3 feet) {
         mMem->write32(kBubbleAt, std::bit_cast<u32>(feet.x)), mMem->write32(kBubbleAt + 4, std::bit_cast<u32>(feet.y)), mMem->write32(kBubbleAt + 8, std::bit_cast<u32>(feet.z));

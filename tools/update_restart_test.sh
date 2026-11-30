@@ -92,7 +92,7 @@ sleep 1
 
 # Everything the game process sees: off-screen, isolated, nothing public. The relaunched copy inherits it.
 export G2C_UPDATE_URL="http://127.0.0.1:$PORT/latest" G2C_TEST_UPDATE=1 G2C_SETTINGS="$WW/settings.ini" \
-  G2C_WINDOW_POS=-3000,60 G2C_WINDOW_SIZE=640x360 G2C_NO_CRASH_BOX=1 G2C_NO_UPNP=1 G2C_SAVES_DIR="$WW/saves"
+  G2C_WINDOW_POS=-8000,60 G2C_WINDOW_SIZE=640x360 G2C_NO_CRASH_BOX=1 G2C_NO_UPNP=1 G2C_SAVES_DIR="$WW/saves"
 INSTALL_W="$(cygpath -w "$W/install")"
 "$W/install/Galaxy2Coop.exe" > "$W/out1.log" 2>&1 &
 

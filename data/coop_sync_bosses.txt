@@ -4,6 +4,7 @@
 #                    sync=<field>:<bytes>,... hp=<field>:<bytes>,... code=<first>-<end of its code>
 #                    demos=<its nerves that play a scene> scenes=<states whose nerve is checked too>
 #                    calls=<functions in which it is hit other than by a message> hits=local
+#                    own=<functions in its code where the player is this player's own: its camera>
 # Objects are paths from the boss actor, in hex: "A0" is the pointer at boss+0xA0, "9C>18" the
 # pointer at (that pointer)+0x18, "D0>18*6" six pointers in an array there. A field is a path, then
 # its offset ("9C>18>20:4": 4 bytes at +0x20 of the object at 9C>18; "120:4": at boss+0x120).
@@ -45,7 +46,8 @@ BellyDragonLv2 states=DC,E0 actors=D0>18*6 hits=local sync=94:12 code=8008E8A0-8
 # starts when it comes into view. Hurt by the drill (message 0x10 from ItemDrill) on Body in Wait /
 # Walk (WalkChance after the first): hit count +0x90 (3), nerve Damage 1C48 / DemoExplosion 1C54.
 # States: Bullet C4, ChangeSide C8, Damage CC, Jump D0, Walk D4, WalkChance D8; +0xBC..C3 its choices.
-TwoLegs states=C4,C8,CC,D0,D4,D8 hits=local hp=90:4 sync=90:4,BC:8 code=80102CA0-8010A3D0 demos=807D1C50,807D1C54 follow=807D1C54
+# own=: its camera (start 80105CD0, follow 80105D90 from control) reads getPlayerCenterPos.
+TwoLegs states=C4,C8,CC,D0,D4,D8 hits=local hp=90:4 sync=90:4,BC:8 own=80105CD0,80105D90 code=80102CA0-8010A3D0 demos=807D1C50,807D1C54 follow=807D1C54
 
 # Rollodillo (Boulder Bowl GoroRockGalaxy:1). Waits (14AC, model hidden) for switch 1005 (global; a
 # SwitchArea on the planet's -x side), then its opening. Hurt by Rock Mario (message 0x11 from his
@@ -57,7 +59,8 @@ KingTossin hits=local sync=94:12,B0:4 code=800C53D0-800C8980 demos=807D14AC,807D
 # the disc's top side), then sleeps (0F7C); the first ground pound (message 3, from the other side of
 # the disc: gravity opposite its own) takes its health +0x108 (4) and starts its opening (0FA8).
 # Kept states: Sleep 9C, Shot A0, Dash A4. +0xE8 an up vector (+0xAC is worked out each frame).
-BossBussun states=9C,A0,A4 hits=local hp=108:4 sync=E8:12,108:4 code=80097F50-8009D310 demos=807D0F78,807D0FA8,807D0FAC follow=807D0FAC
+# own=: its camera (start 80099CD0, follow 80099D20 from control) reads the player's position.
+BossBussun states=9C,A0,A4 hits=local hp=108:4 sync=E8:12,108:4 own=80099CD0,80099D20 code=80097F50-8009D310 demos=807D0F78,807D0FA8,807D0FAC follow=807D0FAC
 
 # Squizzard (Slipsand QuicksandGalaxy:3, or :1 from far away). Appears on switch 100 (a SwitchArea at
 # the pit). Hurt only by Fire Mario's fireballs (message 0xB) in its open mouth, from in front: its
@@ -135,9 +138,11 @@ OtaKing hits=local hp=EC:4 sync=EC:8 code=800ED900-800F1400 demos=807D19A8,807D1
 # with its own +0x10 / +0x14, +0x14 damage, +0x18 attack, +0x1C rush). Hurt only by the rocks the
 # player knocks back at him (message 0xC9 from AttackRock) on any sensor but his shell: health
 # [battle]+0x38 (2), nerve 180C; the last battle counts its hits at +0x24. Pose: quaternion +0xDC.
-Koopa states=90,90>10,90>14,90>10>10,90>10>14,90>10>18,90>10>1C,90>10>20,90>14>10,90>14>14,90>14>18,90>14>1C,90>14>20 hits=local hp=90>10>38:4,90>14>38:4,90>10>20>18:1,90>14>20>18:1 sync=DC:16,90>10>38:4,90>14>38:4 scenes=90 code=800C8980-800CC560 demos=807D1958,807D1960,807D1968 follow=807D1960,807D1968
-KoopaLv2 states=90,90>10,90>14,90>10>10,90>10>14,90>10>18,90>10>1C,90>10>20,90>14>10,90>14>14,90>14>18,90>14>1C,90>14>20 hits=local hp=90>10>38:4,90>14>38:4,90>10>20>18:1,90>14>20>18:1 sync=DC:16,90>10>38:4,90>14>38:4 scenes=90 code=800C8980-800CC560 demos=807D1970,807D1978,807D1980 follow=807D1978,807D1980
-KoopaLv3 states=90,90>10,90>14,90>1C,90>10>10,90>10>14,90>10>18,90>10>1C,90>10>20,90>14>10,90>14>14,90>14>18,90>14>1C,90>14>20,90>1C>10,90>1C>14,90>1C>18,90>1C>1C,90>1C>10>10,90>1C>10>14 hits=local hp=90>10>38:4,90>14>38:4,90>1C>24:4,90>10>20>18:1,90>14>20>18:1 sync=DC:16,90>10>38:4,90>14>38:4,90>1C>24:4 scenes=90 code=800C8980-800CC560 demos=807D1988,807D1990,807D1998,807D19A0 follow=807D1990,807D1998,807D19A0
+# own=: his camera (start, follow, set: setProgrammableCameraParam) reads MR::getPlayerPos; it
+# follows each player's own Mario, not the player he goes for.
+Koopa states=90,90>10,90>14,90>10>10,90>10>14,90>10>18,90>10>1C,90>10>20,90>14>10,90>14>14,90>14>18,90>14>1C,90>14>20 hits=local hp=90>10>38:4,90>14>38:4,90>10>20>18:1,90>14>20>18:1 sync=DC:16,90>10>38:4,90>14>38:4 scenes=90 own=800C9980,800C9A30,800C9B40,800C9CA0,800C9FD0,800CA130,800CA1F0 code=800C8980-800CC560 demos=807D1958,807D1960,807D1968 follow=807D1960,807D1968
+KoopaLv2 states=90,90>10,90>14,90>10>10,90>10>14,90>10>18,90>10>1C,90>10>20,90>14>10,90>14>14,90>14>18,90>14>1C,90>14>20 hits=local hp=90>10>38:4,90>14>38:4,90>10>20>18:1,90>14>20>18:1 sync=DC:16,90>10>38:4,90>14>38:4 scenes=90 own=800C9980,800C9A30,800C9B40,800C9CA0,800C9FD0,800CA130,800CA1F0 code=800C8980-800CC560 demos=807D1970,807D1978,807D1980 follow=807D1978,807D1980
+KoopaLv3 states=90,90>10,90>14,90>1C,90>10>10,90>10>14,90>10>18,90>10>1C,90>10>20,90>14>10,90>14>14,90>14>18,90>14>1C,90>14>20,90>1C>10,90>1C>14,90>1C>18,90>1C>1C,90>1C>10>10,90>1C>10>14 hits=local hp=90>10>38:4,90>14>38:4,90>1C>24:4,90>10>20>18:1,90>14>20>18:1 sync=DC:16,90>10>38:4,90>14>38:4,90>1C>24:4 scenes=90 own=800C9980,800C9A30,800C9B40,800C9CA0,800C9FD0,800CA130,800CA1F0 code=800C8980-800CC560 demos=807D1988,807D1990,807D1998,807D19A0 follow=807D1990,807D1998,807D19A0
 
 # Major Burrows (Boss Blitz KingOfKingsGalaxy:1, its third boss). Starts on switch 1 (a SwitchArea
 # over his planet), then 30 frames. No spine of his own: his states are actors in an array (+0xD4:
@@ -145,7 +150,8 @@ KoopaLv3 states=90,90>10,90>14,90>1C,90>10>10,90>10>14,90>10>18,90>10>1C,90>10>2
 # (active=); each player's game moves on to the next itself. A ground pound is noticed by polling
 # (catchHipDrop: 800C1090 Lv1, 800C2FF0 Lv2 and Lv3, this = the state), not by a message; then a
 # spin on him while he's down (SpinOut 1440 / KnockDown 147C). Pose: his base matrix +0x90.
-Dodoryu actors=D4,D8,DC,E0,E4,E8,EC,F0 active=D0:D4 hits=local sync=90:48 code=800BB600-800C55B0 calls=800C1090,800C2FF0 demos=807D13E8,807D13EC,807D13F0,807D13F4,807D13F8,807D13FC,807D1400,807D1404,807D1408,807D140C,807D1410,807D1414,807D1418 follow=807D1404,807D1408,807D140C,807D1410,807D1414,807D1418
+# own=: his camera target (updateCameraTarget, between him and the player).
+Dodoryu actors=D4,D8,DC,E0,E4,E8,EC,F0 active=D0:D4 hits=local sync=90:48 own=800BCFB0 code=800BB600-800C55B0 calls=800C1090,800C2FF0 demos=807D13E8,807D13EC,807D13F0,807D13F4,807D13F8,807D13FC,807D1400,807D1404,807D1408,807D140C,807D1410,807D1414,807D1418 follow=807D1404,807D1408,807D140C,807D1410,807D1414,807D1418
 
 # Dino Piranha and Fiery Dino Piranha (Boss Blitz KingOfKingsGalaxy:1, its first and last: DinoPackunVs1
 # in DinoPackunLv1Zone, which starts as a player arrives; DinoPackunVs2 in DinoPackunZone, on switch 0, a

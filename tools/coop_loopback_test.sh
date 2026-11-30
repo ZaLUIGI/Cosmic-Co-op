@@ -10,6 +10,7 @@
 #
 #   tools/coop_loopback_test.sh [work folder] [seconds]
 #   CHAR_A=mario CHAR_B=luigi tools/coop_loopback_test.sh ...   (other characters; names follow)
+#   NAME_A=Mario NAME_B=Luigi (the in-game names; default Host<char> / Client<char>)
 #   WIN_SIZE=1280x720 (each window; default 900x506), off the screen (ONSCREEN=1: on it)
 #   WARP=IslandFleetGalaxy:1 (the host's stage, not the Starship); WARP_B: B's own (by default B follows the host)
 #   WORLD_TEST_A/B="stargot:1@80" (G2C_WORLD_TEST; "hurt[:fire|electric|freeze]@t": an enemy's hit), WARP_TO_A/B="0@70" (G2C_WARP_TO), G2C_SHOW_PLAYERS=1 (the Tab list)
@@ -42,7 +43,7 @@ EXE="$(realpath "${G2C_EXE:-$REPO/bin/Galaxy2Coop.exe}")"
 RUN="$(date +%H%M%S)"
 CLASSIC="${CLASSIC:-}"
 CHAR_A="${CHAR_A:-wario}" CHAR_B="${CHAR_B:-waluigi}"
-NAME_A="Host${CHAR_A^}" NAME_B="Client${CHAR_B^}"
+NAME_A="${NAME_A:-Host${CHAR_A^}}" NAME_B="${NAME_B:-Client${CHAR_B^}}"
 CHAR_C="${CHAR_C:-}" NAME_C="Third${CHAR_C^}"
 WHO="a b"
 [ -n "$CHAR_C" ] && WHO="a b c"
@@ -98,8 +99,8 @@ launch() {  # who, character, window x, vpad, args...
     local saves=(G2C_SAVES_DIR="$(cygpath -w "$W/$who/saves")")
     [ -n "$CLASSIC" ] && saves=(G2C_NAND="$(cygpath -w "$W/$who/nand")")
     local envx=()
-    # the windows open off the screen, so they don't cover the desktop (ONSCREEN=1: on it)
-    [ -z "${ONSCREEN:-}" ] && x=$((x - 3000))
+    # the windows open far off every screen (a second monitor can sit left of the main one; ONSCREEN=1: on it)
+    [ -z "${ONSCREEN:-}" ] && x=$((x - 8000))
     [ "$who" = c ] && read -ra envx <<< "${ENV_C:-}"
     [ "$who" = a ] && read -ra envx <<< "${ENV_A:-}"
     [ "$who" = b ] && read -ra envx <<< "${ENV_B:-}"
@@ -175,7 +176,7 @@ if [ -n "$CHAR_C" ]; then
 fi
 sleep "$SECONDS_TO_RUN"
 # stop the two copies this script started (not one the player has open)
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='Galaxy2Coop.exe'\" | Where-Object { \$_.CommandLine -match '$NAME_A|$NAME_B${CHAR_C:+|$NAME_C}' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force }"
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name LIKE 'Galaxy2Coop%.exe'\" | Where-Object { \$_.CommandLine -match '$NAME_A|$NAME_B${CHAR_C:+|$NAME_C}' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force }"
 [ -n "${RELAY_PID:-}" ] && kill "$RELAY_PID" 2>/dev/null
 [ -n "${RELAY_LATE_PID:-}" ] && kill "$RELAY_LATE_PID" 2>/dev/null
 sleep 2
