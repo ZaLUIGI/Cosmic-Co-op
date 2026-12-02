@@ -164,4 +164,8 @@ TicoFatStarPiece
 
 [markers]
 # checkpoint flags: the restart point a flag sets is shared (kWorldCheckpoint), the flag itself is each player's
+# (black holes: known by id only, so a test can put a player into a real one)
 RestartObj
+BlackHole
+BlackHoleCube
+Tamakoro

@@ -14,7 +14,7 @@ It is in beta. Expect bugs, and please report them.
 - Public sessions. A host can list their game, and anyone can join it from the Join page.
 - Eleven characters: Mario, Luigi, Princess Luigi, Wario, Waluigi, Toad, Peach, Daisy, Rosalina, Yoshi and the Chimp. Each one has its own look for every power-up, and their own voice.
 - A shared world. Switches, Power Stars, coins, Comet Medals, enemies and bosses are the same for everyone in the stage.
-- Two ways to play together. In Shared Campaign everyone plays the host's save. In Free Roam each player goes where they like, and the World Map shows which galaxy each friend is in.
+- Everyone goes where they like, and the World Map shows which galaxy each friend is in.
 - Bubbles instead of game overs. A player who loses their last bit of health floats in a bubble until a teammate pops it.
 - Optional rules: bounce on each other's heads, or knock each other around (PvP).
 - Quality-of-life options, most of them on by default: skip cutscenes you've seen, Green Stars that don't end the stage, comet medals kept as soon as you grab them, a bigger Star Bit bank, and more. In co-op the host picks the gameplay ones for everybody.

@@ -403,7 +403,6 @@ private:
     std::shared_ptr<struct CoopBubbleState> mCoopBubble;
     std::atomic<bool> mBubblePopped{false};   // a teammate popped this player's bubble (their message)
     std::atomic<bool> mBubbleRestart{false};  // a teammate died for good: this player's bubble too
-    std::atomic<bool> mBubbleRideRestart{false};  // a teammate died on a ride: this player too
     // a shared-world event of this stage (coop_world.cpp): a bubble popped (the player's id), the
     // stage started again by everyone
     static constexpr u8 kWorldBubblePopKind = 14, kWorldBubbleRestartKind = 15;

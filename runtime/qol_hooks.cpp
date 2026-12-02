@@ -62,6 +62,32 @@ void Machine::installQol() {
         return true;
     });
 
+    // The pause menu's Save and Quit (Starship or World Map) saves and quits without asking first:
+    // its save sequence is started with no "Save your progress and quit?" (the second flag, as
+    // every other save the game starts has it: PauseMenu::exeGameDataSave's call returns to
+    // 80487D00), and the question after the save is taken as yes (PauseMenu::exeConfirm: its
+    // SysInfoWindow with the quit text, 806F5FE4; "back to the World Map?" in a galaxy still asks).
+    need("startGameDataSaveSequence__20GameSequenceFunctionFbbb", [](CpuContext& c) {
+        if (c.lr == 0x80487D00) c.gpr[4] = 0;
+        return false;
+    });
+    {
+        auto skipQuit = std::make_shared<bool>(false);
+        need("appear__13SysInfoWindowFPCcQ213SysInfoWindow11SysInfoTypeQ213SysInfoWindow14SysInfoTextPosQ213SysInfoWindow18SysInfoMessageType", [skipQuit](CpuContext& c) {
+            if (c.lr != 0x80487C60 || c.gpr[4] != 0x806F5FE4) return false;
+            *skipQuit = true;
+            c.pc = c.lr;  // (not shown)
+            return true;
+        });
+        for (const auto& [name, at] : {std::pair<const char*, u32>{"isDead__2MRFPC11LayoutActor", 0x80487C68}, {"isSelectedYes__13SysInfoWindowCFv", 0x80487C78}})
+            need(name, [skipQuit, at](CpuContext& c) {
+                if (c.lr != at || !*skipQuit) return false;
+                if (at == 0x80487C78) *skipQuit = false;  // (answered: yes)
+                c.gpr[3] = 1, c.pc = c.lr;
+                return true;
+            });
+    }
+
     // Where the pause menu is (observe only; added first so it runs before the pause shortcuts below,
     // which can take over exeSelecting): the launcher shows its Settings button while it is up.
     need("exeSelecting__9PauseMenuFv", [this](CpuContext&) {

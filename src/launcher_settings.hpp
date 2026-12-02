@@ -80,9 +80,7 @@ struct LauncherSettings {
     bool coopPublic = false;                       // hosting with a room code: listed on everyone's Join page
     int coopPort = 27015;
     int coopMaxPlayers = 4;
-    // When hosting: Shared Campaign (everyone follows the host's stage) or Free Roam, and stars
-    // shared (anyone's star is everyone's) or a race.
-    bool coopSharedCampaign = true;  // (either way nobody is pulled along: Shared Campaign only starts a guest in the host's stage)
+    // When hosting: stars shared (anyone's star is everyone's) or a race.
     bool coopSharedStars = true;
     int coopInteraction = 1;  // players touching: 0 Off, 1 Co-op (head bounce), 2 PvP
     // The save profile played last (save_profiles.hpp), for Play Solo and Host Co-op; the game

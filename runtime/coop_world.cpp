@@ -1729,9 +1729,8 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
             continue;
         }
         if (a.kind == kWorldBubbleRestart) {
-            // (1: a death on a ride: everyone, bubble or not)
-            if (r.u32_() == 1 && r.ok) mBubbleRideRestart = true;
-            else mBubbleRestart = true;
+            // (1, from an older build: a death on a ride, now that player's alone)
+            if (r.u32_() != 1 || !r.ok) mBubbleRestart = true;
             continue;
         }
         switch (a.kind) {

@@ -219,12 +219,8 @@ bool CoopPanel::frame(const MenuInput& in, LauncherSettings& settings, CoopNet& 
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Mode");
         ImGui::SameLine(110 * ui);
-        int mode = settings.coopSharedCampaign ? 0 : 1;
-        if (ImGui::RadioButton("Shared Campaign", &mode, 0)) settings.coopSharedCampaign = true, changed = true;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Friends who join start in your stage, then go anywhere they like");
-        ImGui::SameLine();
-        if (ImGui::RadioButton("Free Roam", &mode, 1)) settings.coopSharedCampaign = false, changed = true;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Friends who join start on their own, then go anywhere they like");
+        ImGui::TextUnformatted("Co-op");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Everyone goes wherever they like, and the World Map shows where each friend is");
         // players touching each other: off, bouncing off a teammate's head, or also pushing (PvP)
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Touch");
@@ -252,7 +248,7 @@ bool CoopPanel::frame(const MenuInput& in, LauncherSettings& settings, CoopNet& 
         if (live && st.room != CoopStatus::RoomState::None) roomStatusLine(net, st, true, fs);
         if (button(live ? "Play" : "Host", 170 * ui)) {
             CoopRules rules;
-            rules.sharedCampaign = settings.coopSharedCampaign ? 1 : 0, rules.sharedStars = settings.coopSharedStars ? 1 : 0;
+            rules.sharedCampaign = 0, rules.sharedStars = settings.coopSharedStars ? 1 : 0;
             rules.interaction = static_cast<u8>(std::clamp(settings.coopInteraction, 0, 2));
             if (!live) {
                 net.setName(mName), net.setRelay(settings.roomServers()), net.setPublic(settings.coopPublic && !settings.coopDirectIp);
@@ -554,7 +550,7 @@ void drawCoopPlayerList(Machine& machine, GpuCanvas& canvas, ImVec2 g0, ImVec2 g
     } else {
         const CoopRules& rules = net.rules();
         ImGui::SameLine();
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kMuted), "%s, stars %s, touch %s", rules.sharedCampaign ? "Shared Campaign" : "Free Roam", rules.sharedStars ? "shared" : "race",
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kMuted), "%s, stars %s, touch %s", "Co-op", rules.sharedStars ? "shared" : "race",
                            rules.interaction == 2 ? "PvP" : rules.interaction ? "co-op" : "off");
         if (!st.roomCode.empty() || st.room != CoopStatus::RoomState::None) {
             // the room code to send to friends, or where the room server stands

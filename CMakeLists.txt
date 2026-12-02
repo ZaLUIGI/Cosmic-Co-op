@@ -205,6 +205,7 @@ add_executable(Galaxy2Coop
     src/startup.cpp
     src/first_run.cpp
     src/coop_panel.cpp
+    src/join_screen.cpp
     src/coop_yoshi_patch.cpp
     src/crash_report.cpp
     src/title_menu.cpp
@@ -290,6 +291,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/flags")
     add_custom_command(TARGET Galaxy2Coop POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/flags"
                 "$<TARGET_FILE_DIR:Galaxy2Coop>/data/flags")
+endif()
+# the join screen's sky and character pictures (not in the code-only copy either)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/loading")
+    add_custom_command(TARGET Galaxy2Coop POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/loading"
+                "$<TARGET_FILE_DIR:Galaxy2Coop>/data/loading")
 endif()
 # The costume characters' models, HUD icons and voice clips (costumes/ObjectData, icons, voices) go into the
 # mods folder, where the game looks for them (runtime/characters.hpp). The character pack is

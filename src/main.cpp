@@ -12,6 +12,7 @@
 #include "crash_report.hpp"
 #include "coop_panel.hpp"
 #include "first_run.hpp"
+#include "join_screen.hpp"
 #include "logo_resource.hpp"
 #include "layout/nw4r_layout.hpp"
 #include "gx/gpu_renderer.hpp"
@@ -1011,7 +1012,7 @@ int main(int argc, char** argv) {
             if (g2c::roomServerStart(rsPort)) g2c::routerOpen(rsPort);
         if (launch.mode == g2c::CoopLaunch::Mode::Host) {
             g2c::CoopRules rules;
-            rules.sharedCampaign = settings.coopSharedCampaign ? 1 : 0, rules.sharedStars = settings.coopSharedStars ? 1 : 0;
+            rules.sharedCampaign = 0, rules.sharedStars = settings.coopSharedStars ? 1 : 0;
             rules.interaction = static_cast<unsigned char>(std::clamp(settings.coopInteraction, 0, 2));
             guest.coopNet->requestHost(launch.port, launch.maxPlayers, rules, launch.room);
         }
@@ -1132,8 +1133,14 @@ int main(int argc, char** argv) {
         const auto c = static_cast<g2c::Character>(settings.qol[static_cast<int>(g2c::Qol::Character)]);
         return c == g2c::Character::Luigi ? 1 : c == g2c::Character::Yoshi ? 2 : c == g2c::Character::Toad ? 3 : 0;
     };
+    // The join screen's logo picture, made once from the player's disc like the logo itself.
+    const fs::path joinLogo = g2c::LogoResourceManager::defaultPatchRoot() / "logo_preview.png";
     auto startGame = [&](const fs::path& dir) {
         std::vector<fs::path> roots;
+        if (std::error_code ec; !fs::is_regular_file(joinLogo, ec)) {
+            std::string e;
+            g2c::LogoResourceManager::ensure(dir, g2c::LogoResourceManager::defaultPatchRoot(), e, joinLogo);
+        }
         if (settings.showLogo) {
             const fs::path root = g2c::LogoResourceManager::defaultPatchRoot();
             if (g2c::LogoResourceManager::ensure(dir, root, logoStatus)) {
@@ -1595,6 +1602,20 @@ int main(int argc, char** argv) {
             {
                 const auto ph = static_cast<g2c::GamePhase>(guest.machine->phase.load());
                 const double nowSec = SDL_GetTicks() / 1000.0;
+                // The host leaving the game for the main menu ends the session, as Stop hosting does
+                // (a start that passes the menu on its way into the game is covered: not this)
+                // (the game's Save and Quit goes back through its intro and title first)
+                static bool wasInGame = false;
+                if (appState == g2c::AppState::Game) wasInGame = true;
+                if (appState == g2c::AppState::MainMenu && wasInGame) {
+                    wasInGame = false;
+                    if (!cover.on && guest.coopNet->hosting()) {
+                        guest.coopNet->requestDisconnect();
+                        menuNotice = "Stopped hosting: you left the game.", menuNoticeAt = nowSec;
+                        std::printf("[coop] the host left the game: hosting stopped\n");
+                        std::fflush(stdout);
+                    }
+                }
                 if (cover.on) {
                     if (cover.booting && ph >= g2c::GamePhase::Title) guest.machine->limitSpeed = true, cover.booting = false;
                     if (!cover.booting && cover.pendingPlay && appState == g2c::AppState::MainMenu) startup.playSolo(), cover.pendingPlay = false;
@@ -1903,7 +1924,7 @@ int main(int argc, char** argv) {
             ImDrawList* fg = ImGui::GetForegroundDrawList();
             const float sc = 1.0f / dpi;  // ImGui works in window points
             const ImVec2 g0(gameRect.x * sc, gameRect.y * sc), g1((gameRect.x + gameRect.w) * sc, (gameRect.y + gameRect.h) * sc);
-            if (appState == g2c::AppState::Initializing || skipBlack > 0 || !picture) {
+            if ((appState == g2c::AppState::Initializing || skipBlack > 0 || !picture) && !cover.on && !joinWait.on) {  // (the covers below fill it themselves)
                 const bool opaque = appState == g2c::AppState::Initializing || !picture;
                 fg->AddRectFilled(g0, g1, IM_COL32(0, 0, 0, opaque ? 255 : static_cast<int>(skipBlack * 255)));
                 const char* t = appState == g2c::AppState::Initializing ? "Cosmic Co-op  -  loading..." : "";
@@ -2038,39 +2059,84 @@ int main(int argc, char** argv) {
             // The cover while the game starts on a save, and Join Co-op's wait
             if (cover.on || joinWait.on) {
                 const float H = g1.y - g0.y, ui = std::clamp(H / 456.0f, 0.75f, 3.0f);
-                fg->AddRectFilled(g0, g1, IM_COL32(4, 10, 32, 255));
                 const g2c::CoopStatus st = guest.coopNet->status();
-                std::string title = cover.title, detail;
-                if (joinWait.on) {
-                    title = "Join Co-op";
-                    detail = !joinWait.error.empty() ? joinWait.error
-                             : st.mode == g2c::CoopStatus::Mode::Joined ? "Syncing the host's save..."
-                                                                         : "Connecting to the lobby...";
+                // Joining a session (the wait, then the game starting on the host's save): the join screen
+                const bool joining = joinWait.on || (cover.to == Cover::To::Game && mounted.kind == Mount::Kind::Guest);
+                // and hosting one (the game starting on the host's save): the same screen, as the host
+                const bool hosting = !joining && cover.to == Cover::To::Game && (st.mode == g2c::CoopStatus::Mode::Hosting || cover.title.rfind("Hosting ", 0) == 0);
+                const ImVec2 d1 = ImGui::GetIO().DisplaySize;
+                if (joining || hosting) {
+                    g2c::JoinScreenState js;
+                    std::string host = "the host";
+                    for (const g2c::CoopPlayerInfo& pl : st.players) {
+                        if (pl.id == 0 && !pl.name.empty()) host = pl.name;
+                        if (pl.present) js.players.push_back({pl.name, pl.bubbleCharacter, pl.toadColour, pl.yoshiColour, true});
+                    }
+                    const bool joined = st.mode == g2c::CoopStatus::Mode::Joined;
+                    js.maxPlayers = joined || st.mode == g2c::CoopStatus::Mode::Hosting ? guest.coopNet->maxPlayers() : 0;
+                    js.heroCharacter = guest.machine ? guest.machine->qolValue(g2c::Qol::Character) : settings.qol[static_cast<int>(g2c::Qol::Character)];
+                    if (hosting) {
+                        js.status = cover.booting ? "Hosting: starting the game on your save..." : cover.pendingPlay ? "Hosting: opening your save file..." : "Hosting: getting your galaxy ready...";
+                        if (!st.roomCode.empty()) js.status += "  Room code " + st.roomCode;
+                        js.progress = cover.booting ? 0.4f : cover.pendingPlay ? 0.65f : 0.85f;
+                    } else if (joinWait.on) {
+                        js.error = !joinWait.error.empty();
+                        js.status = js.error ? joinWait.error : joined ? "Syncing " + host + "'s save..." : "Connecting to the Galactic Lobby...";
+                        js.progress = js.error ? -1.0f : joined ? 0.35f : 0.12f;
+                    } else {
+                        js.status = cover.booting ? "Starting the game on " + host + "'s save..." : cover.pendingPlay ? "Opening " + host + "'s save file..." : "Traveling to " + host + "'s galaxy...";
+                        js.progress = cover.booting ? 0.5f : cover.pendingPlay ? 0.7f : 0.88f;
+                    }
+                    // in a window at the back, so its Cancel button shows over it
+                    ImGui::SetNextWindowPos(ImVec2(0, 0));
+                    ImGui::SetNextWindowSize(d1);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
+                    ImGui::Begin("##joinscreen", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings |
+                                                              ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoFocusOnAppearing);
+                    g2c::drawJoinScreen(ImGui::GetWindowDrawList(), *canvas, guest.machine.get(), firstRun.titleFont(), firstRun.bodyFont(), exeDir() / "data", joinLogo, ImVec2(0, 0), d1, js);
+                    ImGui::End();
+                    ImGui::PopStyleVar(2);
                 } else {
-                    detail = cover.to == Cover::To::Menu ? "Back to the main menu..." : mounted.kind == Mount::Kind::Guest ? "Going to the host's stage..." : "Loading...";
+                    fg->AddRectFilled(g0, g1, IM_COL32(4, 10, 32, 255));
+                    const std::string& title = cover.title;
+                    const std::string detail = cover.to == Cover::To::Menu ? "Back to the main menu..." : "Loading...";
+                    ImFont* font = g2c::menuPanelFont() ? g2c::menuPanelFont() : ImGui::GetFont();
+                    const float bigPx = 30 * ui, smallPx = 17 * ui;
+                    const ImVec2 ts = font->CalcTextSizeA(bigPx, 1e9f, 0, title.c_str()), ds = font->CalcTextSizeA(smallPx, 1e9f, 0, detail.c_str());
+                    const float cx = (g0.x + g1.x) * 0.5f, cy = (g0.y + g1.y) * 0.5f;
+                    fg->AddText(font, bigPx, ImVec2(cx - ts.x * 0.5f, cy - ts.y - 6 * ui), IM_COL32(235, 242, 255, 255), title.c_str());
+                    fg->AddText(font, smallPx, ImVec2(cx - ds.x * 0.5f, cy + 6 * ui), g2c::menuMutedColour(), detail.c_str());
+                    // a little orbit of stars while it works
+                    const float t = static_cast<float>(SDL_GetTicks() / 1000.0);
+                    for (int k = 0; k < 5; k++) {
+                        const float a = t * 2.4f + k * 1.2566f;
+                        fg->AddCircleFilled(ImVec2(cx + std::cos(a) * 26 * ui, cy + 52 * ui + std::sin(a) * 9 * ui), (2.0f + k * 0.5f) * ui, IM_COL32(255, 220, 70, 120 + k * 27));
+                    }
                 }
-                ImFont* font = g2c::menuPanelFont() ? g2c::menuPanelFont() : ImGui::GetFont();
-                const float bigPx = 30 * ui, smallPx = 17 * ui;
-                const ImVec2 ts = font->CalcTextSizeA(bigPx, 1e9f, 0, title.c_str()), ds = font->CalcTextSizeA(smallPx, 1e9f, 0, detail.c_str());
-                const float cx = (g0.x + g1.x) * 0.5f, cy = (g0.y + g1.y) * 0.5f;
-                fg->AddText(font, bigPx, ImVec2(cx - ts.x * 0.5f, cy - ts.y - 6 * ui), IM_COL32(235, 242, 255, 255), title.c_str());
-                fg->AddText(font, smallPx, ImVec2(cx - ds.x * 0.5f, cy + 6 * ui), !joinWait.error.empty() ? g2c::menuBadColour() : g2c::menuMutedColour(), detail.c_str());
-                // a little orbit of stars while it works
-                const float t = static_cast<float>(SDL_GetTicks() / 1000.0);
-                for (int k = 0; k < 5 && joinWait.error.empty(); k++) {
-                    const float a = t * 2.4f + k * 1.2566f;
-                    fg->AddCircleFilled(ImVec2(cx + std::cos(a) * 26 * ui, cy + 52 * ui + std::sin(a) * 9 * ui), (2.0f + k * 0.5f) * ui, IM_COL32(255, 220, 70, 120 + k * 27));
-                }
-                if (joinWait.on) {
-                    ImGui::SetNextWindowPos(ImVec2(cx - 70 * ui, cy + 80 * ui));
-                    ImGui::SetNextWindowSize(ImVec2(140 * ui, 0));
-                    ImGui::SetNextWindowBgAlpha(0);
-                    ImGui::Begin("##joinwait", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
-                    if (g2c::menuPanelButton(joinWait.error.empty() ? "Cancel" : "Back", 124 * ui) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                if (joinWait.on) {  // its Cancel / Back button, at the top right, in the join screen's glass look
+                    const float u = std::min(d1.y, d1.x * 9 / 16) / 1080, bw = 220 * u, bh = 60 * u;
+                    ImGui::SetNextWindowPos(ImVec2(d1.x - 48 * u - bw, 36 * u));
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
+                    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, bh / 2);
+                    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 2 * u);
+                    ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(14, 22, 60, 200));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(45, 27, 78, 235));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(56, 189, 248, 200));
+                    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(140, 200, 255, 220));
+                    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(225, 240, 255, 255));
+                    ImGui::Begin("##joinwait", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_AlwaysAutoResize);
+                    if (ImFont* f = firstRun.titleFont()) ImGui::PushFont(f), ImGui::SetWindowFontScale(28 * u / f->FontSize);
+                    const bool pressed = ImGui::Button(joinWait.error.empty() ? "Cancel" : "Back", ImVec2(bw, bh));
+                    if (firstRun.titleFont()) ImGui::PopFont();
+                    ImGui::End();
+                    ImGui::PopStyleColor(5);
+                    ImGui::PopStyleVar(4);
+                    if (pressed || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                         if (joinWait.error.empty()) guest.coopNet->requestDisconnect();
                         joinWait = JoinWait{};
                     }
-                    ImGui::End();
                 }
             }
             if (!menuNotice.empty() && menuOpen && SDL_GetTicks() / 1000.0 - menuNoticeAt < 6) {

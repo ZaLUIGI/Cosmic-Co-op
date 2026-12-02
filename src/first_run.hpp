@@ -36,6 +36,7 @@ public:
     FirstRunAction frame(const MenuInput& in, const FirstRunStatus& status);
     // The system UI font loaded for this screen (nullptr: none found), for other ImGui pages.
     ImFont* bodyFont() const { return mBody; }
+    ImFont* titleFont() const { return mTitle; }
 
 private:
     ImFont* mTitle = nullptr;  // large bold

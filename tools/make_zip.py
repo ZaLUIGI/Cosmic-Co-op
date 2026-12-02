@@ -25,7 +25,7 @@ assert ('v%s Beta' % version).encode() in exe, 'Galaxy2Coop.exe is not a release
 howto = open(os.path.join(repo, 'tools', 'release', 'HOW TO PLAY.txt'), encoding='utf-8').read()
 files = ['Galaxy2Coop.exe', 'dxcompiler.dll', 'dxcompiler-LICENSE-LLVM.txt', 'dxcompiler-LICENSE-MIT.txt',
          'data/coop_sync_actors.txt', 'data/coop_sync_bosses.txt', 'data/sb4e01_symbols.txt']
-for sub in ('data/flags', 'mods/ObjectData', 'mods/icons', 'mods/voices'):
+for sub in ('data/flags', 'data/loading', 'mods/ObjectData', 'mods/icons', 'mods/voices'):
     for root, _, names in os.walk(os.path.join(bin_, sub)):
         for n in sorted(names):
             files.append(os.path.relpath(os.path.join(root, n), bin_).replace('\\', '/'))

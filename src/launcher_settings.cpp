@@ -53,7 +53,6 @@ bool LauncherSettings::load(const fs::path& path) {
         else if (k == "coop_public") coopPublic = b;
         else if (k == "coop_port") coopPort = std::clamp(std::atoi(v.c_str()), 1, 65535);
         else if (k == "coop_max_players") coopMaxPlayers = std::clamp(std::atoi(v.c_str()), 2, 16);
-        else if (k == "coop_mode") coopSharedCampaign = v != "free_roam";
         else if (k == "coop_stars") coopSharedStars = v != "race";
         else if (k == "coop_interaction") coopInteraction = v == "off" ? 0 : v == "pvp" ? 2 : 1;
         else if (k == "last_profile") lastProfile = v.substr(0, 63);
@@ -121,7 +120,6 @@ bool LauncherSettings::save(const fs::path& path) const {
     out << "coop_public=" << (coopPublic ? 1 : 0) << "\n";
     out << "coop_port=" << coopPort << "\n";
     out << "coop_max_players=" << coopMaxPlayers << "\n";
-    out << "coop_mode=" << (coopSharedCampaign ? "shared_campaign" : "free_roam") << "\n";
     out << "coop_stars=" << (coopSharedStars ? "shared" : "race") << "\n";
     out << "coop_interaction=" << (coopInteraction == 0 ? "off" : coopInteraction == 2 ? "pvp" : "coop") << "\n";
     out << "last_profile=" << lastProfile << "\n";
