@@ -7,6 +7,7 @@
 #include "gx/soft_renderer.hpp"
 #include "gx/worker.hpp"
 #include "hle/disc_patch.hpp"
+#include "mods.hpp"
 #include "ppc/jit.hpp"
 
 #include "png.hpp"
@@ -488,8 +489,9 @@ void Machine::loadTexturePack() {
     if (const char* e = std::getenv("G2C_TEXTURES")) dirs.push_back(e);
     if (const char* e = std::getenv("G2C_DUMP_TEXTURES")) dump = e;
     std::error_code ec;
-    for (const fs::path& r : patchRoots) {
-        if (r.filename() != "mods") continue;
+    for (auto it = patchRoots.rbegin(); it != patchRoots.rend(); ++it) {  // a later mod's picture wins
+        const fs::path& r = *it;
+        if (!isModRoot(r)) continue;
         dirs.push_back(r / "textures");
         if (dump.empty() && fs::is_directory(r / "textures_dump", ec)) dump = r / "textures_dump";
     }

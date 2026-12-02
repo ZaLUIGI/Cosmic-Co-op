@@ -11,6 +11,7 @@
 
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace g2c {
 
@@ -21,9 +22,10 @@ std::filesystem::path coopYoshiPatchRoot();
 // Returns false with err set when Yoshi's archive is missing or unexpected.
 bool ensureCoopYoshis(const std::filesystem::path& gameData, const std::filesystem::path& patchRoot, std::string& err);
 
-// The mods folder's costumes (characters.hpp) for other players' puppets: patchRoot/ObjectData/
-// Coop<name><slot>.arc (coopCostumeArchive), one copy per player slot, so each puppet has textures of
-// its own to show its player's power-up in. Written when the mods archives change.
-bool ensureCoopCostumes(const std::filesystem::path& modsObjects, const std::filesystem::path& patchRoot, std::string& err);
+// The costumes of the mods folder and the mods that are on (`modRoots`, a later one wins; characters.hpp)
+// for other players' puppets: patchRoot/ObjectData/Coop<name><slot>.arc (coopCostumeArchive), one copy
+// per player slot, so each puppet has textures of its own to show its player's power-up in. Written
+// when the mods archives change.
+bool ensureCoopCostumes(const std::vector<std::filesystem::path>& modRoots, const std::filesystem::path& patchRoot, std::string& err);
 
 }  // namespace g2c

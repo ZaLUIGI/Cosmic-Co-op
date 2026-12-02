@@ -10,6 +10,7 @@
 
 #include "launcher_settings.hpp"
 #include "layout/nw4r_layout.hpp"
+#include "mods.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -89,7 +90,7 @@ public:
     static void drawCredits(ImDrawList* dl, float x0, float y0, float x1, float y1, bool mainPage);
 
 private:
-    enum class Page { Main, Settings, ComingSoon, Controls, Warp, Gameplay, Characters };
+    enum class Page { Main, Settings, ComingSoon, Controls, Warp, Gameplay, Characters, Mods };
     enum class Anim { Idle, Appear, SelectIn, Wait, SelectOut, Decide };
     struct Button {
         lyt::LayoutInstance inst;
@@ -122,6 +123,8 @@ private:
     void listCharacters();
     void characterLabels(const LauncherSettings& settings);
     MenuAction updateCharacters(const MenuInput& in, LauncherSettings& settings, float lx, float ly, float frames);
+    void modLabels();
+    MenuAction updateMods(const MenuInput& in, LauncherSettings& settings, float lx, float ly, float frames);
     void makeRow(Button& b, float centre);
     void setRow(Button& b, const std::string& name, const std::string& value = {}, const std::string& value2 = {});
     void setHelp(const std::string& text);
@@ -151,6 +154,9 @@ private:
     int mCoopTab = 0;                               // after MenuAction::OnlineCoop: 0 host, 1 join
     std::vector<int> mCharRows;                     // the characters offered, by row
     std::filesystem::path mMods;                    // the player's mods folder (Wario's and Waluigi's models)
+    std::vector<ModFolder> mModList;                // Settings > Mods: the mod folders, in order
+    int mModSel = 0, mModTop = 0;                   // its selected row, first visible row
+    bool mModsChanged = false;                      // a mod turned on or off or moved: applies at the next start
     std::string mWarpStage;
     int mWarpMission = 1;
     int mAnimTicks = 0;

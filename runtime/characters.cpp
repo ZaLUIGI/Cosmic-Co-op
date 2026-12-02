@@ -3,6 +3,7 @@
 #include "characters.hpp"
 
 #include "machine.hpp"
+#include "mods.hpp"
 
 #include <bit>
 #include <cmath>
@@ -128,17 +129,21 @@ void Machine::installCharacters() {
     installCoopWorld();
     installCoopBubble();
 
-    // Voice clips: mods/voices/<character>/<action>/*.wav (the mods folder is a patch root).
+    // Voice clips: voices/<character>/<action>/*.wav in the mods folder or a mod (patch roots; a later
+    // mod's folder for a character wins), a mod character's voices/<action>/ in its own folder.
     {
-        std::filesystem::path root;
-        for (const std::filesystem::path& r : patchRoots)
-            if (r.filename() == "mods") root = r / "voices";
-        if (const char* e = std::getenv("G2C_VOICES")) root = e;
-        if (!root.empty()) {
-            const QolInfo& q = qolInfo(Qol::Character);
-            voices.load(root, std::vector<std::string>(q.ids, q.ids + q.count));
-            log("[chars] voice clips: " + std::to_string(voices.clipCount()) + " from " + root.string());
+        namespace fs = std::filesystem;
+        const QolInfo& q = qolInfo(Qol::Character);
+        std::vector<fs::path> dirs(q.count);
+        std::error_code ec;
+        for (int c = 0; c < q.count; c++) {
+            for (const fs::path& r : patchRoots)
+                if (isModRoot(r) && fs::is_directory(r / "voices" / q.ids[c], ec)) dirs[c] = r / "voices" / q.ids[c];
+            if (const fs::path own = customCharacterFolder(c); !own.empty() && fs::is_directory(own / "voices", ec)) dirs[c] = own / "voices";
+            if (const char* e = std::getenv("G2C_VOICES")) dirs[c] = fs::path(e) / q.ids[c];
         }
+        voices.load(dirs);
+        if (voices.clipCount()) log("[chars] voice clips: " + std::to_string(voices.clipCount()));
     }
 
     // G2C_J3D_DEBUG=1 (testing): the model loader's steps, for checking a converted model.

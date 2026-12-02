@@ -24,6 +24,11 @@ Playing together
   friend's head shows over the galaxy they're in.
 - Characters: Settings > Character (Wario, Waluigi, Peach, Rosalina, Daisy and more).
 
+Mods
+- Put each mod in its own folder inside mods\ and turn it on in Settings > Mods.
+  MODDING.md explains how to make costumes, new characters, voices, icons and
+  texture packs.
+
 If it crashes
 A folder appears in crash_reports\ next to the exe (the message box tells you which).
 Zip that folder and send it, with what you were doing at the time.

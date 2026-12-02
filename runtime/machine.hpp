@@ -278,6 +278,8 @@ public:
     // A character's head icon for the tags (character_icons.cpp) in the given Toad and Yoshi colours
     // (Qol order), w x h RGBA (packRgba), from the disc; empty when the disc's files aren't there.
     std::vector<u32> coopCharacterIcon(int character, int toadColour, int yoshiColour, int& w, int& h);
+    // A checkpoint flag's emblem picture, data/flags/<name>.tga (empty when there is none)
+    std::vector<u32> flagEmblem(const std::string& name, int& w, int& h);
     // Shared world (coop_world.cpp): a warp to another player (their id; the frontend sets it,
     // -1 none), and short notices for the overlay ("<name> got the star!"), the ones still showing.
     std::atomic<int> coopWarpTo{-1};
@@ -384,6 +386,8 @@ private:
     // added calls that apply other players' events (mCoopApplying is set while they run).
     bool coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario, u32 r13, std::vector<GuestChain::Call>& calls);
     void coopNotice(const std::string& text);
+    // coop_world.cpp: a nerve address from the network is accepted only if it is a real Nerve (see there)
+    bool realNerve(u32 addr) const;
     std::shared_ptr<struct CoopWorldState> mCoopWorld;
     // players touching each other and their puppets' dust (coop_interact.cpp): calls added to the frame's chain
     bool coopInteractFrame(u32 actor, const std::string& galaxy, s32 scenario, std::vector<GuestChain::Call>& calls);

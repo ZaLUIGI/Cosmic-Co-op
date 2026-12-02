@@ -119,6 +119,7 @@ std::vector<u8> encodeInfo(const CoopPlayerInfo& p) {
     w.u8_(p.toadColour);
     w.u8_(p.yoshiColour);
     w.u8_(p.bubbleCharacter);
+    w.str(p.mods, kCoopModsLen);
     return w.b;
 }
 
@@ -132,6 +133,8 @@ bool decodeInfo(Reader& r, CoopPlayerInfo& p) {
     p.toadColour = r.u8_();
     p.yoshiColour = r.u8_();
     p.bubbleCharacter = r.u8_();
+    p.mods = r.str(kCoopModsLen);
+    p.modsKnown = true;
     p.present = true;
     return r.ok && p.id < kCoopMaxPlayers;
 }
@@ -623,12 +626,13 @@ void CoopNet::startHost(int port, int maxPlayers, const CoopRules& rules, bool r
     a.host = ENET_HOST_ANY;
     a.port = static_cast<enet_uint16>(port);
     mHost = enet_host_create(&a, static_cast<size_t>(mMaxPlayers - 1), static_cast<size_t>(CoopChannel::Count), 0, 0);
+    if (mHost) mHost->maximumPacketSize = kCoopMaxPacket;
     if (!mHost) {
         mMode = CoopStatus::Mode::Failed, mMessage = "Couldn't start hosting. Close any other copy of the game and try again.";
         say("[coop] can't host on port %d\n", port);
         return;
     }
-    mHost->mtu = kCoopMtu;
+    mHost->mtu = kCoopMtu, mHost->maximumPacketSize = kCoopMaxPacket;
     mLocalId = 0;
     mLocal.id = 0, mLocal.present = true, mLocal.name = name();
     mMode = CoopStatus::Mode::Hosting;
@@ -657,7 +661,7 @@ void CoopNet::startJoin(const std::string& address, int port) {
         return;
     }
     mHost = enet_host_create(nullptr, 1, static_cast<size_t>(CoopChannel::Count), 0, 0);
-    if (mHost) mHost->mtu = kCoopMtu;
+    if (mHost) mHost->mtu = kCoopMtu, mHost->maximumPacketSize = kCoopMaxPacket;
     mServer = mHost ? enet_host_connect(mHost, &a, static_cast<size_t>(CoopChannel::Count), kCoopProtocol) : nullptr;
     if (!mServer) {
         if (mHost) enet_host_destroy(mHost), mHost = nullptr;
@@ -690,6 +694,35 @@ void CoopNet::setPlayer(const CoopPlayerInfo& p) {
     CoopRemote& r = mRemotes[p.id];
     const bool added = !r.info.present, changed = added || r.info.characterId != p.characterId;
     if (r.info.galaxy != p.galaxy || r.info.scenario != p.scenario) r.states.clear(), r.playTick = -1, r.sounds.clear(), r.soundStarted = false;
+    // their mods, first heard or changed, against this player's: a line naming what differs
+    if (p.modsKnown && (!r.info.modsKnown || r.info.mods != p.mods)) {
+        auto names = [](const std::string& list) {
+            std::vector<std::string> out;
+            for (std::size_t i = 0; i <= list.size();) {
+                std::size_t j = list.find('|', i);
+                if (j == std::string::npos) j = list.size();
+                if (j > i) out.push_back(list.substr(i, j - i));
+                i = j + 1;
+            }
+            return out;
+        };
+        const std::vector<std::string> theirs = names(p.mods), mine = names(mLocal.mods);
+        auto only = [](const std::vector<std::string>& a, const std::vector<std::string>& b) {
+            std::string out;
+            for (const std::string& n : a)
+                if (std::find(b.begin(), b.end(), n) == b.end()) out += (out.empty() ? "" : ", ") + n;
+            return out;
+        };
+        const std::string theyOnly = only(theirs, mine), youOnly = only(mine, theirs);
+        if (!theyOnly.empty() || !youOnly.empty()) {
+            std::string note = p.name + " has other mods than you (";
+            if (!theyOnly.empty()) note += "they have " + theyOnly + (youOnly.empty() ? "" : "; ");
+            if (!youOnly.empty()) note += "you have " + youOnly;
+            mNotes.push_back(note + "): things may look different between you");
+            if (mNotes.size() > 16) mNotes.erase(mNotes.begin());
+            say("[coop] %s\n", mNotes.back().c_str());
+        }
+    }
     r.info = p;
     r.info.present = true;
     if (changed) mRosterVersion++;
@@ -754,7 +787,7 @@ void CoopNet::sendWorld(const std::vector<u8>& payload, u8 to, bool actors, bool
 
 void CoopNet::takeWorld(std::vector<CoopWorldEvent>& out) {
     out.assign(mWorld.begin(), mWorld.end());
-    mWorld.clear();
+    mWorld.clear(), mWorldBytes = 0;
 }
 
 void CoopNet::receive(ENetPeer* from, u8 channel, const u8* data, std::size_t size) {
@@ -797,6 +830,7 @@ void CoopNet::receive(ENetPeer* from, u8 channel, const u8* data, std::size_t si
     }
     if ((channel == static_cast<u8>(CoopChannel::World) || channel == static_cast<u8>(CoopChannel::Actors)) && (type == kMsgWorld || type == kMsgWorldFast) && size >= 3) {
         const bool reliable = type == kMsgWorld;
+        if (size > kCoopMaxWorldPayload) return;  // (a real event is far smaller)
         CoopWorldEvent e;
         e.from = data[1], e.to = data[2];
         e.payload.assign(data + 3, data + size);
@@ -809,13 +843,15 @@ void CoopNet::receive(ENetPeer* from, u8 channel, const u8* data, std::size_t si
             else if (e.to != mLocalId && e.to < kCoopMaxPlayers) sendTo(mPeers[e.to], channel, fwd, reliable);
         }
         if (e.from == mLocalId || (e.to != kCoopEveryone && e.to != mLocalId)) return;
+        mWorldBytes += e.payload.size();
         mWorld.push_back(std::move(e));
-        while (mWorld.size() > 4096) mWorld.pop_front();
+        while (mWorld.size() > 4096 || mWorldBytes > kCoopMaxWorldQueueBytes) mWorldBytes -= mWorld.front().payload.size(), mWorld.pop_front();
         return;
     }
     if (channel != static_cast<u8>(CoopChannel::Session)) return;
     if (hosting) {
         if (type == kMsgHello) {
+            if (from->data) return;  // (this connection already has its slot)
             const u32 protocol = r.u32_();
             CoopPlayerInfo p;
             p.name = r.str(kCoopNameLen);
@@ -994,6 +1030,8 @@ void CoopNet::poll() {
         case ENET_EVENT_TYPE_DISCONNECT:
             if (mMode == CoopStatus::Mode::Hosting) {
                 const u8 id = static_cast<u8>(reinterpret_cast<std::uintptr_t>(ev.peer->data));
+                for (u8 i = 1; i < kCoopMaxPlayers; i++)
+                    if (mPeers[i] == ev.peer && i != id) mPeers[i] = nullptr, removePlayer(i);  // (every slot this connection held)
                 if (id > 0 && id < kCoopMaxPlayers && mPeers[id] == ev.peer) {
                     mPeers[id] = nullptr;
                     removePlayer(id);
@@ -1172,6 +1210,9 @@ void CoopNet::roomMessage(const RoomAddr& from, const u8* d, std::size_t n) {
     const u8 type = d[4];
     const bool fromRelay = mRoom.relayKnown && from.host == mRoom.relay.host && from.port == mRoom.relay.port;
     if (type == kRoomCode && mRoom.hosting && fromRelay && n >= 11) {
+        // a newer room server adds an 8-byte owner secret after the code; an older one doesn't (then none is sent)
+        mRoom.hasSecret = n >= 19;
+        if (mRoom.hasSecret) std::memcpy(mRoom.secret, d + 11, 8);
         const std::string code(reinterpret_cast<const char*>(d + 5), 6);
         if (code != mRoom.code) {
             mRoom.code = code;
@@ -1258,7 +1299,9 @@ void CoopNet::roomTick() {
         if (now >= mRoom.nextSendNs) {
             if (mRoom.code.empty()) {
                 if (now - mRoom.startNs > 6000000000ull && nextRelay("didn't answer")) return;
-                rawSend(mRoom.relay, roomMsg(kRoomRegister));
+                std::vector<u8> reg = roomMsg(kRoomRegister);
+                reg.push_back(1);  // (says this host can keep an owner secret: an older room server ignores it)
+                rawSend(mRoom.relay, reg);
                 mRoom.nextSendNs = now + (now - mRoom.startNs > 6000000000ull ? 2000000000ull : 500000000ull);
                 const std::string noCode = "Hosting, but couldn't get a room code.";
                 if (now - mRoom.startNs > 6000000000ull && mMessage != noCode) mMessage = noCode, say("[coop] no answer from the room server (%s)\n", relayName.c_str()), publish();
@@ -1278,6 +1321,7 @@ void CoopNet::roomTick() {
                     m.insert(m.end(), t.begin(), t.begin() + static_cast<std::ptrdiff_t>(n));
                 };
                 text(mLocal.name, 23), text(mLocal.galaxy, 47);
+                if (mRoom.hasSecret) m.insert(m.end(), mRoom.secret, mRoom.secret + 8);
                 rawSend(mRoom.relay, m);
                 mRoom.nextSendNs = now + 2000000000ull;
             }
@@ -1396,6 +1440,7 @@ void RoomBrowser::refresh(const std::string& relayHostPort) {
         s.nonce = static_cast<u32>(std::random_device{}());
         std::vector<u8> msg = roomMsg(10);
         be32(msg, s.nonce);
+        msg.resize(256, 0);  // (padded: the room server answers a short request with a short list, so this can't be used to flood others)
         ENetBuffer buf;
         buf.data = msg.data(), buf.dataLength = msg.size();
         enet_socket_send(m.sock, &s.addr, &buf, 1);

@@ -21,6 +21,7 @@
 #include "coop_net.hpp"
 #include "gx/texture.hpp"
 #include "machine.hpp"
+#include "mods.hpp"
 #include "recolor.hpp"
 
 #include <algorithm>
@@ -126,9 +127,11 @@ float toadFrame(int colour) {
 // A costume of the mods folder (characters.hpp: own outfit or fire outfit): puppets get a copy of their
 // own per player slot (coopCostumeArchive), painted in their player's power-up look.
 bool isModsCostume(const std::string& a) {
-    for (const CharacterInfo& ch : kCharacters)
+    for (int k = 0; k < static_cast<int>(Character::Count); k++) {
+        const CharacterInfo& ch = characterInfo(k);
         for (const char* n : {ch.fromMods ? ch.costume : nullptr, ch.modCostume, ch.modFire})
             if (n && a == n) return true;
+    }
     return false;
 }
 // A costume puppets paint in power-up colours: the mods ones, and Toad's and the Chimp's disc models
@@ -455,6 +458,7 @@ M34 hiddenMtx() {
 }  // namespace
 
 void Machine::installCoop() {
+    coopNet->setLocalMods(modNames(patchRoots));  // (co-op warns of players with other mods)
     auto st = std::make_shared<CoopState>();
     const u32 initHand = mSyms.addressOf("initHand__10MarioActorFv");
     const u32 behavior = mSyms.addressOf("updateBehavior__10MarioActorFv");

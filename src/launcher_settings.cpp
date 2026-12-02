@@ -43,6 +43,8 @@ bool LauncherSettings::load(const fs::path& path) {
         else if (k == "remember_menu") rememberMenu = b;
         else if (k == "debug_panel") debugPanel = b;
         else if (k == "last_menu_item") lastMenuItem = std::atoi(v.c_str());
+        else if (k == "mods_order") modsOrder = v;
+        else if (k == "mods_off") modsOff = v;
         else if (k == "coop_name") coopName = v.substr(0, 23);
         else if (k == "coop_address") coopAddress = v == "127.0.0.1:27015" ? std::string() : v.substr(0, 63);
         else if (k == "relay_server") relayServer = v.empty() || v == kOldRelayServer || v == "wap-loops.tun.ply.gg:32944" || v == "51.170.134.149:27016,wap-loops.tun.ply.gg:32944" ? std::string(kDefaultRelayServer) : v.substr(0, 255); // old defaults, now loaded as the current one
@@ -110,6 +112,8 @@ bool LauncherSettings::save(const fs::path& path) const {
     out << "debug_panel=" << (debugPanel ? 1 : 0) << "\n";
     out << "last_menu_item=" << lastMenuItem << "\n";
     out << "coop_name=" << coopName << "\n";
+    out << "mods_order=" << modsOrder << "\n";
+    out << "mods_off=" << modsOff << "\n";
     out << "coop_address=" << coopAddress << "\n";
     out << "relay_server=" << relayServer << "\n";
     out << "room_server_here=" << (roomServerHere ? "on" : "off") << "\n";

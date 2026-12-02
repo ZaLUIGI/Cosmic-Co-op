@@ -19,6 +19,8 @@ CrystalCageS
 CrystalCageM
 CrystalCageL
 KeySwitch
+StarPieceCluster
+StarPieceClusterRock
 TreasureBox
 TreasureBoxEmpty
 TreasureBoxKinokoOneUp
@@ -159,3 +161,7 @@ FlipPanelReverse
 # Gourmet Lumas (the hungry Luma that becomes a planet): star bits fed by anyone count on one
 # meter for everyone
 TicoFatStarPiece
+
+[markers]
+# checkpoint flags: the restart point a flag sets is shared (kWorldCheckpoint), the flag itself is each player's
+RestartObj

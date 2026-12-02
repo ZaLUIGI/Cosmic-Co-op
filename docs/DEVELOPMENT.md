@@ -4,7 +4,7 @@ A native PC port of Super Mario Galaxy 2 built by static recompilation. `tools/d
 
 **No game code or data is included in this repository.** You provide your own legally dumped SMG2 (USA, `SB4E01`). The lifted C++ is generated into the build directory from your DOL; don't commit it or redistribute it.
 
-See [Build](#build-windows-vs-2022-build-tools--cmake) below for how to build.
+See [ROADMAP.md](ROADMAP.md) for the feature plan, and [Build](#build-windows-vs-2022-build-tools--cmake) below for how to build.
 
 ## Status: Phase 3 (first pixels): in-game, Mario playable in the opening stage
 With a Dolphin-extracted SB4E01 disc, the retail `main.dol` boots under the PowerPC interpreter. It runs through:
@@ -419,6 +419,13 @@ Fixes that got the title backdrop and the menus working:
 - Finding the hashes: make a folder `mods/textures_dump` (or set `G2C_DUMP_TEXTURES=<dir>`), and every texture the game draws is written there once as `<hash>_<width>x<height>.png`. Edit or upscale a dumped picture, keep the hash at the start of its name, and put it in `mods/textures`. `G2C_TEXTURES=<dir>` (testing) reads a pack from another folder.
 - The PNG reader is the port's own (no new library): non-interlaced grey, grey+alpha, RGB, RGBA and palette PNGs at 1 to 16 bits per channel, with tRNS transparency. DDS files aren't read. The replacement has no mipmaps; the GPU samples its full-size picture. Only the GPU renderer uses packs.
 - Tested on the file select: a dump wrote its 85 textures; a pack with a 4x cyan version of the file numbers (`B2E99C7A8FE888EA`, 64x128, as 256x512 in a subfolder) and a 512x512 checkerboard for a 128x128 texture drew both (the numbers came out cyan and sharp, in place).
+
+**Mods, one folder each** (`runtime/mods.*`, Settings > Mods in `src/title_menu.cpp`; the player's guide is `MODDING.md`)
+- `mods/<Name>/` is a mod: every subfolder of `mods` but the disc's own folder names (`ObjectData`, `LayoutData`, ...: whatever `game_data/files` has) and `icons`, `voices`, `textures`, `textures_dump`, which stay the mods folder's own (the shipped character pack, always on). Each mod that is on is one more patch root after `mods` itself, in the player's order (`mods_order=`, `mods_off=` in settings.ini, names `|`-separated; folders not named there follow by name), so a later mod wins for disc files, and the icon, voice and texture lookups that took the root named `mods` now take every mod root (`isModRoot`), the last one first.
+- The Mods page: a row per mod folder, On / Off (Enter or a click), Left / Right move it up or down; written to settings.ini at once, used at the next start (the patch roots are fixed at boot). The Settings page gained a row (item 10; Debug Warp is 11, Back 12); past 9 rows they sit closer together so the page keeps its height.
+- **Mod characters**: four more slots, `Character::Custom1..4` (settings ids `custom1..4`). A mod with a `character.ini` (`name`, `model`, `base=mario|luigi`, `size`, `height`, `speed`, `jump`, `turn`, `voice_pitch`) fills the next free slot when the mods load (`modRoots`), as a mods costume (`fromMods`) whose archive is the mod's `ObjectData/<model>.arc`; `characterInfo` returns the slot's runtime entry (`customCharacter`). The character list offers a slot only when filled. Its icon is the mod's `icon.tga`, its voices the mod's `voices/<action>/`. Empty slots show as Mario.
+- **Co-op**: `CoopPlayerInfo::mods` (protocol 25) carries each player's mods that are on (`modNames`); when another player's list first arrives or changes and differs from this one's, `CoopNet::takeNotes` gives a line for the overlay ("<name> has other mods than you (they have X; you have Y)"). A mod character is the slot number on the wire, so the others need the same mods in the same order to see it.
+- Headless: `G2C_MODS=1` puts every mod on (by name), `G2C_MODS_OFF=A|B` leaves some off; `G2C_PICK=<frame>:custom1` plays the first mod character.
 
 **Audio effects** (`audio_effects=on|off`, Settings > Gameplay, on by default; `runtime/hle/dsp_mixer.cpp`)
 - The port's replacement for JAudio2's DSP program now does what it left out:

@@ -645,6 +645,26 @@ def encode_rgb5a3(img):
     return bytes(out)
 
 
+def fill_outside_uv(img, tris):
+    # Texels no triangle uses take the colour of the nearest one that is used, so the shrink and the
+    # game's filtering never mix a neighbouring piece's colour (or a ripped texture's blurry halo)
+    # into a piece's edge: those mixes showed as pale jagged fringes at seams and outlines.
+    from PIL import ImageDraw
+    from scipy import ndimage
+    w, h = img.size
+    mask = Image.new('L', (w, h), 0)
+    draw = ImageDraw.Draw(mask)
+    for t in tris:
+        t = t - np.floor(t.min(0))  # (a repeating texture: the triangle's own tile)
+        draw.polygon([(u * w, v * h) for u, v in t], fill=255)
+    used = ndimage.binary_dilation(np.asarray(mask) > 0, iterations=2)  # (the pieces' own painted rims)
+    if not used.any() or used.all():
+        return img
+    a = np.asarray(img.convert('RGBA'))
+    iy, ix = ndimage.distance_transform_edt(~used, return_indices=True)[1]
+    return Image.fromarray(a[iy, ix], 'RGBA')
+
+
 def pow2(n, cap):
     p = 8
     while p < n and p < cap: p *= 2
@@ -727,20 +747,31 @@ def build_mat3(tables, entry, ind, mat_names, double_sided=None, cut=None, tex_r
         st = bytearray(t[20][si * 20: si * 20 + 20]); edit(st)
         tev.extend(st); return len(tev) // 20 - 1
     plain, cut_stages, cut_comp, cut_zloc = list(stages), None, None, None
-    # tex_rim: the rim (stage 1's light x alpha0) taken times the texture instead of the light: it
+    # tex_rim: the rim (stage 1's light x alpha0) taken times the light x the texture: the light alone
     # lit a black moustache or brows pale blue where they turn from the light (Mario's own dark
-    # parts face forward); the texture's colours keep their shine
-    if tex_rim and stages[1] != 0xFFFF:
-        plain[1] = add_stage(stages[1], lambda st: st.__setitem__(2, 8))  # colour b: TEXC
+    # parts face forward); the texture alone made bright white wedges on white and yellow parts. A
+    # stage put in first leaves texture x light in C2, which stage 1 then takes as its colour b.
+    rim = tex_rim and stages[1] != 0xFFFF and stages[2] != 0xFFFF and stages[3] == 0xFFFF
+    if rim:
+        def tex_light(st):
+            st[1:9] = bytes([15, 8, 10, 15, 0, 0, 0, 1])  # 0 + TEXC x RASC, no scale, clamped
+            st[9] = 3                                    # into C2
+            st[10:18] = bytes([7, 7, 7, 0, 0, 0, 0, 1])  # alpha: APREV as it is
+            st[18] = 0
+        plain[1:4] = [add_stage(stages[2], tex_light), add_stage(stages[1], lambda st: st.__setitem__(2, 6)), stages[2]]  # colour b: C2
+        nums = list(t[19])
+        if 4 not in nums: nums.append(4)
+        four = nums.index(4)  # (the stage count's index)
+        t[19] = bytes(nums)
     # cut: materials whose texture is a cut-out (a sheet of round pieces). That material does no
     # alpha test, so a cut-out piece drew as a full square: the last stage's alpha becomes the
     # texture's, alpha >= 128 passes, and the depth test comes after the texture
     if cut and any(cut):
         cut_stages = list(plain)
-        last = max(k for k in range(16) if stages[k] != 0xFFFF)
+        last = max(k for k in range(16) if plain[k] != 0xFFFF)
         def alpha_tex(st):
             st[10:14] = bytes([7, 7, 7, 4]); st[14] = 0  # d = TEXA
-        cut_stages[last] = add_stage(stages[last], alpha_tex)
+        cut_stages[last] = add_stage(plain[last], alpha_tex)
         comps = [t[24][k * 8: k * 8 + 8] for k in range(len(t[24]) // 8)]
         want = bytes([6, 0x80, 0, 3, 0xFF, 0xFF, 0xFF, 0xFF])  # GEQUAL 128 AND LEQUAL 255
         if want not in comps: comps.append(want)
@@ -763,6 +794,12 @@ def build_mat3(tables, entry, ind, mat_names, double_sided=None, cut=None, tex_r
         struct.pack_into('>8H', e, 0x84, i, *([0xFFFF] * 7))  # texNo: this material's texture only
         if double_sided and re.search(double_sided, mat_names[i]): e[1] = culls.index(0)
         struct.pack_into('>16H', e, 0xE4, *plain)
+        if rim:  # the stage put in at 1 takes stage 2's order, swap and constants; the rest move up one
+            e[4] = four
+            for at, size in ((0x9C, 1), (0xAC, 1), (0xBC, 2), (0x104, 2)):
+                vals = e[at:at + 16 * size]
+                e[at + size:at + 16 * size] = vals[:15 * size]
+                e[at + size:at + 2 * size] = vals[2 * size:3 * size]
         if cut_stages and cut[i]:
             struct.pack_into('>16H', e, 0xE4, *cut_stages)
             e[5] = cut_zloc
@@ -951,7 +988,7 @@ def build_bmd(mesh, mat3, tex_size, flip_v):
     # alpha RGB5A3
     hdrs, datas, cuts = [], [], []
     for m in used:
-        img = mesh.materials[m][1]
+        img = fill_outside_uv(mesh.materials[m][1], UV[F[FM == m]])
         w, h = pow2(img.width, tex_size), pow2(img.height, tex_size)
         img = img.resize((w, h), Image.LANCZOS)
         if m in getattr(mesh, 'hard_alpha', ()):  # (a cut-out stays clear or solid once resized)

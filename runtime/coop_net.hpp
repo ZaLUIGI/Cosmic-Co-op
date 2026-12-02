@@ -41,9 +41,15 @@ constexpr int kCoopMaxPlayers = 16;
 constexpr int kCoopMaxParts = 8;       // models per player (a costume, or Mario's body, face and hands; Yoshi and his hands)
 constexpr int kCoopMaxJoints = 160;    // joints per model
 constexpr int kCoopNameLen = 24;       // player name, NUL included
+constexpr int kCoopModsLen = 240;      // CoopPlayerInfo::mods
 constexpr int kCoopArchiveLen = 32;    // model archive name (ObjectData/<name>.arc), NUL included
 constexpr int kCoopGalaxyLen = 48;     // stage name, NUL included
-constexpr u32 kCoopProtocol = 24;  // 24: flip panels, chests and keys, Bullet Bill drivers; 23: kMsgQol (the host's gameplay options apply to everyone)
+// Limits on what a peer can make this copy hold: the biggest packet ENet reassembles (a save is at most
+// 1 MiB), a world event's payload, and the bytes of world events waiting to be taken.
+constexpr std::size_t kCoopMaxPacket = (1u << 20) + 64 * 1024;
+constexpr std::size_t kCoopMaxWorldPayload = 64 * 1024;
+constexpr std::size_t kCoopMaxWorldQueueBytes = 4 * 1024 * 1024;
+constexpr u32 kCoopProtocol = 25;  // 25: each player's mods in CoopPlayerInfo; 24: flip panels, chests and keys, Bullet Bill drivers; 23: kMsgQol (the host's gameplay options apply to everyone)
                                      // 22: kWorldStarKept (Odyssey mode / non-stop Green Stars in co-op)
                                      // 21: character 5 is Princess Luigi (was Cosmic Mario); suits and costume copies on puppets
 constexpr u8 kCoopEveryone = 0xFF;
@@ -116,6 +122,9 @@ struct CoopPlayerInfo {
     // The character they chose (characterId is the one shown: Luigi is Mario until the game plays
     // him), for their co-op bubble's colour and size: Luigi's is green from the start.
     u8 bubbleCharacter = 0;
+    // The mods they have on (mods.hpp modNames: names '|'-separated, in order), once their info came.
+    std::string mods;
+    bool modsKnown = false;
 };
 
 // An animation name as PlayerState::bckAnimHash carries it (FNV-1a; never 0).
@@ -294,6 +303,10 @@ public:
     void setBubbleCharacter(u8 c) { mLocal.bubbleCharacter = c; }  // as last set (setLocalInfo): its stage, character...
     // This player's character and stage; sent to the others when they change.
     void setLocalInfo(u8 characterId, const std::string& galaxy, s32 scenario, u32 standIns, u8 toadColour, u8 yoshiColour, u8 bubbleCharacter);
+    // This player's mods (mods.hpp modNames), sent with its info. A player whose mods differ gets a
+    // line in takeNotes ("<name> has other mods than you ..."), for the overlay.
+    void setLocalMods(const std::string& mods) { mLocal.mods = mods.substr(0, kCoopModsLen - 1), mLocal.modsKnown = true; }
+    void takeNotes(std::vector<std::string>& out) { out.swap(mNotes), mNotes.clear(); }
     int maxPlayers() const { return mMaxPlayers; }  // the session's (hosting: this one's; joined: the host's)
     void sendState(const PlayerState& s);
     // The last state sent, sent again: this player's Mario stopped in a stage still up (the pause menu,
@@ -364,6 +377,8 @@ private:
         int relayIx = 0;        // which of mRelayAddr's comma-separated room servers is in use
         bool notFound = false;  // joining: some room server answered "no such room"
         std::string code;
+        bool hasSecret = false;  // hosting: the room server gave this room an owner secret (sent in each heartbeat)
+        u8 secret[8] = {};
         u64 startNs = 0, nextSendNs = 0;
         std::vector<RoomPair> pairs;  // hosting: players who joined by code
         // joining
@@ -403,6 +418,7 @@ private:
     u8 mLocalId = 0;
     int mMaxPlayers = kCoopMaxPlayers;
     CoopPlayerInfo mLocal;
+    std::vector<std::string> mNotes;  // takeNotes
     // setNetSim: packets received, held until their time (by time, in arrival order on a tie)
     struct HeldPacket {
         ENetPeer* peer;
@@ -421,6 +437,7 @@ private:
     std::array<std::atomic<int>, kQolCount> mSentQol;  // hosting: as last sent (written by the guest thread, read by the network thread on a join)
     std::vector<u8> encodeQol() const;
     std::deque<CoopWorldEvent> mWorld;  // received, not taken yet
+    std::size_t mWorldBytes = 0;        // the payloads in mWorld
     // kMsgSave: hosting, what is sent (under mLock); joined, what came and whether it has
     std::vector<u8> mSaveBytes;
     int mSaveFile = 1;

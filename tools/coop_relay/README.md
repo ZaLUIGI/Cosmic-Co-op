@@ -56,21 +56,25 @@ Integers are big-endian. Every control message is `"G2CR"` + type byte; everythi
 
 | Type | Name | Fields | Direction |
 |---|---|---|---|
-| 1 | HOST_REGISTER | none | host -> relay, replies ROOM |
-| 2 | ROOM | code[6] | relay -> host |
-| 3 | HOST_HEARTBEAT | code[6], then optionally: flags u8 (1 public, 2 full), players u8, maxPlayers u8, scenario u8, nameLen u8 + name, stageLen u8 + stage | host -> relay, no reply |
+| 1 | HOST_REGISTER | optionally: version u8 (1 = this host can keep an owner secret) | host -> relay, replies ROOM |
+| 2 | ROOM | code[6], then, if the host sent the version byte: secret[8] | relay -> host |
+| 3 | HOST_HEARTBEAT | code[6], then optionally: flags u8 (1 public, 2 full), players u8, maxPlayers u8, scenario u8, nameLen u8 + name, stageLen u8 + stage, then, for a room with an owner secret: secret[8] | host -> relay, no reply |
 | 4 | JOIN | code[6], nonce u32 | guest -> relay |
 | 5 | JOIN_OK | nonce u32, hostIp u32, hostPort u16, guestId u16, flags u8 (1 try a direct connection first) | relay -> guest |
 | 6 | JOIN_FAIL | nonce u32, reason u8 (1 no such room, 2 relay full) | relay -> guest |
 | 7 | GUEST_COMING | guestIp u32, guestPort u16, guestId u16, flags u8 (1 hole-punch to the guest) | relay -> host |
 | 8 | PUNCH | nonce u32 | peer to peer only, ignored by relay |
-| 10 | LIST_REQUEST | nonce u32 | anyone -> relay, replies LIST |
+| 10 | LIST_REQUEST | nonce u32, optionally padding up to 256 bytes or more | anyone -> relay, replies LIST |
 | 11 | LIST | nonce u32, publicCount u8, count u8, then count entries: code[6], flags u8, players u8, maxPlayers u8, scenario u8, nameLen u8 + name, stageLen u8 + stage | relay -> asker |
 | 12 | DATA | guestId u16, then one ENet datagram | host <-> relay |
 
 **Relayed game traffic.** A guest going through the relay sends ENet's datagrams to the relay's port unchanged, from the address it sent JOIN from; the relay passes each to the room's host as `DATA {guestId, datagram}`. The host answers with `DATA {guestId, datagram}` from the address it registered from, and the relay sends the datagram on to that guest unchanged. The id is what tells the host's datagrams for different guests apart, as they all leave from one address. The game keeps ENet's datagrams to 1,200 bytes, so with the 7-byte header (and a tunnel's own) they never split. A guest link with no traffic for `--pair-timeout` seconds (default 30) is closed. A DATA from anyone but the room's host, or for an unknown id, is dropped, and so is a non-`G2CR` datagram from an address that never joined.
 
-**Public rooms.** A heartbeat with the summary fields describes the room; flag 1 makes it public (a heartbeat without them, as older hosts send, leaves it private). LIST returns the public rooms still alive (a room is deleted `--room-timeout` seconds after its last heartbeat), those that are not full first, then the oldest; at most 32 entries and 1,200 bytes, `publicCount` telling how many there are in all. Names are cut to 23 characters and stages to 47, printable ASCII only. One LIST per asking endpoint per half second; faster requests get no answer.
+**Public rooms.** A heartbeat with the summary fields describes the room; flag 1 makes it public (a heartbeat without them, as older hosts send, leaves it private). LIST returns the public rooms still alive (a room is deleted `--room-timeout` seconds after its last heartbeat), those that are not full first, then the oldest; at most 32 entries and 1,200 bytes, `publicCount` telling how many there are in all. Names are cut to 23 characters and stages to 47, printable ASCII only. One LIST per asking address per half second; faster requests get no answer (the 128-byte cut for short requests is under Limits).
+
+**Owner secret.** Room codes are public (they are shared and listed), so they can't prove who owns a room. A host that sends HOST_REGISTER with the version byte 1 gets a random 64-bit secret after the code in the ROOM reply (from the system's random device); from then on every HOST_HEARTBEAT for that room has to end with it (after the stage text), and a heartbeat without the right one is ignored, which also stops anyone from moving the room to another host address. A HOST_REGISTER without the version byte (hosts of 0.9.0 to 0.9.2) opens a room without a secret that works as before; the relay logs which kind it opened. Hosts that got no secret back (an older relay) send heartbeats without one.
+
+**Limits.** An address can hold at most 8 rooms and 64 guest links (loopback is exempt: a tunnel or a test shows every player as 127.0.0.1); the total caps stay 4096 and 4096. LIST is answered once per half second per address (per address and port for loopback). A LIST_REQUEST of 256 bytes or more (current clients pad theirs) gets the whole list; a shorter one (older clients) gets a list cut to 128 bytes, a few rooms, so a forged request can't use the relay to flood someone with a big answer. `publicCount` still tells how many rooms there are.
 
 Codes use `ABCDEFGHJKMNPQRSTUVWXYZ23456789`. A room whose host has not registered or sent a heartbeat for `--room-timeout` seconds (default 15) is deleted together with its guest links. IPs are the 4 address bytes in network order.
 

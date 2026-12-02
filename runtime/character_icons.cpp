@@ -32,6 +32,7 @@
 #include "hle/disc_patch.hpp"
 #include "hle/ios.hpp"
 #include "machine.hpp"
+#include "mods.hpp"
 #include "recolor.hpp"
 
 #include <algorithm>
@@ -268,19 +269,21 @@ Img readTga(const std::filesystem::path& p) {
     return img;
 }
 
-// The player's own icon for a character: <mods folder>/icons/<character's settings.ini name>.tga
-// (tools/icon2tga.py makes one from a picture), or G2C_ICONS=<dir> (testing). Empty for none.
+// The player's own icon for a character: icons/<character's settings.ini name>.tga in the mods folder or
+// a mod (a later mod's wins), a mod character's icon.tga in its own folder (tools/icon2tga.py makes one
+// from a picture), or G2C_ICONS=<dir> (testing). Empty for none.
 Img ownIconFile(int c, const std::vector<std::filesystem::path>& patchRoots, std::filesystem::path* from) {
     const std::string id = qolInfo(Qol::Character).ids[c];
-    std::vector<std::filesystem::path> dirs;
-    if (const char* e = std::getenv("G2C_ICONS")) dirs.push_back(e);
-    for (const std::filesystem::path& r : patchRoots)
-        if (r.filename() == "mods") dirs.push_back(r / "icons");
+    std::vector<std::filesystem::path> files;
+    if (const char* e = std::getenv("G2C_ICONS")) files.push_back(std::filesystem::path(e) / (id + ".tga"));
+    if (const std::filesystem::path own = customCharacterFolder(c); !own.empty()) files.push_back(own / "icon.tga");
+    for (auto it = patchRoots.rbegin(); it != patchRoots.rend(); ++it)
+        if (isModRoot(*it)) files.push_back(*it / "icons" / (id + ".tga"));
     std::error_code ec;
-    for (const auto& d : dirs)
-        if (std::filesystem::is_regular_file(d / (id + ".tga"), ec)) {
-            if (from) *from = d / (id + ".tga");
-            return readTga(d / (id + ".tga"));
+    for (const auto& f : files)
+        if (std::filesystem::is_regular_file(f, ec)) {
+            if (from) *from = f;
+            return readTga(f);
         }
     return {};
 }
@@ -468,6 +471,12 @@ std::vector<u32> Machine::coopCharacterIcon(int character, int toadColour, int y
     if (icon.w != orig.w || icon.h != orig.h) icon = orig;
     w = icon.w, h = icon.h;
     return icon.px;
+}
+
+std::vector<u32> Machine::flagEmblem(const std::string& name, int& w, int& h) {
+    const Img img = readTga(mDataDir / "flags" / (name + ".tga"));
+    w = img.w, h = img.h;
+    return img.px;
 }
 
 void Machine::installCharacterIcons() {

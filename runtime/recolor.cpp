@@ -148,6 +148,37 @@ void cmprRepaint(u8* data, u32 w, u32 h, const std::function<u32(u32, u32, u32)>
     }
 }
 
+void cmprRepaintEnds(u8* data, u32 w, u32 h, const std::function<u32(u32, u32, u32)>& f) {
+    for (u32 by = 0; by < h / 4; by++) {
+        for (u32 bx = 0; bx < w / 4; bx++) {
+            u8* b = data + blockOffset(w, bx, by);
+            const u16 c0 = be16(b), c1 = be16(b + 2);
+            const bool opaque = c0 > c1;  // (c0 <= c1: three colours and transparent)
+            const u32 x = bx * 4 + 2, y = by * 4 + 2;
+            const u32 e0 = from565(c0), e1 = from565(c1);
+            u16 n0 = to565(f(x, y, e0)), n1 = to565(f(x, y, e1));
+            if (n0 == c0 && n1 == c1) continue;
+            u32 bits = static_cast<u32>(b[4]) << 24 | static_cast<u32>(b[5]) << 16 | static_cast<u32>(b[6]) << 8 | b[7];
+            // keep the block's mode: its end colours in the order that mode needs, the picks with them
+            const bool swap = opaque ? n0 < n1 : n0 > n1;
+            if (swap) {
+                std::swap(n0, n1);
+                u32 out = 0;
+                for (int k = 0; k < 16; k++) {
+                    u32 q = (bits >> (30 - 2 * k)) & 3;
+                    if (opaque) q ^= 1;              // 0<->1, 2<->3 (the two thirds trade places)
+                    else if (q < 2) q ^= 1;          // 0<->1; the half and transparent stay
+                    out |= q << (30 - 2 * k);
+                }
+                bits = out;
+            }
+            if (opaque && n0 == n1) separate(n0, n1);
+            put16(b, n0), put16(b + 2, n1);
+            b[4] = static_cast<u8>(bits >> 24), b[5] = static_cast<u8>(bits >> 16), b[6] = static_cast<u8>(bits >> 8), b[7] = static_cast<u8>(bits);
+        }
+    }
+}
+
 bool cmprDrawEmblem(u8* data, u32 w, u32 h, const Glyph& glyph, u32 ink, u32 outline, Oval& oval) {
     std::vector<u32> px;
     decodeTextureBytes(data, textureByteSize(w, h, CMPR), w, h, CMPR, nullptr, 0, px);

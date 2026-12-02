@@ -78,8 +78,8 @@ inline constexpr std::array<QolInfo, kQolCount> kQolTable = {{
     {"keep_medals", "Medals count at once", {"off", "on"}, {"Off", "On"}, 2, 1},  // on by default
     {"nonstop_green", "Non-stop Green Stars", {"off", "on"}, {"Off", "On"}, 2, 1},  // on by default
     {"quick_pause", "Pause on a quick press", {"off", "on"}, {"Off", "On"}, 2, 1},  // on by default
-    {"character", "Character", {"mario", "luigi", "wario", "waluigi", "toad", "princess_luigi", "peach", "rosalina", "chimp", "yoshi", "daisy"},
-     {"Mario", "Luigi", "Wario", "Waluigi", "Toad", "Princess Luigi", "Peach", "Rosalina", "Chimp", "Yoshi", "Daisy"}, 11, 0},
+    {"character", "Character", {"mario", "luigi", "wario", "waluigi", "toad", "princess_luigi", "peach", "rosalina", "chimp", "yoshi", "daisy", "custom1", "custom2", "custom3", "custom4"},
+     {"Mario", "Luigi", "Wario", "Waluigi", "Toad", "Princess Luigi", "Peach", "Rosalina", "Chimp", "Yoshi", "Daisy", "Custom 1", "Custom 2", "Custom 3", "Custom 4"}, 15, 0},
     {"toad_color", "Toad colour", {"red", "blue", "yellow", "green", "purple"}, {"Red", "Blue", "Yellow", "Green", "Purple"}, 5, 0},
     {"yoshi_color", "Yoshi colour", {"green", "red", "blue", "yellow", "pink", "light_blue", "purple", "orange", "black", "white", "fire", "cyan", "olive"},
      {"Green", "Red", "Blue", "Yellow", "Pink", "Light blue", "Purple", "Orange", "Black", "White", "Fire", "Cyan", "Olive"}, 13, 0},

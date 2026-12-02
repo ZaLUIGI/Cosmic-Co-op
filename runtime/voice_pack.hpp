@@ -101,9 +101,9 @@ VoiceAction voiceActionOf(u32 soundId);
 
 class VoicePack {
 public:
-    // Loads every character's clips under `root` (mods/voices). Character names: `names[i]` is
-    // character i's folder.
-    void load(const std::filesystem::path& root, const std::vector<std::string>& names);
+    // Loads every character's clips: `dirs[i]` is character i's folder (mods/voices/<character>, or
+    // a mod's), holding one folder per action; empty for none.
+    void load(const std::vector<std::filesystem::path>& dirs);
     bool has(int character, VoiceAction a) const;
     // Whether the character has any clips: then Mario's voice is never heard for it.
     bool owns(int character) const;

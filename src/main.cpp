@@ -22,6 +22,7 @@
 #include "smoke_test.hpp"
 #include "save_manager.hpp"
 #include "characters.hpp"
+#include "mods.hpp"
 #include "save_picker.hpp"
 #include "save_profiles.hpp"
 #include "hle/ios.hpp"
@@ -587,8 +588,13 @@ int runHeadlessBoot(const char* dataDir, double millions) {
     }
     // G2C_MODS=1 (testing): the mods folder beside the executable served over the disc, as the
     // launcher does, so a costume archive (mods/ObjectData/Wario.arc) can be checked headless
+    // (every mod in it on, in name order, but those in G2C_MODS_OFF=<name>|<name>)
     if (const char* mods = std::getenv("G2C_MODS"); mods && std::string(mods) == "1") {
-        if (std::error_code ec; fs::is_directory(exeDir() / "mods", ec)) m.patchRoots.push_back(exeDir() / "mods");
+        if (std::error_code ec; fs::is_directory(exeDir() / "mods", ec)) {
+            m.patchRoots.push_back(exeDir() / "mods");
+            const char* off = std::getenv("G2C_MODS_OFF");
+            for (const fs::path& r : g2c::modRoots(g2c::listMods(exeDir() / "mods", fs::path(dataDir) / "files", "", off ? off : ""))) m.patchRoots.push_back(r);
+        }
     }
     if (!m.boot(dataDir, exeDir() / "data" / "sb4e01_symbols.txt", err)) {
         std::fprintf(stderr, "boot failed: %s\n", err.c_str());
@@ -1146,12 +1152,18 @@ int main(int argc, char** argv) {
         const fs::path yoshiRoot = g2c::coopYoshiPatchRoot();
         if (g2c::ensureCoopYoshis(dir, yoshiRoot, yoshiErr)) roots.push_back(yoshiRoot);
         else std::fprintf(stderr, "[coop] Yoshi colours unavailable: %s\n", yoshiErr.c_str());
-        // ... and the mods costumes, one copy per player slot, for other players' power-up colours
-        if (std::error_code ec; fs::is_directory(exeDir() / "mods" / "ObjectData", ec) && !g2c::ensureCoopCostumes(exeDir() / "mods" / "ObjectData", yoshiRoot, yoshiErr))
-            std::fprintf(stderr, "[coop] costume copies unavailable: %s\n", yoshiErr.c_str());
         // The player's own additions and replacements, laid out like the disc's files/ folder (for
-        // example mods/ObjectData/Wario.arc for the Wario character); served over everything else.
-        if (std::error_code ec; fs::is_directory(exeDir() / "mods", ec)) roots.push_back(exeDir() / "mods");
+        // example mods/ObjectData/Wario.arc for the Wario character), then each mod that is on
+        // (mods/<Name>/, Settings > Mods, in its order); served over everything else.
+        std::vector<fs::path> mods;
+        if (std::error_code ec; fs::is_directory(exeDir() / "mods", ec)) {
+            mods.push_back(exeDir() / "mods");
+            for (const fs::path& r : g2c::modRoots(g2c::listMods(exeDir() / "mods", dir / "files", settings.modsOrder, settings.modsOff))) mods.push_back(r);
+        }
+        // ... the mods costumes, one copy per player slot, for other players' power-up colours
+        if (!mods.empty() && !g2c::ensureCoopCostumes(mods, yoshiRoot, yoshiErr))
+            std::fprintf(stderr, "[coop] costume copies unavailable: %s\n", yoshiErr.c_str());
+        roots.insert(roots.end(), mods.begin(), mods.end());
         menu.setModsFolder(exeDir() / "mods");
         // Frame rate "Monitor": pictures per guest frame from the display's refresh rate.
         g2c::u32 multiple = 1;
@@ -2323,11 +2335,13 @@ int main(int argc, char** argv) {
             static FILE* windowPipe = nullptr;
             static int windowW = 0, windowH = 0;
             static g2c::u64 windowVi = 0;
-            const bool windowDue = dumpWindow && guest.machine && appState == g2c::AppState::Game && pictureCount != lastPictureCount;
+            const bool windowDue = dumpWindow && guest.machine && (appState == g2c::AppState::Game || appState == g2c::AppState::Intro || appState == g2c::AppState::TitleReveal || appState == g2c::AppState::MainMenu) &&
+                                   pictureCount != lastPictureCount;
             std::vector<g2c::u32> windowShot;
             if (!unchanged && canvas->begin(0.06f, 0.06f, 0.10f)) {
                 if (gameView && picture) canvas->image(picture, gameRect);
-                if (gameView && menuOpen && menu.usingLayouts()) menu.render();
+                static const bool hideMenu = std::getenv("G2C_HIDE_MENU") != nullptr;  // testing: the title screen without the buttons
+                if (gameView && menuOpen && menu.usingLayouts() && !hideMenu) menu.render();
                 if (gameView) menu.renderBackButton();
                 if (gameView) menu.renderPauseButtons();
                 canvas->end(ImGui::GetDrawData(), shotDue ? &shot : windowDue ? &windowShot : nullptr);

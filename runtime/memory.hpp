@@ -76,7 +76,9 @@ public:
 
     static constexpr u32 LOCKED_CACHE_SIZE = 16u * 1024;
 
-    WiiMemory() : mMem1(new u8[MEM1_SIZE]()), mMem2(new u8[MEM2_SIZE]()), mLc(new u8[LOCKED_CACHE_SIZE]()) {}
+    // Each buffer has 8 spare bytes: an access is checked at its first byte only, so one that starts
+    // in the last bytes of a region must not run past the allocation.
+    WiiMemory() : mMem1(new u8[MEM1_SIZE + 8]()), mMem2(new u8[MEM2_SIZE + 8]()), mLc(new u8[LOCKED_CACHE_SIZE + 8]()) {}
 
     // Hardware registers (0xCC/0xCD) and the CPU's direct EFB window (0xC8: GXPeek*/GXPoke*).
     static bool isMmio(u32 a) { return (a & 0xFE000000u) == 0xCC000000u || (a & 0xFF000000u) == 0xC8000000u; }

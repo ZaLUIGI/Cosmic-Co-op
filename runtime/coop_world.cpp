@@ -76,6 +76,10 @@ enum WorldKind : u8 {
     kWorldRaceGoal = 20,     // frames (a player reached a race's goal: Fluzzard, Jibberjay races)
     kWorldStarKept = 21,     // star id (kept by Odyssey mode / non-stop Green Stars: no stage clear; Machine::kWorldStarKeptKind)
     kWorldPanelFlip = 22,    // actor id, side (a FlipPanel turned: 1 yellow, 0 back)
+    kWorldBossLead = 23,     // stage key (the sender's own arena switch started the bosses here: they run on its game)
+    kWorldStarBits = 24,     // star bits (+/-: picked up, shot, fed, dropped): one counter for everyone
+    kWorldScore = 25,        // points (the Chimp's score attacks), besides those a coin or star bit gives
+    kWorldCheckpoint = 26,   // restart id, zone (a checkpoint flag touched: everyone restarts there)
 };
 
 // Spine (LiveActor +0x58; a state's NerveExecutor +0x04): its current and next nerve
@@ -130,6 +134,7 @@ enum ActorKind : u8 {
     kKindShot = 5,      // a launcher's shot (a LiveActor made in its init): fired by the host only
     kKindFed = 6,       // a Gourmet Luma ([fed]): what it's fed counts for everyone; never killed
     kKindPanel = 7,     // a FlipPanel ([panels]): which side is up is shared; never killed
+    kKindMarker = 8,    // [markers]: known by id only (checkpoint flags: what they set is shared, not the flag)
 };
 // LiveActor: clipped (MR::isClipped, LiveActorFlag +7); its velocity
 constexpr u32 kActorClipped = 0x77, kActorVelocity = 0x38;
@@ -261,7 +266,7 @@ u32 jmapHash(const char* s) {
 
 // Free low memory for the applied calls' arguments: a stage name, its JMapIdInfo, a position, and
 // switch slots (JMapIdInfo {id, zone} then SwitchIdInfo {JMapIdInfo*, bool global}, 16 bytes each).
-constexpr u32 kStageName = 0x80002F00, kStageIdInfo = 0x80002F40, kWarpPos = 0x80002F48;
+constexpr u32 kStageName = 0x80002F00, kStageIdInfo = 0x80002F40, kWarpPos = 0x80002F48, kRestartIdInfo = 0x80002F54;
 constexpr u32 kSwitchSlots = 0x80002F60, kSwitchSlotCount = 8;
 
 struct Bytes {
@@ -298,6 +303,7 @@ struct CoopWorldApply {
 
 struct CoopWorldState {
     std::map<u64, u8> switches;           // each switch as last known here (sent or applied): no repeats
+    std::set<s32> bossStartSwitches;      // the bosses' SW_A here (a SwitchArea turning one on is shared)
     std::deque<CoopWorldApply> pending;    // received for this stage, not applied yet
     u32 stage = 0;                         // this player's stage (stageKey), 0 between stages
     std::string galaxy;
@@ -347,11 +353,13 @@ struct CoopWorldState {
     std::array<u32, kCoopMaxPlayers> remoteStage{};  // each other player's stage, as last seen (the host: snapshots)
     // this stage's counters as everyone made them (sent or applied: what a late joiner is given)
     s32 coinSum = 0;
+    s32 bitsSum = 0;  // star bits here, everyone's (for a player arriving)
     u32 purpleSum = 0;
     std::set<s32> starsAppeared;  // Power Stars appeared here (each sent and applied once)
     std::set<u32> cagesBroken;    // CrystalCages broken here (each sent and applied once)
     std::set<u32> chestsOpened;   // treasure chests opened here (each sent and applied once)
     u32 owner = 0;                // the placed actor being set up (its id): a KeySwitch it makes is its key
+    int ownSwitches = 0;          // > 0: switches set now stay this player's (a star bit crystal breaking)
     u64 raceStart = 0;                // this player's race started (VI frame); 0 none
     std::vector<std::string> raceFinished;  // who reached the goal, in order (this race)
     std::set<u32> rescued;        // Silver Stars rescued here (ids)
@@ -368,6 +376,8 @@ struct CoopWorldState {
         u8 wantHidden = 0xFF;           // the others: the host's boss's model hidden (1) or shown (0); 0xFF: not known
         u8 sentHidden = 0xFF;           // the host: as last sent
         u64 sceneSince = 0;  // in one of its scenes since (isActionEnd's watch; 0: not in one), its animation moving
+        bool unclipped = false;  // the lead: its clipping turned off (a teammate is by it, this player far away)
+        std::vector<u32> firstNerves;  // its spines' nerves when first seen here (not started while the lead's are these)
         u32 sceneFrame = 0;  // (its animation's frame, as last seen there)
         int aim = -1;        // the player it goes for, the nearest (a teammate's id; -1: this player)
         u32 aimSince = 0;    // (bossTick when it last changed)
@@ -395,6 +405,7 @@ struct CoopWorldState {
     // who runs this stage's bosses: the player who was first here among those still here, else the
     // lowest id here (the host when it's here); the others follow it and send it their hits
     u8 bossLead = 0xFF;
+    u8 leadClaim = 0xFF;                       // the player whose arena switch started the bosses here (they lead)
     u64 stageSince = 0;                        // (when this player came into this stage: VI frame)
     struct Hit {
         u32 boss = 0, msg = 0;
@@ -427,7 +438,7 @@ struct CoopWorldState {
     bool spectateStarted = false;              // a teammate's watching just began (camera eases there)
     void resetStage() {
         switches.clear(), pending.clear(), deadIds.clear();
-        coinSum = 0, purpleSum = 0, starsAppeared.clear(), rescued.clear(), cagesBroken.clear(), chestsOpened.clear(), owner = 0, raceStart = 0, raceFinished.clear();
+        coinSum = 0, bitsSum = 0, purpleSum = 0, starsAppeared.clear(), rescued.clear(), cagesBroken.clear(), chestsOpened.clear(), owner = 0, raceStart = 0, raceFinished.clear();
     }
 };
 
@@ -496,6 +507,7 @@ void Machine::installCoopWorld() {
             else if (v == "[chips]") kind = kKindChip;
             else if (v == "[fed]") kind = kKindFed;
             else if (v == "[panels]") kind = kKindPanel;
+            else if (v == "[markers]") kind = kKindMarker;
             else if (v == "[silver stars]") kind = kKindStray;
             else if (v == "[projectiles]") kind = kKindLauncher;
             else if (v == "[thrown]") kind = kKindShot;
@@ -614,7 +626,7 @@ void Machine::installCoopWorld() {
         w->stage = 0, w->galaxy.clear();
         w->switches.clear(), w->pending.clear();
         w->actors.clear(), w->actorById.clear(), w->entrySeen.clear(), w->byModel.clear(), w->hostHere = false, w->drivenSpines.clear();
-        w->bosses.clear(), w->bossById.clear(), w->bossSpines.clear(), w->hits.clear(), w->followBoss = false, w->bossLead = 0xFF;
+        w->bossStartSwitches.clear(), w->bosses.clear(), w->bossById.clear(), w->bossSpines.clear(), w->hits.clear(), w->followBoss = false, w->bossLead = 0xFF, w->leadClaim = 0xFF;
         w->localHits.clear(), w->hitActors.clear(), w->spineIdx.clear(), w->hitDepth = 0, w->hitBoss = 0, w->hitReqs.clear();
         w->resetStage();
         return false;
@@ -679,17 +691,23 @@ void Machine::installCoopWorld() {
             const u32 id = (h ^ w->entrySeen[h]++ * 0x9E3779B1u) | 1;
             CoopWorldState::Boss b;
             b.id = id, b.cfg = &cfg;
-            if (trace) {
-                // its switches (SW_A starts a boss's fight), from its placement entry
+            {
+                // its switches, from its placement entry: SW_A starts its fight. Most are turned on by
+                // a SwitchArea round the arena, which is each player's own; the boss runs on the
+                // lead's game, so its SW_A from anyone's SwitchArea is shared (the stage switch hook)
+                // and the boss starts for whoever gets there first
                 const u32 data = mMem->read32(mMem->read32(c.gpr[4]));
                 const u32 fields = mMem->read32(data + 4), dataOff = mMem->read32(data + 8), entrySize = mMem->read32(data + 12);
                 const u32 entry = data + dataOff + mMem->read32(c.gpr[4] + 4) * entrySize;
                 std::string sw;
                 for (const char* f : {"SW_A", "SW_B", "SW_APPEAR", "l_id"})
                     for (u32 i = 0; i < fields; i++)
-                        if (mMem->read32(data + 16 + i * 12) == jmapHash(f))
-                            sw += std::string(" ") + f + "=" + std::to_string(static_cast<s32>(mMem->read32(entry + mMem->read16(data + 16 + i * 12 + 8))));
-                log("[world] boss " + name + " placed:" + sw);
+                        if (mMem->read32(data + 16 + i * 12) == jmapHash(f)) {
+                            const s32 v = static_cast<s32>(mMem->read32(entry + mMem->read16(data + 16 + i * 12 + 8)));
+                            sw += std::string(" ") + f + "=" + std::to_string(v);
+                            if (std::string(f) == "SW_A" && v >= 0) w->bossStartSwitches.insert(v);
+                        }
+                if (trace) log("[world] boss " + name + " placed:" + sw);
             }
             w->bosses[c.gpr[3]] = b, w->bossById[id] = c.gpr[3];
             return false;
@@ -858,17 +876,41 @@ void Machine::installCoopWorld() {
     // G2C_WORLD_COUNT=1 (testing): the stage's coin and purple coin counts, as the game gives them
     // (MR::getCoinNum / getPurpleCoinNum, asked by the HUD or the "count" test), logged on change
     if (std::getenv("G2C_WORLD_COUNT")) {
-        for (const char* fn : {"getCoinNum__2MRFv", "getPurpleCoinNum__2MRFv"}) {
-            const bool purple = fn[3] == 'P';
-            hookAfter(fn, [this, purple](CpuContext& c) {
-                static s32 last[2] = {-1, -1};
-                if (static_cast<s32>(c.gpr[3]) != last[purple]) last[purple] = static_cast<s32>(c.gpr[3]), log(std::string("[world] count: ") + (purple ? "purple coins " : "coins ") + std::to_string(last[purple]));
+        for (const char* fn : {"getCoinNum__2MRFv", "getPurpleCoinNum__2MRFv", "getStarPieceNum__2MRFv"}) {
+            const int k = fn[3] == 'P' ? 1 : fn[3] == 'S' ? 2 : 0;
+            hookAfter(fn, [this, k](CpuContext& c) {
+                static s32 last[3] = {-1, -1, -1};
+                static const char* what[3] = {"coins ", "purple coins ", "star bits "};
+                if (static_cast<s32>(c.gpr[3]) != last[k]) last[k] = static_cast<s32>(c.gpr[3]), log(std::string("[world] count: ") + what[k] + std::to_string(last[k]));
             });
         }
     }
     hook("incCoin__2MRFiP9LiveActor", [counter](CpuContext& c) {
         const s32 n = static_cast<s32>(c.gpr[3]);
         if (n > 0) counter(n, 0, 0, ("coins +" + std::to_string(n)).c_str());
+        return false;
+    });
+    // Star bits (MR::addStarPiece: picked up, shot, fed to a Luma, dropped when hurt) and the Chimp's
+    // points (fn_803769F0: ScoreAttackCounter's add, under every ScoreAttackFunction::score*): one
+    // count for everyone. A coin's or star bit's own points aren't sent: they come with it.
+    auto quiet = std::make_shared<int>(0);
+    for (const char* fn : {"incCoin__2MRFiP9LiveActor", "addStarPiece__2MRFi"}) {
+        hook(fn, [quiet](CpuContext&) { ++*quiet; return false; });
+        hookAfter(fn, [quiet](CpuContext&) { --*quiet; });
+    }
+    hook("addStarPiece__2MRFi", [w, send](CpuContext& c) {
+        if (const s32 n = static_cast<s32>(c.gpr[3]); n && w->stage) w->bitsSum += n;
+        if (const s32 n = static_cast<s32>(c.gpr[3])) send(kWorldStarBits, {static_cast<u32>(n)}, "star bits " + std::to_string(n));
+        return false;
+    });
+    hook("fn_803769F0", [send, quiet](CpuContext& c) {
+        if (const s32 n = static_cast<s32>(c.gpr[4]); n > 0 && !*quiet) send(kWorldScore, {static_cast<u32>(n)}, "points +" + std::to_string(n));
+        return false;
+    });
+    // A checkpoint flag (RestartObj::exeCollect, and the Chimp's challenge start) sets the restart
+    // point: everyone in the stage gets it
+    hook("setRestartMarioNo__2MRFRC10JMapIdInfo", [this, send](CpuContext& c) {
+        if (mMem->isMapped(c.gpr[3], 8)) send(kWorldCheckpoint, {mMem->read32(c.gpr[3]), mMem->read32(c.gpr[3] + 4)}, "checkpoint " + std::to_string(static_cast<s32>(mMem->read32(c.gpr[3]))));
         return false;
     });
     hook("decCoin__2MRFi", [counter](CpuContext& c) {
@@ -1337,7 +1379,26 @@ void Machine::installCoopWorld() {
                  // each player's own (shared, two players in different places would turn it back
                  // and forth). A spin area's (SpinSwitchArea: Flip-Swap) is shared.
                  const FuncSym* by = mSyms.containing(c.lr);
-                 if (by && by->name.find("__10SwitchArea") != std::string::npos) return false;
+                 if (by && by->name.find("__10SwitchArea") != std::string::npos) {
+                     // A boss's SW_A (its arena's switch) turned on here, while no boss here has
+                     // started anywhere: the bosses run on this player's game from now on (the lead
+                     // otherwise is the lowest id here, whose boss would wait for them to come). The
+                     // switch itself stays this player's own, so the others' games don't play its
+                     // intro (which moves their player into the arena): they follow this one's boss.
+                     const u32 sw = mMem->read32(c.gpr[3]);
+                     const u8 me = coopNet->localId();
+                     if (on && mMem->isMapped(sw, 4) && w->bossStartSwitches.count(static_cast<s32>(mMem->read32(sw))) && w->bossLead != me && w->leadClaim == 0xFF && w->stage) {
+                         bool started = false;
+                         for (const auto& [obj, b] : w->bosses)
+                             started = started || (b.wantSet && !b.firstNerves.empty() && b.want.size() >= b.firstNerves.size() &&
+                                                   !std::equal(b.firstNerves.begin(), b.firstNerves.end(), b.want.begin()));
+                         if (!started) {
+                             w->bossLead = me, w->leadClaim = me;
+                             send(kWorldBossLead, {w->stage}, "the bosses here run on this player's game: their arena's switch went on here first");
+                         }
+                     }
+                     return false;
+                 }
                  // Each player's own too: switches set by the music or a timer, which each copy runs
                  // in step on its own (the beat blocks: SoundSyncSwitch, RepeatTimerSwitch and the
                  // RepeatTimerSwitchingBlock nerves at fn_802F0EE0..fn_802F1290), by the time a
@@ -1347,6 +1408,7 @@ void Machine::installCoopWorld() {
                  static const u32 rtsbLo = mSyms.addressOf("control__25RepeatTimerSwitchingBlockFv");
                  static const u32 rtsbHi = mSyms.addressOf("fn_802F1290") ? mSyms.addressOf("fn_802F1290") + 0x24C : 0;
                  if (rtsbLo && rtsbHi && c.lr >= rtsbLo && c.lr < rtsbHi) return false;
+                 if (w->ownSwitches) return false;
                  if (by)
                      for (const char* own : {"15SoundSyncSwitch", "17RepeatTimerSwitch", "25CumulativeTimerSwitchArea", "18SwitchSynchronizer"})
                          if (by->name.find(own) != std::string::npos) return false;
@@ -1363,6 +1425,10 @@ void Machine::installCoopWorld() {
                  return false;
              });
     }
+    // A star bit crystal's break turns its switch on, which makes its star bits appear: the breaker's
+    // alone (the crystal itself goes for everyone: [items]), or every player got a burst of them
+    hook("exeBreak__16StarPieceClusterFv", [w](CpuContext&) { ++w->ownSwitches; return false; });
+    hookAfter("exeBreak__16StarPieceClusterFv", [w](CpuContext&) { --w->ownSwitches; });
     hook("onGlobalSwitchById__19StageSwitchFunctionFi", [this, w, send, switchKey](CpuContext& c) {
         if (mCoopApplying || !coopNet->active()) return false;
         const s32 bit = static_cast<s32>(c.gpr[3]);
@@ -1436,10 +1502,37 @@ void Machine::installCoopWorld() {
     });
 }
 
+// A nerve address a peer sent is used as a pointer the game calls through, so it must be a real Nerve:
+// an object in the DOL's data or bss (where the nerves live), whose vtable is in the DOL's data and whose
+// execute slot (the first virtual, +8) starts a known function. Anything else, such as low memory a peer
+// has written to, is refused.
+bool Machine::realNerve(u32 addr) const {
+    auto inData = [this](u32 a) {
+        if (a & 3) return false;
+        for (const DolSection& s : mDol.sections)
+            if (!s.isText && a >= s.address && a - s.address < s.size) return true;
+        return a >= mDol.bssAddress && a - mDol.bssAddress < mDol.bssSize;
+    };
+    if (!inData(addr) || !mMem->isMapped(addr, 4)) return false;
+    const u32 vt = mMem->read32(addr);
+    if (!inData(vt) || !mMem->isMapped(vt, 12)) return false;
+    const u32 fn = mMem->read32(vt + 8);
+    const FuncSym* sym = mSyms.containing(fn);
+    return sym && sym->addr == fn;
+}
+
 bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario, u32 r13, std::vector<GuestChain::Call>& calls) {
     auto w = mCoopWorld;
     if (!w) return false;
     static const bool trace = std::getenv("G2C_COOP_LOG") != nullptr;
+    if (static bool once = false; !once && std::getenv("G2C_NERVE_SELFTEST")) {  // (a check of realNerve, logged once)
+        once = true;
+        for (const u32 t : {0u, 0x80002F60u, mDol.entryPoint, 0x807D4248u, 0x41414141u}) {
+            char m[96];
+            std::snprintf(m, sizeof m, "[world] nerve selftest %08X -> %d", t, realNerve(t) ? 1 : 0);
+            log(m);
+        }
+    }
     static const u32 onSwitch = mSyms.addressOf("onSwitchBySwitchIdInfo__19StageSwitchFunctionFRC12SwitchIdInfo");
     static const u32 offSwitch = mSyms.addressOf("offSwitchBySwitchIdInfo__19StageSwitchFunctionFRC12SwitchIdInfo");
     static const u32 onGlobal = mSyms.addressOf("onGlobalSwitchById__19StageSwitchFunctionFi");
@@ -1478,6 +1571,11 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
     // events received: this stage's wait to be applied, others' are left
     std::vector<CoopWorldEvent> events;
     coopNet->takeWorld(events);
+    {   // players whose mods differ from this one's (CoopNet::setLocalMods)
+        std::vector<std::string> notes;
+        coopNet->takeNotes(notes);
+        for (const std::string& n : notes) coopNotice(n);
+    }
     auto& remotes = coopNet->remotes();
     for (const CoopWorldEvent& e : events) {
         Read r{e.payload};
@@ -1506,6 +1604,10 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
                 p.nerve = r.u32_();
                 const float dist = std::bit_cast<float>(r.u32_());
                 if (!r.ok) break;
+                if (!realNerve(p.nerve)) {
+                    if (trace) log("[world] pose with a nerve that is not one dropped: " + std::to_string(p.nerve));
+                    continue;
+                }
                 // the rotation: smallest three (the largest's index in the top 2 bits, 10 bits each)
                 const u32 big = pq >> 30;
                 float sum = 0;
@@ -1555,6 +1657,8 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
                 const u32 n = r.u32_();
                 std::vector<u32> nerves;
                 for (u32 i = 0; i < n && i < 48 && r.ok; i++) nerves.push_back(r.u32_());
+                for (u32& nv : nerves)
+                    if (nv && !realNerve(nv)) nv = 0;  // (0 is skipped when applied)
                 const u32 parts = r.u32_();
                 const u8 flags = r.u8_();  // dead (its death plays out from its nerves), model hidden (bit 1)
                 if (!r.ok) continue;
@@ -1592,12 +1696,14 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
                 const u32 nr = r.u32_();
                 for (u32 i = 0; i < nr && i < 48 && r.ok; i++) {
                     const u32 x = r.u32_(), y = r.u32_(), z = r.u32_();
+                    if (z && !realNerve(z)) continue;  // (a nerve that isn't one: the request is dropped)
                     h.reqs.push_back({x, y, z});
                 }
                 const u32 nd = r.u32_();
                 for (u32 i = 0; i < nd && i < 32 && r.ok; i++) h.deltas.push_back(static_cast<s32>(r.u32_()));
                 h.kills = r.u32_();
                 if (r.ok) w->localHits.push_back(h);
+                while (w->localHits.size() > 256) w->localHits.pop_front();  // (a peer can't make it grow without end)
             } else if (w->bossLead == coopNet->localId()) {
                 CoopWorldState::Hit h;
                 h.boss = bi->second, h.msg = r.u32_();
@@ -1605,6 +1711,16 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
                 for (u8 i = 0; i < len && r.ok; i++) h.sensor += static_cast<char>(r.u8_());
                 for (float& p : h.pos) p = std::bit_cast<float>(r.u32_());
                 if (r.ok) w->hits.push_back(h);
+            }
+            continue;
+        }
+        if (a.kind == kWorldBossLead) {
+            // someone's arena switch started the bosses here first: they run on their game (two at
+            // once: the lower id)
+            const u32 st = r.u32_();
+            if (r.ok && st == w->stage && w->stage && e.from < kCoopMaxPlayers && (w->leadClaim == 0xFF || e.from < w->leadClaim)) {
+                w->bossLead = e.from, w->leadClaim = e.from;
+                if (trace) log("[world] the bosses here run on " + coopNet->remotes()[e.from].info.name + "'s game (they reached them first)");
             }
             continue;
         }
@@ -1635,6 +1751,9 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
         case kWorldFed:
         case kWorldPanelFlip: a.a = static_cast<s32>(r.u32_()), a.b = static_cast<s32>(r.u32_()); break;
         case kWorldCounter: a.a = static_cast<s32>(r.u32_()), a.b = static_cast<s32>(r.u32_()), a.e = static_cast<s32>(r.u32_()); break;
+        case kWorldStarBits:
+        case kWorldScore: a.a = static_cast<s32>(r.u32_()); break;
+        case kWorldCheckpoint: a.a = static_cast<s32>(r.u32_()), a.b = static_cast<s32>(r.u32_()); break;
         case kWorldSnapshot: {
             // the stage as the host has it: each switch, then each defeated actor
             const u32 nSwitch = r.u32_();
@@ -1679,6 +1798,7 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
         if (r.ok) w->pending.push_back(a);
     }
 
+    while (w->pending.size() > 100000) w->pending.pop_front();  // (a snapshot is about 70,000 at most)
     // apply some (a few calls a frame), noted as known so they aren't sent back
     bool applying = false;
     u32 slot = 0;
@@ -1798,6 +1918,30 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
             w->rescued.insert(static_cast<u32>(a.a));
             calls.push_back({strayGlad, {it->second}});
             std::snprintf(what, sizeof what, "Silver Star %08X rescued (%s)", a.a, name.c_str());
+        } else if (a.kind == kWorldCheckpoint) {
+            // a teammate's checkpoint is this player's too (JMapIdInfo: id, zone)
+            static const u32 setRestart = mSyms.addressOf("setRestartMarioNo__2MRFRC10JMapIdInfo");
+            if (!setRestart) continue;
+            mMem->write32(kRestartIdInfo, static_cast<u32>(a.a)), mMem->write32(kRestartIdInfo + 4, static_cast<u32>(a.b));
+            calls.push_back({setRestart, {kRestartIdInfo}});
+            // that flag here shows taken too (RestartObj +0x90: its JMapIdInfo*; changeTexture, its After nerve)
+            static const u32 flagTex = mSyms.addressOf("changeTexture__10RestartObjFb"), setNerve = mSyms.addressOf("setNerve__9LiveActorFPC5Nerve");
+            for (const auto& [obj, t] : w->actors) {
+                const u32 info = t.name == "RestartObj" ? mMem->read32(obj + 0x90) : 0;
+                if (!info || !mMem->isMapped(info, 8) || mMem->read32(info) != static_cast<u32>(a.a) || mMem->read32(info + 4) != static_cast<u32>(a.b)) continue;
+                if (flagTex) calls.push_back({flagTex, {obj, 1}});
+                if (setNerve) calls.push_back({setNerve, {obj, 0x807D4248}});
+            }
+            coopNotice(name + " reached a checkpoint");
+            std::snprintf(what, sizeof what, "checkpoint %d zone %d (%s)", a.a, a.b, name.c_str());
+        } else if (a.kind == kWorldStarBits || a.kind == kWorldScore) {
+            // star bits as they changed for the sender (their points come with them); points in tens
+            // (score10PointsMultiply: nothing outside a score attack)
+            static const u32 addBits = mSyms.addressOf("addStarPiece__2MRFi"), addTens = mSyms.addressOf("score10PointsMultiply__19ScoreAttackFunctionFl");
+            const bool bits = a.kind == kWorldStarBits;
+            if (bits && addBits) calls.push_back({addBits, {static_cast<u32>(a.a)}});
+            if (!bits && addTens && a.a > 0) calls.push_back({addTens, {static_cast<u32>(a.a / 10)}});
+            std::snprintf(what, sizeof what, "%s %+d (%s)", bits ? "star bits" : "points", a.a, name.c_str());
         } else if (a.kind == kWorldCounter) {
             // the counters as they went up for the one who sent it (coins heal here too)
             if (a.a > 0 && incCoin) calls.push_back({incCoin, {static_cast<u32>(a.a), actor}});
@@ -1853,7 +1997,7 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
                 t.side = side;
                 continue;
             }
-            if (t.kind == kKindStray || t.kind == kKindLauncher || t.kind == kKindFed) continue;  // rescued, never dead: startGlad (a fed Luma: its meter is shared)
+            if (t.kind == kKindStray || t.kind == kKindLauncher || t.kind == kKindFed || t.kind == kKindMarker) continue;  // rescued, never dead: startGlad (a fed Luma: its meter is shared)
             if (t.kind == kKindShot && !hasNerve(*mMem, obj)) continue;  // a launcher's part, not a shot
             const u8 dead = mMem->read8(obj + kActorDead) ? 1 : 0;
             if (t.quiet) {
@@ -2122,7 +2266,9 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
         // (a lead whose stage reads blank for a moment, in some scenes, hasn't left)
         auto stillHere = [&](u8 id) { return id == me || (id < kCoopMaxPlayers && remotes[id].info.present && (remotes[id].info.galaxy.empty() || here(id))); };
         const bool settled = mMmio.viFrames() > w->stageSince + 600;
+        if (w->leadClaim != 0xFF && !stillHere(w->leadClaim)) w->leadClaim = 0xFF;  // (the claimant left)
         if (!stage || !coopNet->active()) w->bossLead = 0xFF;
+        else if (w->leadClaim != 0xFF) w->bossLead = w->leadClaim;
         else if (w->bossLead == 0xFF || !stillHere(w->bossLead) || !settled) {
             u8 lead = me;
             for (u8 i = 0; i < kCoopMaxPlayers; i++)
@@ -2185,7 +2331,24 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
                 if (trace) log("[world] boss " + cfg.name + " goes for " + (best < 0 ? std::string("this player") : remotes[best].info.name));
             }
         }
+        if (b.firstNerves.empty()) {
+            const std::size_t ns = bossSpineCount(cfg);
+            for (std::size_t i = 0; i < ns; i++) {
+                const u32 sp = bossSpine(*mMem, obj, cfg, i);
+                b.firstNerves.push_back(sp && mMem->isMapped(sp, 12) ? spineNerve(*mMem, sp) : 0);
+            }
+        }
         if (w->bossLead == coopNet->localId()) {
+            // A teammate nearer to it than this player: the game here clips it (out of this player's
+            // view, it stops running: its start, its fight), and the others follow this game's boss,
+            // so it would wait for this player to come. Its clipping goes, and it runs for them.
+            if (!b.unclipped && b.aim >= 0) {
+                static const u32 noClip = mSyms.addressOf("invalidateClipping__2MRFP9LiveActor");
+                if (noClip) {
+                    calls.push_back({noClip, {obj}}), b.unclipped = true;
+                    if (trace) log("[world] boss " + cfg.name + ": a teammate is by it, so it runs here though this player is far away");
+                }
+            }
             {  // each spine's last nerves (for the others' hits: lead's late)
                 const std::size_t ns = bossSpineCount(cfg);
                 b.nerveNow.resize(ns), b.nerveBefore.resize(ns), b.nerveSince.resize(ns), b.nerveLeft.resize(ns);
@@ -2472,7 +2635,7 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
             if (at == w->remoteStage[i]) continue;
             w->remoteStage[i] = at;
             if (trace) log("[world] " + p.name + " now in " + p.galaxy + " #" + std::to_string(p.scenario) + (at == stage ? " (here)" : ""));
-            if (!at || at != stage || (w->switches.empty() && w->deadIds.empty() && !w->coinSum && !w->purpleSum && w->starsAppeared.empty() && w->rescued.empty() && w->cagesBroken.empty() && w->chestsOpened.empty() && std::none_of(w->actors.begin(), w->actors.end(), [](const auto& e) { return e.second.kind == kKindPanel && e.second.side == 1; }))) continue;
+            if (!at || at != stage || (w->switches.empty() && w->deadIds.empty() && !w->coinSum && !w->bitsSum && !w->purpleSum && w->starsAppeared.empty() && w->rescued.empty() && w->cagesBroken.empty() && w->chestsOpened.empty() && std::none_of(w->actors.begin(), w->actors.end(), [](const auto& e) { return e.second.kind == kKindPanel && e.second.side == 1; }))) continue;
             Bytes b;
             b.u8_(kWorldSnapshot);
             b.u32_(stage);
@@ -2501,6 +2664,11 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
                 Bytes cb;
                 cb.u8_(kWorldCageBreak), cb.u32_(stage), cb.u32_(id);
                 coopNet->sendWorld(cb.b, static_cast<u8>(i));
+            }
+            if (w->bitsSum) {
+                Bytes sb;
+                sb.u8_(kWorldStarBits), sb.u32_(stage), sb.u32_(static_cast<u32>(w->bitsSum));
+                coopNet->sendWorld(sb.b, static_cast<u8>(i));
             }
             for (const u32 id : w->chestsOpened) {
                 Bytes cb;
@@ -2804,6 +2972,42 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
                     calls.push_back({setPos, {kWarpPos, 1}});
                     calls.push_back({gravity, {actor, 1, 1}});
                 }
+            } else if (t.rfind("setnerve:", 0) == 0) {
+                // "setnerve:<name>:<nerve hex>": the nearest living actor of that name set to that nerve
+                // (a star bit crystal's Break, 807D44DC: what a player's touch does)
+                const std::size_t c2 = t.find(':', 9);
+                const std::string kind = t.substr(9, c2 - 9);
+                const u32 nerve = c2 < at ? static_cast<u32>(std::stoul(t.substr(c2 + 1, at - c2 - 1), nullptr, 16)) : 0;
+                static const u32 setNerve = mSyms.addressOf("setNerve__9LiveActorFPC5Nerve");
+                u32 pick = 0;
+                float best = 1e30f;
+                for (const auto& [obj, tr] : w->actors) {
+                    if (tr.name != kind || mMem->read8(obj + kActorDead)) continue;
+                    float d = 0;
+                    for (int i = 0; i < 3; i++) d += std::pow(std::bit_cast<float>(mMem->read32(obj + kActorPos + i * 4)) - std::bit_cast<float>(mMem->read32(actor + kActorPos + i * 4)), 2.0f);
+                    if (d < best) best = d, pick = obj;
+                }
+                static const u32 noClip = mSyms.addressOf("invalidateClipping__2MRFP9LiveActor");  // (a far one is paused: its nerve wouldn't run)
+                if (pick && nerve && setNerve && noClip) calls.push_back({noClip, {pick}}), calls.push_back({setNerve, {pick, nerve}});
+                log("[world] test: " + t.substr(0, at) + (pick ? "" : " found none"));
+            } else if (t.rfind("onto:", 0) == 0 && setPos && gravity) {
+                // "onto:<name>": this player put on the nearest living actor of that name (a coin: the
+                // game's own pickup runs, as when walking into it)
+                const std::string kind = t.substr(5, at - 5);
+                u32 pick = 0;
+                float best = 1e30f;
+                for (const auto& [obj, tr] : w->actors) {
+                    if (tr.name != kind || mMem->read8(obj + kActorDead)) continue;
+                    float d = 0;
+                    for (int i = 0; i < 3; i++) d += std::pow(std::bit_cast<float>(mMem->read32(obj + kActorPos + i * 4)) - std::bit_cast<float>(mMem->read32(actor + kActorPos + i * 4)), 2.0f);
+                    if (d < best) best = d, pick = obj;
+                }
+                if (pick) {
+                    for (int i = 0; i < 3; i++) mMem->write32(kWarpPos + i * 4, mMem->read32(pick + kActorPos + i * 4));
+                    calls.push_back({setPos, {kWarpPos, 1}});
+                    calls.push_back({gravity, {actor, 1, 1}});
+                }
+                log("[world] test: " + t.substr(0, at) + (pick ? "" : " found none"));
             } else if (t.rfind("gotoboss", 0) == 0 && tb && setPos && gravity) {
                 // this player to 400 (or "gotoboss:<height>") above the boss, against its gravity (+0x44);
                 // "gotoboss:<height>:<ahead>:<offset>": that far in front of it too, its front turned
@@ -2877,8 +3081,12 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
                     break;
                 }
             } else if (t.rfind("count", 0) == 0) {
-                static const u32 coinNum = mSyms.addressOf("getCoinNum__2MRFv"), purpleNum = mSyms.addressOf("getPurpleCoinNum__2MRFv");
-                if (coinNum && purpleNum) calls.push_back({coinNum}), calls.push_back({purpleNum});
+                static const u32 coinNum = mSyms.addressOf("getCoinNum__2MRFv"), purpleNum = mSyms.addressOf("getPurpleCoinNum__2MRFv"), bitsNum = mSyms.addressOf("getStarPieceNum__2MRFv");
+                if (coinNum && purpleNum && bitsNum) calls.push_back({coinNum}), calls.push_back({purpleNum}), calls.push_back({bitsNum});
+            } else if (std::sscanf(t.c_str(), "starbits:%d", &a) == 1) {
+                // "starbits:<n>": n star bits for this player, as picking them up gives them (MR::addStarPiece)
+                static const u32 addBits = mSyms.addressOf("addStarPiece__2MRFi");
+                if (addBits) calls.push_back({addBits, {static_cast<u32>(a)}});
             } else if (std::sscanf(t.c_str(), "purple:%d", &a) == 1 && incPurple) {
                 for (int i = 0; i < a && i < 100; i++) calls.push_back({incPurple});
             } else if (t.rfind("kill:", 0) == 0 || t.rfind("get:", 0) == 0 || t.rfind("rescue", 0) == 0) {

@@ -13,6 +13,11 @@ namespace g2c {
 
 // Repaints a w x h CMPR texture pixel by pixel (f(x, y, rgba)) and encodes it again.
 void cmprRepaint(u8* data, u32 w, u32 h, const std::function<u32(u32 x, u32 y, u32 rgba)>& f);
+// Repaints only each 4x4 block's two end colours (f(x, y, rgba) at the block's centre) and keeps its
+// picks: the texture's edges and blends stay as the disc has them (a full re-encode loses them at
+// colour borders: jagged, spiky fringes). For per-colour repaints (power-up swaps); a block's mode
+// (opaque, or with transparent texels) is kept.
+void cmprRepaintEnds(u8* data, u32 w, u32 h, const std::function<u32(u32 x, u32 y, u32 rgba)>& f);
 
 // A new cap emblem: inside the largest white area of the cap texture that isn't most of the texture
 // (the oval around the M or the L), the old letter is painted out with the oval's white and `glyph` is drawn in `ink` (with an

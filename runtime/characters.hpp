@@ -23,7 +23,13 @@
 
 namespace g2c {
 
-enum class Character : int { Mario, Luigi, Wario, Waluigi, Toad, PrincessLuigi, Peach, Rosalina, Chimp, Yoshi, Daisy, Count };
+//   - Custom 1-4: characters from the player's mods (a mod folder with a character.ini, mods.hpp):
+//     a costume as Wario's, with the name, model, icon, voices and movement the mod gives. Not
+//     offered unless a mod that is on fills the slot.
+
+enum class Character : int { Mario, Luigi, Wario, Waluigi, Toad, PrincessLuigi, Peach, Rosalina, Chimp, Yoshi, Daisy, Custom1, Custom2, Custom3, Custom4, Count };
+inline constexpr int kFirstCustomCharacter = static_cast<int>(Character::Custom1);
+inline constexpr int kCustomCharacters = static_cast<int>(Character::Count) - kFirstCustomCharacter;
 
 struct CharacterInfo {
     const char* name;
@@ -65,6 +71,7 @@ inline constexpr CharacterInfo kCharacters[] = {
     {"Chimp", false, "ScoreAttackMan", false, false, 1, 1, 1, 1, 1.35f},
     {"Yoshi", false, nullptr},  // Mario riding the game's own Yoshi everywhere (character_yoshi.cpp)
     {"Daisy", false, "PlayerDaisy", true, false, 1, 1, 1, 1, 1.25f, 1.02f, nullptr, nullptr, 0, 1.20f},  // the player's model (mods), a little shorter than Peach
+    {"Custom 1", false, nullptr}, {"Custom 2", false, nullptr}, {"Custom 3", false, nullptr}, {"Custom 4", false, nullptr},  // from mods (customCharacter)
 };
 static_assert(sizeof(kCharacters) / sizeof(kCharacters[0]) == static_cast<int>(Character::Count));
 
@@ -151,7 +158,12 @@ inline const float* costumeShadowSize(Character c) {
     }
 }
 
+// A mod's character in a Custom slot (mods.cpp): the slot's placeholder until a mod fills it.
+const CharacterInfo& customCharacter(int c);
+inline bool isCustomCharacter(int c) { return c >= kFirstCustomCharacter && c < static_cast<int>(Character::Count); }
+
 inline const CharacterInfo& characterInfo(int c) {
+    if (isCustomCharacter(c)) return customCharacter(c);
     return kCharacters[c >= 0 && c < static_cast<int>(Character::Count) ? c : 0];
 }
 
@@ -168,6 +180,10 @@ inline constexpr unsigned char kCharacterColours[][3] = {
     {150, 100, 60},   // Chimp
     {90, 200, 60},    // Yoshi
     {245, 150, 40},   // Daisy
+    {235, 90, 30},    // Custom 1
+    {40, 190, 175},   // Custom 2
+    {200, 70, 200},   // Custom 3
+    {150, 150, 160},  // Custom 4
 };
 static_assert(std::size(kCharacterColours) == static_cast<std::size_t>(Character::Count));
 

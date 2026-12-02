@@ -406,18 +406,25 @@ bool ensureCoopYoshis(const fs::path& gameData, const fs::path& patchRoot, std::
     return true;
 }
 
-bool ensureCoopCostumes(const fs::path& modsObjects, const fs::path& patchRoot, std::string& err) {
-    // the costume archives the characters use from the mods folder (their own outfit and fire outfit)
+bool ensureCoopCostumes(const std::vector<fs::path>& modRoots, const fs::path& patchRoot, std::string& err) {
+    // the costume archives the characters use from the mods folder or a mod (their own outfit and fire
+    // outfit; a later mod's wins)
     std::vector<std::string> names;
-    for (const CharacterInfo& ch : kCharacters)
+    for (int k = 0; k < static_cast<int>(Character::Count); k++) {
+        const CharacterInfo& ch = characterInfo(k);
         for (const char* n : {ch.fromMods ? ch.costume : nullptr, ch.modCostume, ch.modFire})
             if (n && std::find(names.begin(), names.end(), n) == names.end()) names.push_back(n);
+    }
     std::error_code ec;
     std::map<std::string, std::map<std::string, ArcFile>> sources;
     std::string stamp = std::string(kStampVersion) + "-costumes";
     for (const std::string& n : names) {
         std::string sha;
-        auto files = rootFiles(modsObjects / (n + ".arc"), sha);
+        fs::path arc;
+        for (const fs::path& r : modRoots)
+            if (fs::is_regular_file(r / "ObjectData" / (n + ".arc"), ec)) arc = r / "ObjectData" / (n + ".arc");
+        if (arc.empty()) continue;
+        auto files = rootFiles(arc, sha);
         if (files.empty()) continue;
         stamp += " " + n + "=" + sha;
         sources[n] = std::move(files);

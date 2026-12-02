@@ -320,6 +320,13 @@ const Swaps* swapsOf(Character c, int mode) {
     return it == table.end() ? nullptr : &it->second;
 }
 
+// Rock's stone is a texture of its own (per texel), not a colour: those swaps repaint every texel.
+bool hasStone(const Swaps& s) {
+    for (const Swap& w : s)
+        if (w.to[0] == looks::kStone[0] && w.to[1] == looks::kStone[1] && w.to[2] == looks::kStone[2]) return true;
+    return false;
+}
+
 bool inHue(float h, float lo, float hi) { return lo <= hi ? h >= lo && h <= hi : h >= lo || h <= hi; }
 
 // Rock Mario's stone: his own texture's (RockMarioBody's left half, 128 x 128 of plain stone, read from
@@ -922,6 +929,66 @@ bool booTexture(Character ch, bool princess, const std::string& name, u32 w, u32
     }
 }
 
+// A checkpoint flag's taken face (RestartObj: Flag.1 the M on red, Flag.2 the L on green) in a
+// character's colour and emblem, as Super Mario 3D World's flags: the colour all over, a white
+// circle, the emblem (a letter, or `pic`, pw x ph: a picture of its own, the Chimp's icon).
+bool flagTexture(Character ch, int yoshiColour, const std::vector<u32>& pic, int pw, int ph, const std::string& name, u32 w, u32 h, std::vector<u8>& d) {
+    if ((name != "Flag.1" && name != "Flag.2") || ch == Character::Mario || ch == Character::Luigi) return false;
+    static const Glyph kW = {{{{-0.62f, -0.48f}, {-0.32f, 0.5f}, {0.0f, -0.12f}, {0.32f, 0.5f}, {0.62f, -0.48f}}}, 0.30f};
+    static const Glyph kGamma = {{{{-0.38f, 0.58f}, {-0.38f, -0.48f}, {0.48f, -0.48f}}}, 0.32f};
+    static const Glyph kL = {{{{-0.30f, -0.55f}, {-0.30f, 0.50f}, {0.42f, 0.50f}}}, 0.32f};
+    static const Glyph kNone = {{}, 0.0f};  // (a drawn emblem: the old letter only painted out)
+    struct Look { const Glyph* glyph; u8 bg[3], ink[3]; };
+    Look look;
+    const u8* yoshi = kYoshiColours[std::clamp(yoshiColour, 0, 12)];
+    switch (ch) {
+    case Character::Wario: look = {&kW, {250, 205, 20}, {40, 70, 210}}; break;
+    case Character::Waluigi: look = {&kGamma, {110, 40, 170}, {110, 40, 170}}; break;
+    case Character::PrincessLuigi: look = {&kL, {240, 120, 175}, {30, 150, 50}}; break;
+    case Character::Toad: look = {&kNone, {40, 90, 230}, {}}; break;
+    case Character::Peach: look = {&kNone, {240, 120, 175}, {}}; break;
+    case Character::Daisy: look = {&kNone, {250, 150, 10}, {}}; break;
+    case Character::Rosalina: look = {&kNone, {40, 200, 210}, {}}; break;
+    case Character::Chimp: look = {&kNone, {150, 95, 50}, {}}; break;
+    case Character::Yoshi: look = {&kNone, {yoshi[0], yoshi[1], yoshi[2]}, {}}; break;
+    default: return false;
+    }
+    // the flag's colour (red or green, every texel that isn't the circle's white) becomes theirs, kept as dark
+    cmprRepaint(d.data(), w, h, [&](u32, u32, u32 px) {
+        const u32 mx = std::max({chR(px), chG(px), chB(px)}), mn = std::min({chR(px), chG(px), chB(px)});
+        if (mx - mn < 60) return px;
+        const float k = mx / 255.0f;
+        return packRgba(static_cast<u32>(look.bg[0] * k), static_cast<u32>(look.bg[1] * k), static_cast<u32>(look.bg[2] * k), chA(px));
+    });
+    // its white circle, the same on both faces (x 19-105, y 20-106 of 128): wider than half the
+    // texture, which cmprDrawEmblem's own search (made for caps) passes over
+    Oval oval;
+    oval.cx = 62.5f * w / 128, oval.cy = 63.5f * h / 128, oval.rx = 43.5f * w / 128, oval.ry = 43.5f * h / 128, oval.valid = true;
+    if (!cmprDrawEmblem(d.data(), w, h, *look.glyph, packRgba(look.ink[0], look.ink[1], look.ink[2], 255), 0, oval)) return false;
+    if (look.glyph != &kNone) return true;
+    // the emblem's picture in the circle (its see-through parts the circle's white): the emblems
+    // drawn in a circle of their own (data/flags) fill it, the Chimp's icon sits inside it; Yoshi's
+    // egg's green spots take his colour
+    if (pic.empty()) return true;
+    const float scale = ch == Character::Chimp ? 1.5f : 1.0f;  // (the circle's edge at 1: the icon a bit inside it)
+    cmprRepaint(d.data(), w, h, [&](u32 x, u32 y, u32 px) {
+        const float u = (x + 0.5f - oval.cx) / oval.rx, v = (y + 0.5f - oval.cy) / oval.ry;
+        if (std::hypot(u, v) > (ch == Character::Chimp ? 0.92f : 1.0f)) return px;
+        const float fx = (u * scale + 1.0f) * 0.5f, fy = (v * scale + 1.0f) * 0.5f;
+        if (fx < 0.0f || fx >= 1.0f || fy < 0.0f || fy >= 1.0f) return px;
+        const int ix = std::min(static_cast<int>(fx * pw), pw - 1), iy = std::min(static_cast<int>(fy * ph), ph - 1);
+        u32 c = pic[static_cast<std::size_t>(iy) * pw + ix];
+        if (ch == Character::Yoshi && yoshiColour > 0 && chG(c) > chR(c) + 30 && chG(c) > chB(c) + 30) {
+            const float k = chG(c) / 190.0f;
+            c = packRgba(std::min(255u, static_cast<u32>(yoshi[0] * k)), std::min(255u, static_cast<u32>(yoshi[1] * k)), std::min(255u, static_cast<u32>(yoshi[2] * k)), chA(c));
+        }
+        const float al = chA(c) / 255.0f;
+        auto mix = [&](u32 p0, u32 p1) { return static_cast<u32>(std::lround(p0 * al + p1 * (1.0f - al))); };
+        return packRgba(mix(chR(c), chR(px)), mix(chG(c), chG(px)), mix(chB(c), chB(px)), chA(px));
+    });
+    return true;
+}
+
 }  // namespace
 
 int Machine::paintCostumeLook(u32 model, int character, int playerMode, int toadColour) {
@@ -967,7 +1034,7 @@ int Machine::paintCostumeLook(u32 model, int character, int playerMode, int toad
             } else if (rainbow) {
                 cmprRepaint(out.data(), w, h, [w, h](u32 x, u32 y, u32 px) { return rainbowPixel(px, 0.0f, x, y, w, h); });
             } else if (swaps) {
-                cmprRepaint(out.data(), w, h, [swaps, w, h](u32 x, u32 y, u32 px) { return swapPixel(px, x, y, w, h, *swaps); });
+                (hasStone(*swaps) ? cmprRepaint : cmprRepaintEnds)(out.data(), w, h, [swaps, w, h](u32 x, u32 y, u32 px) { return swapPixel(px, x, y, w, h, *swaps); });
             } else if (tint) {
                 cmprRepaint(out.data(), w, h, [tint](u32, u32, u32 px) { return tintPixel(px, *tint); });
             }
@@ -1086,6 +1153,38 @@ int Machine::paintMarioFire(u32 model, bool fire) {
 void Machine::installCharacterLooks() {
     auto st = std::make_shared<Looks>();
     const bool probe = std::getenv("G2C_CHAR_PROBE") != nullptr;
+
+    // Checkpoint flags show this player's emblem when taken, not Mario's M or Luigi's L (their
+    // textures are shared by every flag in the stage: painted as each one is set up)
+    auto flag = std::make_shared<u32>(0);
+    hook("init__10RestartObjFRC12JMapInfoIter", [flag](CpuContext& c) { *flag = c.gpr[3]; return false; });
+    hookAfter("init__10RestartObjFRC12JMapInfoIter", [this, flag, probe](CpuContext&) {
+        const Character ch = static_cast<Character>(qolValue(Qol::Character));
+        const int yoshi = qolValue(Qol::YoshiColor), toad = qolValue(Qol::ToadColor);
+        const u32 actor = *flag, mm = mMem->isMapped(actor + kActorModelManager, 4) ? mMem->read32(actor + kActorModelManager) : 0;
+        // (ModelManager::getJ3DModel: its Xanime player's model when it has one, else its own)
+        const u32 xp = mm && mMem->isMapped(mm + kMmXanime, 8) ? mMem->read32(mm + kMmXanime) : 0;
+        const u32 model = xp && mMem->isMapped(xp, 4) ? mMem->read32(xp) : mm ? mMem->read32(mm + kMmModel) : 0;
+        if (!model) return;
+        int iw = 0, ih = 0;  // the emblem's picture (the Chimp's: his icon)
+        static const char* kPics[] = {nullptr, nullptr, nullptr, nullptr, "toad", nullptr, "peach", "rosalina", nullptr, "yoshi", "daisy"};
+        const int c = static_cast<int>(ch);
+        const std::string pic = c >= 0 && c < 11 && kPics[c] ? std::string(kPics[c]) + (ch == Character::Toad ? std::to_string(std::clamp(toad, 0, 4)) : "") : "";
+        const std::vector<u32> icon = ch == Character::Chimp ? coopCharacterIcon(c, toad, yoshi, iw, ih) : pic.empty() ? std::vector<u32>() : flagEmblem(pic, iw, ih);
+        const int n = paintPuppetTextures(model, [&](const std::string& name, u32 w, u32 h, std::vector<u8>& d) {
+            if (!flagTexture(ch, yoshi, icon, iw, ih, name, w, h, d)) return;
+            // G2C_FLAG_DUMP=<file prefix> (testing): the painted flag as a 32-bit TGA
+            if (const char* dump = std::getenv("G2C_FLAG_DUMP")) {
+                std::vector<u32> px;
+                decodeTextureBytes(d.data(), d.size(), w, h, CMPR, nullptr, 0, px);
+                std::vector<u8> tga(18 + px.size() * 4);
+                tga[2] = 2, tga[12] = static_cast<u8>(w), tga[13] = static_cast<u8>(w >> 8), tga[14] = static_cast<u8>(h), tga[15] = static_cast<u8>(h >> 8), tga[16] = 32, tga[17] = 0x28;
+                for (std::size_t i = 0; i < px.size(); i++) tga[18 + i * 4] = chB(px[i]), tga[19 + i * 4] = chG(px[i]), tga[20 + i * 4] = chR(px[i]), tga[21 + i * 4] = chA(px[i]);
+                if (FILE* f = std::fopen((std::string(dump) + name + ".tga").c_str(), "wb")) std::fwrite(tga.data(), 1, tga.size(), f), std::fclose(f);
+            }
+        });
+        if (probe) log("[chars] checkpoint flag: " + std::to_string(n) + " texture(s) painted");
+    });
 
     auto readSkeleton = [this](u32 model, Skeleton& sk) {
         sk = Skeleton{};
@@ -1219,7 +1318,7 @@ void Machine::installCharacterLooks() {
                     cmprRepaint(d.data(), w, h, [k, h](u32, u32 y, u32 px) { return toadFirePixel(px, y, h, k); });
                 }
             }
-            else if (swaps && !keepsOwnColour(name)) cmprRepaint(d.data(), w, h, [swaps, w, h](u32 x, u32 y, u32 px) { return swapPixel(px, x, y, w, h, *swaps); });
+            else if (swaps && !keepsOwnColour(name)) (hasStone(*swaps) ? cmprRepaint : cmprRepaintEnds)(d.data(), w, h, [swaps, w, h](u32 x, u32 y, u32 px) { return swapPixel(px, x, y, w, h, *swaps); });
             else if (tint && !keepsOwnColour(name)) cmprRepaint(d.data(), w, h, [tint](u32, u32, u32 px) { return tintPixel(px, *tint); });
             return true;
         }, force);

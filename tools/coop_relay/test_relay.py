@@ -220,8 +220,8 @@ def parse_list(d):
     return dict(nonce=nonce, total=total, rooms=rooms, size=len(d), end=at)
 
 
-def ask(s, nonce):
-    s.sendto(MAGIC + b"\x0a" + struct.pack(">I", nonce), RELAY)
+def ask(s, nonce, pad=256):
+    s.sendto((MAGIC + b"\x0a" + struct.pack(">I", nonce)).ljust(pad, b"\x00"), RELAY)
     return parse_list(recv(s)[0])
 
 
@@ -303,6 +303,42 @@ while time.time() - t0 < args.room_timeout + 1.5:
 lst = ask(asker, 8)
 listed = [r["code"] for r in lst["rooms"]] if lst else []
 check("silent public rooms expire, live one stays", lst is not None and ocode.decode() in listed and fcode.decode() not in listed and len(listed) == 1, listed)
+
+# --- owner secret: a host that sends the version byte gets one; heartbeats need it
+time.sleep(0.6)
+hs = sock()
+hs.sendto(MAGIC + b"\x01\x01", RELAY)
+d, _ = recv(hs)
+check("register with the version byte: ROOM carries a secret", d is not None and len(d) == 19 and d[:5] == MAGIC + b"\x02", d)
+scode, secret = d[5:11], d[11:19]
+def hb_secret(sk, code, name, sec):
+    sk.sendto(MAGIC + b"\x03" + code + bytes([1, 1, 4, 1]) + text(name) + text("S") + sec, RELAY)
+hb_secret(hs, scode, "Owner", secret)
+time.sleep(0.3)
+lst = ask(asker, 20)
+check("secret room listed with the right secret", lst and scode.decode() in [r["code"] for r in lst["rooms"]], lst)
+# a hijacker with the code only (no secret, and a wrong one) changes nothing
+thief = sock()
+thief.sendto(MAGIC + b"\x03" + scode + bytes([1, 1, 4, 1]) + text("Thief") + text("S"), RELAY)
+hb_secret(thief, scode, "Thief2", b"\x00" * 8)
+time.sleep(0.6)
+lst = ask(asker, 21)
+mine = [r for r in lst["rooms"] if r["code"] == scode.decode()] if lst else []
+check("heartbeat without or with a wrong secret changes nothing", len(mine) == 1 and mine[0]["name"] == "Owner", mine)
+g = sock()
+d = join(g, scode, 77)
+check("the room still points at its owner", d is not None and d[4] == 5 and struct.unpack(">H", d[13:15])[0] == hs.getsockname()[1], d)
+# with the secret the host can come from a new address
+hs2 = sock()
+hb_secret(hs2, scode, "Owner", secret)
+time.sleep(0.3)
+g2 = sock()
+d = join(g2, scode, 78)
+check("right secret moves the host address", d is not None and d[4] == 5 and struct.unpack(">H", d[13:15])[0] == hs2.getsockname()[1], d)
+# a short (older client) list request gets a short list
+time.sleep(0.6)
+lst = ask(asker, 22, pad=9)
+check("short LIST request: answer at most 128 bytes", lst is not None and lst["size"] <= 128, lst and lst["size"])
 
 print("\n%s (%d failure(s))" % ("ALL PASSED" if fails == 0 else "FAILED", fails))
 sys.exit(1 if fails else 0)

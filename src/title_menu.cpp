@@ -27,9 +27,9 @@ constexpr int kSettingsItems = 7;  // window mode, frame rate, graphics API, asp
 // The layout Settings page's rows are its items from kSettingsFirst on: the first three (intro,
 // logo, remember the last menu item) are always on now and have no row.
 constexpr int kSettingsFirst = 3;
-// Debug Warp (item 10) is a developer tool: without it the page has one row less, and Back (item 11) takes its place.
-int settingsRows() { return 12 - kSettingsFirst - (devTools() ? 0 : 1); }
-int settingsItem(int row) { return row + kSettingsFirst + (!devTools() && row + kSettingsFirst >= 10 ? 1 : 0); }
+// Debug Warp (item 11) is a developer tool: without it the page has one row less, and Back (item 12) takes its place.
+int settingsRows() { return 13 - kSettingsFirst - (devTools() ? 0 : 1); }
+int settingsItem(int row) { return row + kSettingsFirst + (!devTools() && row + kSettingsFirst >= 11 ? 1 : 0); }
 
 // Settings > Gameplay rows: the options in runtime/qol.hpp that aren't always on (kQolShown), then Back.
 constexpr int kGameplayTotal = kQolShownCount + 1;
@@ -46,7 +46,13 @@ const char* const kCharacterHelp[kCharacterCount] = {
     "The Chimp, Mario's moves on the Chimp's body. Mario's speed and jumps, high voice.",
     "Yoshi, in every stage: flutter jump, tongue, pipes and Launch Stars. Z + A: backflip. D-Pad down or 2: tongue / Star Bits. Left / Right: colour.",
     "Daisy, with your model from mods/ObjectData/PlayerDaisy.arc. Plays as Peach: hold A after a jump to float.",
+    "", "", "", "",  // a mod's character (modCharacterHelp)
 };
+// A mod's character's line: its name and the mod it comes from.
+std::string modCharacterHelp(int c) {
+    const std::filesystem::path dir = customCharacterFolder(c);
+    return std::string(characterInfo(c).name) + ", from the mod \"" + dir.filename().string() + "\" (" + (characterInfo(c).luigiBase ? "Luigi's" : "Mario's") + " moves).";
+}
 // The host's choice for the option while joined, or -1 (the player's own).
 int hostChoice(const std::function<int(int)>& hostQol, int q) { return hostQol ? hostQol(q) : -1; }
 std::string gameplayLabel(const LauncherSettings& s, const std::function<int(int)>& hostQol, int row) {
@@ -312,7 +318,7 @@ std::pair<std::string, std::string> splitLabel(const std::string& s) {
     return {s.substr(0, c), s.substr(v)};
 }
 
-const char* const kSettingsHelp[12] = {
+const char* const kSettingsHelp[13] = {
     "Plays the game's opening logos and intro when Cosmic Co-op starts. Off goes straight to the title.",
     "Shows the Cosmic Co-op logo over the title screen.",
     "Opens this menu on the item you picked last time.",
@@ -323,6 +329,7 @@ const char* const kSettingsHelp[12] = {
     "How sharply the game is drawn. Higher is sharper and asks more of the GPU; Native is the Wii's own.",
     "Optional conveniences: skips, faster text, volume, non-stop stars and more.",
     "Choose which keys and gamepad buttons do what.",
+    "Turn your mods on or off and choose their order (folders in mods/, see MODDING.md).",
     "Go straight to any galaxy and mission, then pick a save file (for testing). It can skip story events.",
     "Back to the main menu.",
 };
@@ -357,7 +364,9 @@ bool TitleMenu::initLayouts(const std::filesystem::path& gameData, Canvas2D* can
     for (int i = 0; i < static_cast<int>(mSettings.size()); i++) {
         Button& b = mSettings[i];
         if (!b.inst.load(mPauseArc, "PauseMenu.brlyt")) return false;
-        b.x = 0, b.y = kSettingsTop - (i + kSettingsFirst * 0.5f + (devTools() ? 0.0f : 0.5f)) * kSettingsStep, b.scale = kSettingsScale;  // the rows centred
+        const int n = static_cast<int>(mSettings.size());
+        const float step = kSettingsStep * std::min(1.0f, 9.0f / static_cast<float>(n));  // (past 9 rows, closer together)
+        b.x = 0, b.y = kSettingsTop - 5.5f * kSettingsStep - (static_cast<float>(i) - (n - 1) * 0.5f) * step, b.scale = kSettingsScale;  // the rows centred
         makeRow(b, (kRowWidth / kSettingsScale / 2.53f - 35.2f) * 2);
     }
     for (int i = 0; i < kControlRows; i++) {
@@ -512,13 +521,23 @@ void TitleMenu::updateHelp(const LauncherSettings& settings) {
     std::string h;
     switch (mPage) {
     case Page::Settings:
-        h = mOverlay && settingsItem(mSettingsSel) == 10 ? "Debug Warp starts from the file select: use it from the main menu."
-            : mOverlay && settingsItem(mSettingsSel) == 11 ? "Back to the pause menu."
-                                              : kSettingsHelp[std::clamp(settingsItem(mSettingsSel), 0, 11)];
+        h = mOverlay && settingsItem(mSettingsSel) == 11 ? "Debug Warp starts from the file select: use it from the main menu."
+            : mOverlay && settingsItem(mSettingsSel) == 12 ? "Back to the pause menu."
+                                              : kSettingsHelp[std::clamp(settingsItem(mSettingsSel), 0, 12)];
         break;
     case Page::Gameplay: h = mGameplaySel < kQolShownCount ? kQolHelp[kQolShown[mGameplaySel]] : "Back to Settings."; break;
     case Page::Characters:
-        h = mCharacterSel < static_cast<int>(mCharRows.size()) ? std::string(kCharacterHelp[mCharRows[mCharacterSel]]) + " Picking one restarts the stage." : "Back to the pause menu.";
+        h = mCharacterSel >= static_cast<int>(mCharRows.size()) ? "Back to the pause menu."
+            : (isCustomCharacter(mCharRows[mCharacterSel]) ? modCharacterHelp(mCharRows[mCharacterSel]) : std::string(kCharacterHelp[mCharRows[mCharacterSel]])) +
+                  " Picking one restarts the stage.";
+        break;
+    case Page::Mods:
+        h = mModSel < static_cast<int>(mModList.size())
+                ? std::string(mModList[mModSel].character.empty() ? "" : "Adds the character " + mModList[mModSel].character + ". ") +
+                      "Enter or a click turns it on or off; Left / Right moves it up or down (a lower mod wins over the ones above)."
+            : mModList.empty() ? "No mods yet: put each mod in its own folder in the mods folder next to the game (see MODDING.md)."
+                               : "Back to Settings.";
+        if (mModsChanged) h += " Restart the game to apply.";
         break;
     case Page::Controls:
         if (mControlSel < controlActions()) {
@@ -574,8 +593,9 @@ void TitleMenu::labels(const LauncherSettings& settings) {
     row(7, resolutionLabel(settings.resolution));
     row(8, "Gameplay");
     row(9, "Controls");
-    if (devTools()) row(10, mOverlay ? "Debug Warp: main menu only" : "Debug Warp");
-    row(11, "Back");
+    row(10, "Mods");
+    if (devTools()) row(11, mOverlay ? "Debug Warp: main menu only" : "Debug Warp");
+    row(12, "Back");
 }
 
 void TitleMenu::controlLabels(const LauncherSettings& settings) {
@@ -816,8 +836,8 @@ void TitleMenu::listCharacters() {
     std::error_code ec;
     for (int c = 0; c < kCharacterCount; c++) {
         const CharacterInfo& ch = characterInfo(c);
-        bool there = !ch.costume || !ch.fromMods;
-        if (!there) {
+        bool there = isCustomCharacter(c) ? ch.costume != nullptr : !ch.costume || !ch.fromMods;  // (a mod character: filled by a mod)
+        if (!there && !isCustomCharacter(c)) {
             const std::string arc = std::string(ch.costume) + ".arc";
             there = std::filesystem::is_regular_file(mMods / "ObjectData" / arc, ec) || std::filesystem::is_regular_file(mFiles / "ObjectData" / arc, ec);
         }
@@ -846,7 +866,7 @@ void TitleMenu::characterLabels(const LauncherSettings& settings) {
             const int c = mCharRows[row], v = characterVariant(c);
             std::string value = v >= 0 ? std::string("< ") + kQolTable[v].names[settings.qol[v]] + " >" : "";
             if (c == current) value += value.empty() ? "Playing" : "  Playing";
-            setRow(b, q.names[c], value);
+            setRow(b, characterInfo(c).name, value);
         }
     }
 }
@@ -888,6 +908,69 @@ MenuAction TitleMenu::updateCharacters(const MenuInput& in, LauncherSettings& se
     }
     characterLabels(settings);
     for (int i = 0; i < kControlRows; i++) stepButton(mControls[i], mCharacterTop + i == mCharacterSel, frames);
+    return action;
+}
+
+// Settings > Mods: a row per mod folder, On / Off, in load order, then Back.
+void TitleMenu::modLabels() {
+    if (!mLr) return;
+    const int total = static_cast<int>(mModList.size()) + 1;
+    for (int i = 0; i < kControlRows; i++) {
+        const int row = mModTop + i;
+        if (row >= total) setRow(mControls[i], "");
+        else if (row == total - 1) setRow(mControls[i], "Back");
+        else setRow(mControls[i], mModList[row].name, mModList[row].on ? "On" : "Off");
+    }
+}
+
+// Up / down pick, Enter or a click turns the mod on or off, left / right move it up or down the order,
+// B / Esc or Back return to Settings. The order and the mods turned off go into settings.ini.
+MenuAction TitleMenu::updateMods(const MenuInput& in, LauncherSettings& settings, float lx, float ly, float frames) {
+    const int total = static_cast<int>(mModList.size()) + 1;
+    int next = mModSel;
+    if (in.down) next = (next + 1) % total;
+    if (in.up) next = (next + total - 1) % total;
+    bool clicked = false;
+    if (in.mouseValid) {
+        for (int i = 0; i < kControlRows && mModTop + i < total; i++) {
+            if (hit(mControls[i], lx, ly)) {
+                if (in.mouseMoved) next = mModTop + i;
+                if (in.mouseClicked) next = mModTop + i, clicked = true;
+            }
+        }
+    }
+    mModSel = next;
+    mModTop = std::clamp(mModTop, mModSel - kControlRows + 1, mModSel);
+    scrollList(in, lx, ly, total, mModTop, mModSel);
+    const bool onBack = mModSel == total - 1;
+    bool changed = false;
+    if (in.back || ((in.confirm || clicked) && onBack)) {
+        startPage(Page::Settings, settings);
+        return MenuAction::None;
+    } else if (in.confirm || clicked) {
+        mModList[mModSel].on = !mModList[mModSel].on;
+        changed = true;
+    } else if (!onBack && (in.left || in.right)) {
+        const int to = mModSel + (in.right ? 1 : -1);
+        if (to >= 0 && to < total - 1) {
+            std::swap(mModList[mModSel], mModList[to]);
+            mModSel = to;
+            mModTop = std::clamp(mModTop, mModSel - kControlRows + 1, mModSel);
+            changed = true;
+        }
+    }
+    MenuAction action = MenuAction::None;
+    if (changed) {
+        settings.modsOrder.clear(), settings.modsOff.clear();
+        for (const ModFolder& m : mModList) {
+            settings.modsOrder += (settings.modsOrder.empty() ? "" : "|") + m.name;
+            if (!m.on) settings.modsOff += (settings.modsOff.empty() ? "" : "|") + m.name;
+        }
+        mModsChanged = true;
+        action = MenuAction::SettingsChanged;
+    }
+    modLabels();
+    for (int i = 0; i < kControlRows; i++) stepButton(mControls[i], mModTop + i == mModSel, frames);
     return action;
 }
 
@@ -935,6 +1018,13 @@ void TitleMenu::startPage(Page p, const LauncherSettings& settings) {
         characterLabels(settings);
         msg->ty = 150, msg->h = 50;
         mDialog.setText(*mLr, ir, "TxtConfirm", u"Character");
+    } else if (p == Page::Mods) {
+        mModList = listMods(mMods, mFiles, settings.modsOrder, settings.modsOff);
+        mModSel = mModTop = 0;
+        for (Button& b : mControls) b.anim = Anim::Appear, b.frame = 0;
+        modLabels();
+        msg->ty = 150, msg->h = 50;
+        mDialog.setText(*mLr, ir, "TxtConfirm", u"Mods");
     } else if (p == Page::Warp) {
         scanWarps();
         mWarpSel = mWarpTop = 0;
@@ -1031,7 +1121,8 @@ MenuAction TitleMenu::activate(int index, LauncherSettings& settings) {
         case 7: settings.resolution = nextResolution(settings.resolution); break;
         case 8: startPage(Page::Gameplay, settings); return MenuAction::None;
         case 9: startPage(Page::Controls, settings); return MenuAction::None;
-        case 10:
+        case 10: startPage(Page::Mods, settings); return MenuAction::None;
+        case 11:
             if (!mOverlay) startPage(Page::Warp, settings);  // a warp starts from the file select
             return MenuAction::None;
         default: startPage(Page::Main, settings); return MenuAction::None;
@@ -1120,6 +1211,8 @@ MenuAction TitleMenu::update(const MenuInput& in, LauncherSettings& settings, co
         action = updateGameplay(in, settings, lx, ly, frames);
     } else if (mPage == Page::Characters) {
         action = updateCharacters(in, settings, lx, ly, frames);
+    } else if (mPage == Page::Mods) {
+        action = updateMods(in, settings, lx, ly, frames);
     } else {
         stepButton(mOk, true, frames);
         const bool clicked = in.mouseValid && in.mouseClicked && hit(mOk, lx, ly);
@@ -1249,9 +1342,10 @@ void TitleMenu::render() {
             for (Button& b : mSettings) {
                 if (const lyt::Pane* p = b.inst.layout.find("NBackUp")) mLr->drawAt(b.inst.layout, pr, mView, *p, b.x, b.y, b.scale, mDialogAlpha);
             }
-        } else if (mPage == Page::Controls || mPage == Page::Warp || mPage == Page::Gameplay || mPage == Page::Characters) {
+        } else if (mPage == Page::Controls || mPage == Page::Warp || mPage == Page::Gameplay || mPage == Page::Characters || mPage == Page::Mods) {
             const int rows = mPage == Page::Gameplay     ? std::min(kControlRows, kGameplayTotal - mGameplayTop)
                              : mPage == Page::Characters ? std::min(kControlRows, static_cast<int>(mCharRows.size()) + 1 - mCharacterTop)
+                             : mPage == Page::Mods       ? std::min(kControlRows, static_cast<int>(mModList.size()) + 1 - mModTop)
                                                          : kControlRows;
             for (int i = 0; i < rows; i++) {
                 Button& b = mControls[i];
@@ -1261,8 +1355,9 @@ void TitleMenu::render() {
             const int total = mPage == Page::Controls     ? controlTotal()
                               : mPage == Page::Gameplay   ? kGameplayTotal
                               : mPage == Page::Characters ? static_cast<int>(mCharRows.size()) + 1
+                              : mPage == Page::Mods       ? static_cast<int>(mModList.size()) + 1
                                                           : static_cast<int>(mWarps.size()) + 1;
-            const int top = mPage == Page::Controls ? mControlTop : mPage == Page::Gameplay ? mGameplayTop : mPage == Page::Characters ? mCharacterTop : mWarpTop;
+            const int top = mPage == Page::Controls ? mControlTop : mPage == Page::Gameplay ? mGameplayTop : mPage == Page::Characters ? mCharacterTop : mPage == Page::Mods ? mModTop : mWarpTop;
             float x = 0, y0 = 0, y1 = 0;
             if (scrollTrack(total, x, y0, y1)) {
                 const float len = y0 - y1, thumb = std::max(len * kControlRows / total, 14.0f);

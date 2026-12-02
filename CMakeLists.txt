@@ -131,6 +131,7 @@ add_library(g2c_runtime STATIC
     runtime/png_read.cpp
     runtime/recolor.cpp
     runtime/voice_pack.cpp
+    runtime/mods.cpp
     runtime/host_perf.cpp
     runtime/hle/ios.cpp
     runtime/hle/disc_patch.cpp
@@ -284,6 +285,12 @@ add_custom_command(TARGET Galaxy2Coop POST_BUILD
             "$<TARGET_FILE_DIR:Galaxy2Coop>/data/coop_sync_actors.txt"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/coop_sync_bosses.txt"
             "$<TARGET_FILE_DIR:Galaxy2Coop>/data/coop_sync_bosses.txt")
+# the checkpoint flags' emblem pictures (not in the code-only copy of the repository)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/flags")
+    add_custom_command(TARGET Galaxy2Coop POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/flags"
+                "$<TARGET_FILE_DIR:Galaxy2Coop>/data/flags")
+endif()
 # The costume characters' models, HUD icons and voice clips (costumes/ObjectData, icons, voices) go into the
 # mods folder, where the game looks for them (runtime/characters.hpp). The character pack is
 # separate from the code: without a costumes folder those characters show as Mario.

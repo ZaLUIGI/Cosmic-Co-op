@@ -73,6 +73,11 @@ static const size_t kMaxListed = 32;         // rooms in one LIST answer
 static const size_t kMaxListBytes = 1200;    // and its size (one datagram, under common MTUs)
 static const double kListInterval = 0.5;     // one LIST per asker per half second
 static const size_t kMaxAskers = 65536;
+static const size_t kMaxRoomsPerIp = 8;      // rooms one address can hold open (loopback, i.e. a tunnel or a test, is exempt)
+static const size_t kMaxLinksPerIp = 64;     // and guest links
+static const size_t kSecretLen = 8;          // a room's owner secret
+static const size_t kListFullRequest = 256;  // a LIST_REQUEST this long (what current clients send) gets the whole list;
+static const size_t kListShortBytes = 128;   // a shorter one (an older client) a list this size at most, so a spoofed one can't flood a victim
 static const size_t kDataHeader = 7;         // "G2CR", MSG_DATA, guest id (u16)
 
 struct Endpoint {
@@ -163,6 +168,10 @@ struct Room {
     bool isPublic = false, full = false;
     uint8_t players = 0, maxPlayers = 0, scenario = 0;
     std::string name, stage;
+    // set when the host registered with the secret marker (see HOST_REGISTER in the README); a room
+    // without one (an older client's) is run as before
+    bool hasSecret = false;
+    unsigned char secret[kSecretLen] = {};
 };
 
 // A short text from a datagram: its length byte, then that many bytes, printable ASCII kept.
@@ -184,7 +193,7 @@ struct Relay {
     std::atomic<bool> stop{false};  // the embedded room server: set to end loop()
     sock_t sock = kBadSock;
     std::map<std::string, Room> rooms;
-    std::map<std::pair<uint32_t, uint16_t>, TimePoint> askers;  // LIST_REQUEST rate limit
+    std::map<std::pair<uint32_t, uint16_t>, TimePoint> askers;  // LIST_REQUEST rate limit (by address; loopback by address and port)
     std::map<uint16_t, Link> links;                              // by guest id
     std::map<std::pair<uint32_t, uint16_t>, uint16_t> byGuest;   // guest endpoint -> id
     uint16_t nextId = 1;
@@ -218,6 +227,25 @@ struct Relay {
             if (!rooms.count(c)) return c;
         }
         return std::string();
+    }
+
+    size_t roomsOf(uint32_t ip) const {
+        size_t c = 0;
+        for (const auto& kv : rooms) c += kv.second.host.ip == ip;
+        return c;
+    }
+    size_t linksOf(uint32_t ip) const {
+        size_t c = 0;
+        for (const auto& kv : links) c += kv.second.guest.ip == ip;
+        return c;
+    }
+    // 8 random bytes from the system's random device (/dev/urandom, or rand_s on Windows)
+    static void randomSecret(unsigned char* out) {
+        std::random_device rd;
+        for (size_t i = 0; i < kSecretLen; i += 4) {
+            const uint32_t x = rd();
+            for (size_t j = 0; j < 4; ++j) out[i + j] = (unsigned char)(x >> (j * 8));
+        }
     }
 
     uint16_t newId() {
@@ -287,38 +315,54 @@ struct Relay {
                 if (kv.second.host == src) {
                     kv.second.last = now;
                     auto r = header(MSG_ROOM); r.insert(r.end(), kv.first.begin(), kv.first.end());
+                    if (kv.second.hasSecret) r.insert(r.end(), kv.second.secret, kv.second.secret + kSecretLen);
                     sendTo(src, r.data(), r.size());
                     return;
                 }
             }
             if (rooms.size() >= kMaxRooms) return;
+            if (!src.loopback() && roomsOf(src.ip) >= kMaxRoomsPerIp) return;
             std::string code = makeCode();
             if (code.empty()) return;
             Room room; room.code = code; room.host = src; room.last = now; room.made = now;
+            // a host that says it can keep a secret (one extra byte, 1) gets one; an older host's room has none
+            room.hasSecret = n >= 6 && d[5] == 1;
+            if (room.hasSecret) randomSecret(room.secret);
             rooms[code] = room;
             auto r = header(MSG_ROOM); r.insert(r.end(), code.begin(), code.end());
+            if (room.hasSecret) r.insert(r.end(), room.secret, room.secret + kSecretLen);
             sendTo(src, r.data(), r.size());
-            logEvent("room %s opened by %s (%zu room%s now)", code.c_str(), epStr(src).c_str(), rooms.size(), rooms.size() == 1 ? "" : "s");
+            logEvent("room %s opened by %s (%zu room%s now)%s", code.c_str(), epStr(src).c_str(), rooms.size(), rooms.size() == 1 ? "" : "s",
+                     room.hasSecret ? ", owner secret" : ", no owner secret (older host)");
         } else if (type == MSG_HOST_HEARTBEAT) {
             if (n < 11) return;
             auto it = rooms.find(std::string((const char*)d + 5, 6));
             if (it == rooms.end()) return;
             Room& room = it->second;
+            // the summary after the code: flags (1 public, 2 full), players, max players,
+            // scenario, the host's name and stage (each a length byte and text); then, for a room that
+            // has one, the owner secret. Without the right secret the heartbeat is ignored.
+            size_t at = 15;
+            std::string name, stage;
+            const bool summary = n >= 15 && readText(d, n, at, 23, name) && readText(d, n, at, 47, stage);
+            if (room.hasSecret) {
+                if (!summary || n - at < kSecretLen) return;
+                unsigned char diff = 0;
+                for (size_t i = 0; i < kSecretLen; ++i) diff |= (unsigned char)(d[at + i] ^ room.secret[i]);
+                if (diff) return;
+            }
             room.last = now;
             if (!(room.host == src)) {
                 logEvent("room %s: its host now comes from %s", it->first.c_str(), epStr(src).c_str());
                 room.host = src;
             }
-            // the summary after the code: flags (1 public, 2 full), players, max players,
-            // scenario, the host's name and stage (each a length byte and text)
             if (n >= 15) {
                 const bool wasPublic = room.isPublic;
                 room.isPublic = (d[11] & 1) != 0, room.full = (d[11] & 2) != 0;
                 room.players = d[12], room.maxPlayers = d[13], room.scenario = d[14];
-                size_t at = 15;
-                std::string name, stage;
-                if (readText(d, n, at, 23, name)) room.name = name;
-                if (readText(d, n, at, 47, stage)) room.stage = stage;
+                size_t a2 = 15;
+                if (readText(d, n, a2, 23, name)) room.name = name;
+                if (readText(d, n, a2, 47, stage)) room.stage = stage;
                 if (room.isPublic != wasPublic)
                     logEvent("room %s is %s (host \"%s\")", room.code.c_str(), room.isPublic ? "public" : "private", room.name.c_str());
             }
@@ -344,7 +388,7 @@ struct Relay {
                 }
                 if (li != links.end()) closeLink(li, "joined another room");
             }
-            const uint16_t id = links.size() < kMaxLinks ? newId() : 0;
+            const uint16_t id = links.size() < kMaxLinks && (src.loopback() || linksOf(src.ip) < kMaxLinksPerIp) ? newId() : 0;
             if (!id) { fail(2); return; }
             Link l; l.id = id; l.room = code; l.guest = src; l.last = now; l.made = now;
             links[id] = l;
@@ -354,8 +398,9 @@ struct Relay {
                      (!room.host.loopback() && !src.loopback()) ? "" : ", through the relay");
         } else if (type == MSG_LIST_REQUEST) {
             if (n < 9) return;
-            // at most one answer per asker per kListInterval
-            auto key = src.key();
+            // at most one answer per asker per kListInterval: an asker is an address (not address and port,
+            // which one machine can vary at will); behind a tunnel or on one PC (loopback) it is address and port
+            auto key = std::make_pair(src.ip, src.loopback() ? src.port : (uint16_t)0);
             auto a = askers.find(key);
             if (a != askers.end() && std::chrono::duration<double>(now - a->second).count() < kListInterval) return;
             if (a == askers.end() && askers.size() >= kMaxAskers) return;
@@ -368,6 +413,8 @@ struct Relay {
                 if (x->full != y->full) return !x->full;
                 return x->made < y->made;
             });
+            // a short request (an older client's) gets a short answer, a padded one the whole list
+            const size_t maxBytes = n >= kListFullRequest ? kMaxListBytes : kListShortBytes;
             auto o = header(MSG_LIST);
             o.insert(o.end(), d + 5, d + 9);  // the asker's nonce
             o.push_back((unsigned char)std::min<size_t>(pub.size(), 255));
@@ -380,7 +427,7 @@ struct Relay {
                 e.push_back(r->players), e.push_back(r->maxPlayers), e.push_back(r->scenario);
                 e.push_back((unsigned char)r->name.size()), e.insert(e.end(), r->name.begin(), r->name.end());
                 e.push_back((unsigned char)r->stage.size()), e.insert(e.end(), r->stage.begin(), r->stage.end());
-                if (count >= kMaxListed || o.size() + e.size() > kMaxListBytes) break;
+                if (count >= kMaxListed || o.size() + e.size() > maxBytes) break;
                 o.insert(o.end(), e.begin(), e.end());
                 ++count;
             }

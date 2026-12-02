@@ -25,7 +25,7 @@ assert ('v%s Beta' % version).encode() in exe, 'Galaxy2Coop.exe is not a release
 howto = open(os.path.join(repo, 'tools', 'release', 'HOW TO PLAY.txt'), encoding='utf-8').read()
 files = ['Galaxy2Coop.exe', 'dxcompiler.dll', 'dxcompiler-LICENSE-LLVM.txt', 'dxcompiler-LICENSE-MIT.txt',
          'data/coop_sync_actors.txt', 'data/coop_sync_bosses.txt', 'data/sb4e01_symbols.txt']
-for sub in ('mods/ObjectData', 'mods/icons', 'mods/voices'):
+for sub in ('data/flags', 'mods/ObjectData', 'mods/icons', 'mods/voices'):
     for root, _, names in os.walk(os.path.join(bin_, sub)):
         for n in sorted(names):
             files.append(os.path.relpath(os.path.join(root, n), bin_).replace('\\', '/'))
@@ -34,6 +34,10 @@ with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     for f in files:
         z.write(os.path.join(bin_, f), 'Galaxy2Coop/' + f)
     z.writestr('Galaxy2Coop/HOW TO PLAY.txt', howto.replace('\n', '\r\n'))
+    # the modding guide and the tools it names (they need Python, numpy and Pillow)
+    z.write(os.path.join(repo, 'MODDING.md'), 'Galaxy2Coop/MODDING.md')
+    for t in ('model2arc.py', 'icon2tga.py'):
+        z.write(os.path.join(repo, 'tools', t), 'Galaxy2Coop/tools/' + t)
     # Room Server kit: the relay exe + source, the Linux installer (LF endings), the bat and the guide.
     rs = os.path.join(repo, 'tools', 'coop_relay')
     for src, dst in (('build/Release/coop_relay.exe', 'coop_relay.exe'), ('coop_relay.cpp', 'coop_relay.cpp'),
@@ -41,5 +45,5 @@ with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         z.write(os.path.join(rs, src), 'Galaxy2Coop/Room Server/' + dst)
     sh = open(os.path.join(rs, 'setup_server.sh'), 'rb').read().replace(b'\r\n', b'\n')  # must run on Linux
     z.writestr('Galaxy2Coop/Room Server/setup_server.sh', sh)
-print(len(files) + 6, 'files', os.path.getsize(out), 'bytes')
+print(len(files) + 9, 'files', os.path.getsize(out), 'bytes')
 print('sha256', hashlib.sha256(open(out, 'rb').read()).hexdigest())

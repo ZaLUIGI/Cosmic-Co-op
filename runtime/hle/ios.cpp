@@ -268,6 +268,11 @@ bool memReadDir(Ios& ios, const std::string& path, std::vector<std::string>& nam
 
 namespace {
 
+// A guest NAND path that could leave the NAND folder on the host: parent steps, drive letters, backslashes.
+bool unsafeNandPath(const std::string& p) {
+    return p.find("..") != std::string::npos || p.find(':') != std::string::npos || p.find('\\') != std::string::npos;
+}
+
 // ---------------------------------------------------------------- /dev/fs
 class FsDevice : public IosDevice {
 public:
@@ -279,6 +284,7 @@ public:
         case 0x03:    // CreateDir  {owner, gid, path[64], attrs...}
         case 0x09: {  // CreateFile
             const std::string p = readCString(m, virt(in) + 6, 64);
+            if (unsafeNandPath(p)) return FS_ENOENT;
             const fs::path host = ios.nandRoot / p.substr(p.empty() || p[0] != '/' ? 0 : 1);
             std::error_code ec;
             if (fs::exists(host, ec)) {
@@ -294,12 +300,14 @@ public:
         }
         case 0x07: {  // Delete
             const std::string p = readCString(m, virt(in), 64);
+            if (unsafeNandPath(p)) return FS_ENOENT;
             std::error_code ec;
             fs::remove_all(ios.nandRoot / p.substr(p.empty() || p[0] != '/' ? 0 : 1), ec);
             return 0;
         }
         case 0x08: {  // Rename {old[64], new[64]}
             const std::string a = readCString(m, virt(in), 64), b = readCString(m, virt(in) + 64, 64);
+            if (unsafeNandPath(a) || unsafeNandPath(b)) return FS_ENOENT;
             std::error_code ec;
             const fs::path pb = ios.nandRoot / b.substr(b.empty() || b[0] != '/' ? 0 : 1);
             fs::create_directories(pb.parent_path(), ec);
@@ -308,6 +316,7 @@ public:
         }
         case 0x06: {  // GetAttr: report the file as existing if the host file does
             const std::string p = readCString(m, virt(in), 64);
+            if (unsafeNandPath(p)) return FS_ENOENT;
             std::error_code ec;
             if (!fs::exists(ios.nandRoot / p.substr(p.empty() || p[0] != '/' ? 0 : 1), ec)) {
                 return FS_ENOENT;
@@ -329,6 +338,7 @@ public:
         if (cmd == 0x04) {  // ReadDir {path} -> {count} or {names, count}
             const std::string p = readCString(m, virt(m.read32(virt(vec))), 64);
             std::vector<std::string> names;
+            if (unsafeNandPath(p)) return FS_ENOENT;
             if (ios.memNand) {
                 if (!memReadDir(ios, p, names)) return FS_ENOENT;
             } else {
@@ -557,6 +567,9 @@ s32 Ios::open(const std::string& path, u32 mode) {
         dev = std::make_unique<DiDevice>(*this, path);
     } else if (path.rfind("/dev/", 0) == 0) {
         dev = std::make_unique<IosDevice>(*this, path);
+    } else if (unsafeNandPath(path)) {
+        if (log) log("[ios] open " + path + " -> ENOENT (unsafe path)");
+        return FS_ENOENT;
     } else if (memNand) {
         const std::string k = MemoryNand::key(path);
         bool have = false;

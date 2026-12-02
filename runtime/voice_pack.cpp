@@ -122,16 +122,17 @@ std::vector<float> readWav(const fs::path& p) {
 
 }  // namespace
 
-void VoicePack::load(const fs::path& root, const std::vector<std::string>& names) {
+void VoicePack::load(const std::vector<fs::path>& dirs) {
     std::lock_guard<std::mutex> g(mLock);
-    mClips.assign(names.size(), std::vector<std::vector<Clip>>(static_cast<int>(VoiceAction::Count)));
-    mOwned.assign(names.size(), 0);
+    mClips.assign(dirs.size(), std::vector<std::vector<Clip>>(static_cast<int>(VoiceAction::Count)));
+    mOwned.assign(dirs.size(), 0);
     mCount = 0;
     mVoices.clear();
     std::error_code ec;
-    for (std::size_t c = 0; c < names.size(); c++) {
+    for (std::size_t c = 0; c < dirs.size(); c++) {
+        if (dirs[c].empty()) continue;
         for (int a = 0; a < static_cast<int>(VoiceAction::Count); a++) {
-            const fs::path dir = root / names[c] / kVoiceActionFolders[a];
+            const fs::path dir = dirs[c] / kVoiceActionFolders[a];
             if (!fs::is_directory(dir, ec)) continue;
             std::vector<fs::path> files;
             for (const auto& e : fs::directory_iterator(dir, ec)) {

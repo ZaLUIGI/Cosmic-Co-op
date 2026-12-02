@@ -57,6 +57,9 @@ struct LauncherSettings {
     float gyroSensitivity = 1.0f; // gyro aiming speed (1 = about 35 degrees of turn per half screen)
     float gyroDeadzone = 0.015f;  // turning slower than this (rad/s) is ignored, so a still hand holds the pointer
     int lastMenuItem = 0;
+    // Settings > Mods (runtime/mods.hpp): the mod folders' order (a later one wins) and the ones
+    // turned off, names '|'-separated. Applies the next time the game starts.
+    std::string modsOrder, modsOff;
     // Host Co-op / Join Co-op: the name shown above this player, the address joined last, the
     // port hosted on and the player limit when hosting.
     std::string coopName;

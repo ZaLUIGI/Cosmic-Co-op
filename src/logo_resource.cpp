@@ -437,7 +437,9 @@ bool buildArchive(Bytes& arc, const Bytes& ttf, std::string& err, Rgba& preview)
     constexpr int SS = 4;
     constexpr float kCap = 32, kTop = 153, kDepth = 9;
     Plane G(W * SS, H * SS);
-    if (!renderLettering(ttf, "COSMIC CO-OP", kCap * SS, kTop * SS, G)) {
+    // G2C_LOGO_TEXT (testing, trailer titles): other words in the same lettering, for --make-logo's preview
+    const char* text = std::getenv("G2C_LOGO_TEXT");
+    if (!renderLettering(ttf, text && *text ? text : "COSMIC CO-OP", kCap * SS, kTop * SS, G)) {
         err = "could not render the logo lettering with the system font";
         return false;
     }
