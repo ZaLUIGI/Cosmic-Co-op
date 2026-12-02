@@ -16,7 +16,7 @@ It is in beta. Expect bugs, and please report them.
 - A shared world. Switches, Power Stars, coins, Comet Medals, enemies and bosses are the same for everyone in the stage.
 - Everyone goes where they like, and the World Map shows which galaxy each friend is in.
 - Bubbles instead of game overs. A player who loses their last bit of health floats in a bubble until a teammate pops it.
-- Optional rules: bounce on each other's heads, or knock each other around (PvP).
+- Optional rules: bounce on each other's heads, or knock each other around (Bumping: Push).
 - Quality-of-life options, most of them on by default: skip cutscenes you've seen, Green Stars that don't end the stage, comet medals kept as soon as you grab them, a bigger Star Bit bank, and more. In co-op the host picks the gameplay ones for everybody.
 - Runs at 60 frames per second on Vulkan or Direct3D 12, in a window, borderless or full screen.
 - Mods: each mod in its own folder, turned on and off in Settings > Mods. Add your own characters, voices, icons and HD textures. See [MODDING.md](MODDING.md).

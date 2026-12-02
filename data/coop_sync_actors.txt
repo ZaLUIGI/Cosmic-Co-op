@@ -162,6 +162,11 @@ FlipPanelReverse
 # meter for everyone
 TicoFatStarPiece
 
+[coin lumas]
+# Luma that eats coins and becomes a planet or a launch star: when one player's has eaten its fill, it is
+# done for everyone (its planet there, no scene), also for a player who arrives later
+TicoFatCoin
+
 [markers]
 # checkpoint flags: the restart point a flag sets is shared (kWorldCheckpoint), the flag itself is each player's
 # (black holes: known by id only, so a test can put a player into a real one)
@@ -169,3 +174,5 @@ RestartObj
 BlackHole
 BlackHoleCube
 Tamakoro
+MorphItemRock
+SuperSpinDriver

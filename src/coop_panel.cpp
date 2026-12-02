@@ -223,22 +223,28 @@ bool CoopPanel::frame(const MenuInput& in, LauncherSettings& settings, CoopNet& 
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Everyone goes wherever they like, and the World Map shows where each friend is");
         // players touching each other: off, bouncing off a teammate's head, or also pushing (PvP)
         ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("Touch");
+        ImGui::TextUnformatted("Bumping");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("What happens when players run into each other");
         ImGui::SameLine(110 * ui);
         int touch = std::clamp(settings.coopInteraction, 0, 2);
         if (ImGui::RadioButton("Off", &touch, 0)) settings.coopInteraction = 0, changed = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Players pass through each other");
         ImGui::SameLine();
-        if (ImGui::RadioButton("Co-op", &touch, 1)) settings.coopInteraction = 1, changed = true;
+        if (ImGui::RadioButton("Bounce", &touch, 1)) settings.coopInteraction = 1, changed = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Jump on a friend's head to bounce higher");
         ImGui::SameLine();
-        if (ImGui::RadioButton("PvP", &touch, 2)) settings.coopInteraction = 2, changed = true;
+        if (ImGui::RadioButton("Push", &touch, 2)) settings.coopInteraction = 2, changed = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Bounce, and spins or ground pounds knock friends away (no damage)");
         ImGui::SameLine(half);
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Stars");
         ImGui::SameLine(half + 80 * ui);
         int stars = settings.coopSharedStars ? 0 : 1;
         if (ImGui::RadioButton("Shared", &stars, 0)) settings.coopSharedStars = true, changed = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("One player gets a star, everyone gets it");
         ImGui::SameLine();
         if (ImGui::RadioButton("Race", &stars, 1)) settings.coopSharedStars = false, changed = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Only the player who grabs a star gets it");
         ImGui::EndDisabled();
         // listed on everyone's Join page (the relay's public list); can change while hosting
         ImGui::BeginDisabled(settings.coopDirectIp);
@@ -550,8 +556,8 @@ void drawCoopPlayerList(Machine& machine, GpuCanvas& canvas, ImVec2 g0, ImVec2 g
     } else {
         const CoopRules& rules = net.rules();
         ImGui::SameLine();
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kMuted), "%s, stars %s, touch %s", "Co-op", rules.sharedStars ? "shared" : "race",
-                           rules.interaction == 2 ? "PvP" : rules.interaction ? "co-op" : "off");
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kMuted), "%s, stars %s, bumping %s", "Co-op", rules.sharedStars ? "shared" : "race",
+                           rules.interaction == 2 ? "push" : rules.interaction ? "bounce" : "off");
         if (!st.roomCode.empty() || st.room != CoopStatus::RoomState::None) {
             // the room code to send to friends, or where the room server stands
             if (st.room == CoopStatus::RoomState::Ready || st.room == CoopStatus::RoomState::None) ImGui::SameLine();

@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <xmmintrin.h>
 namespace g2c { extern u64 gJitFallbackHist[65536]; extern u64 gXfVerts, gXfLightEvals, gXfDraws; }
 #include <atomic>
 #include <cstdio>
@@ -191,6 +192,10 @@ struct GuestRun {
         worker = std::thread([this] {
             auto st = g2c::Interpreter::Stop::Budget;
             while (!stop && st == g2c::Interpreter::Stop::Budget) {
+                // FPSCR NI (set by OSInit): the Wii rounds would-be tiny (denormal) float results to 0.
+                // Without it, e.g. a rock boulder's near-zero spin made its rotation NaN (invisible).
+                const unsigned csr = _mm_getcsr() & ~0x8040u;
+                _mm_setcsr(machine->cpu().fpscr & 4 ? csr | 0x8040u : csr);
                 st = machine->run(5000000);
                 insns = machine->cpu().insns;
                 frames = machine->mmio().viFrames();

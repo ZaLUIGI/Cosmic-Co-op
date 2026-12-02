@@ -87,6 +87,7 @@ struct CoopBubbleState {
     bool enter = false;   // a death was just caught: into the bubble this frame
     bool skipDead = false;  // fn_803CA210 skipped: skip the fn_803D9740 after it too
     bool dying = false;   // dying for good (no one left to pop it): the game's own death runs
+    bool timeUp = false;  // a comet's timer ran out while in the bubble: out of it and dying for good
     int grace = 0;        // frames safe after coming out
     int noOne = 0;        // frames with no teammate up
     int age = 0;          // frames in the bubble (it rises a moment before it can be popped)
@@ -192,6 +193,22 @@ void Machine::installCoopBubble() {
         c.pc = c.lr;
         return true;
     });
+    // A comet's timer run out (Speedy Comet, Purple Coin and Exterminate comets, the bomb timer): the game
+    // kills the player every frame while it reads 0, so a bubble was killed again at once and its
+    // player stuck in it. No bubble then: the game's own death (from a bubble: out of it first)
+    {
+        const u32 timer = mSyms.addressOf("exeStartEvent__27CometEventExecutorTimeLimitFv");
+        const u32 bomb = mSyms.addressOf("exeStartEvent__34CometEventExecutorTimeLimitDestroyFv");
+        for (const char* fn : {"forceKillPlayer__2MRFv", "forceKillPlayerByGroundRace__2MRFv"})
+            hook(fn, [this, b, timer, bomb](CpuContext& c) {
+                const bool timeUp = (timer && c.lr - timer < 0x80) || (bomb && c.lr - bomb < 0xC0);
+                if (!timeUp || b->dying) return false;
+                if (b->active) b->timeUp = true;
+                else b->dying = true;
+                if (trace && (b->timeUp || b->dying)) log("[bubble] the comet's timer ran out: no bubble, the game's own death");
+                return false;
+            });
+    }
     // in the bubble and just out of it: no damage
     for (const char* fn : {"fn_803C34F0", "decLife__10MarioActorFUs"})
         hook(fn, [b](CpuContext& c) {
@@ -215,7 +232,7 @@ void Machine::installCoopBubble() {
             });
     // a new scene: the bubble (or the death) is over
     hook("__ct__9GameSceneFv", [b](CpuContext&) {
-        b->active = b->enter = b->skipDead = b->dying = false, b->grace = 0, b->noOne = 0, b->mario = 0;
+        b->active = b->enter = b->skipDead = b->dying = b->timeUp = false, b->grace = 0, b->noOne = 0, b->mario = 0;
         return false;
     });
 }
@@ -321,13 +338,18 @@ void Machine::coopBubbleFrame(u32 actor, const std::string& galaxy, s32 scenario
         if (!m.bubble && len(m.pos - b.pos) < nearDist) nearest = &m, nearDist = len(m.pos - b.pos);
     // no one up to pop it (or the others started the stage again): dying for good, as the game does
     b.noOne = nearest ? 0 : b.noOne + 1;
-    if (restart || b.noOne > 30) {
-        b.active = false, b.dying = true;
+    if (restart || b.noOne > 30 || b.timeUp) {
+        const bool timeUp = b.timeUp && !restart && b.noOne <= 30;
+        b.active = b.timeUp = false, b.dying = true;
         if (show) calls.push_back({show});
         if (sensorsOn) calls.push_back({sensorsOn, {actor}});
         if (onCtl) calls.push_back({onCtl, {1}});
         if (addLeft) calls.push_back({addLeft, {1}});  // the bubble's life back: this death takes it
         if (kill) calls.push_back({kill});
+        if (timeUp) {
+            if (trace) log("[bubble] out of time in the bubble: dying for good");
+            return;
+        }
         coopWorldSend(kWorldBubbleRestartKind, 0);
         coopNotice("No one left to pop the bubble: starting again");
         if (trace) log("[bubble] no one up: dying for good, the stage starts again");
