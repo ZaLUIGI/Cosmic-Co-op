@@ -9,6 +9,7 @@
 #include "hle/disc_patch.hpp"
 #include "mods.hpp"
 #include "ppc/jit.hpp"
+#include "sampler.hpp"
 
 #include "png.hpp"
 
@@ -126,6 +127,10 @@ Machine::Machine() : mMem(std::make_unique<WiiMemory>()) {
         const char* j = std::getenv("G2C_JIT");
         mInterp->enableJit(!(j && std::string(j) == "0"));
     }
+    // The JIT's stores to the gather pipe skip the MMIO call (G2C_JIT_GATHER=0: every one calls it).
+    if (const char* gp = std::getenv("G2C_JIT_GATHER"); !(gp && std::string(gp) == "0")) mCpu->gatherFast = &mMmio.gatherFast();
+    mPerfOn = std::getenv("G2C_GUI_STATS") != nullptr;
+    mInterp->enableStats(mPerfOn);
     mMem->setMmio(&mMmio);
     mMmio.mem = mMem.get();
     mMmio.clock = &mCpu->insns;
@@ -277,6 +282,38 @@ bool Machine::hook(const std::string& name, HookFn fn) {
         });
     }
     return true;
+}
+
+void Machine::sessionHook(const std::string& name, HookFn fn) {
+    static const bool atBoot = std::getenv("G2C_SESSION_HOOKS_AT_BOOT") != nullptr;
+    if (mSessionHooksOn || atBoot) hook(name, std::move(fn));
+    else mSessionHooks.emplace_back(name, std::move(fn));
+}
+
+void Machine::hookWhile(const std::string& name, HookFn fn, std::function<bool()> wanted) {
+    const u32 addr = mSyms.addressOf(name);
+    if (addr) mHooksWhile.push_back({name, addr, std::move(fn), std::move(wanted)});
+}
+
+void Machine::updateHooksWhile() {
+    for (std::size_t i = 0; i < mHooksWhile.size();) {
+        HookWhile& h = mHooksWhile[i];
+        if (mHookChains.count(h.addr)) {  // hooked otherwise too: join that chain, for good
+            hook(h.name, [fn = std::move(h.fn), wanted = std::move(h.wanted)](CpuContext& c) { return wanted() && fn(c); });
+            mHooksWhile.erase(mHooksWhile.begin() + static_cast<std::ptrdiff_t>(i));
+            continue;
+        }
+        i++;
+        const bool want = h.wanted();
+        if (want == h.in) continue;
+        h.in = want;
+        if (want) {
+            mInterp->setHook(h.addr, h.fn);
+        } else {
+            mInterp->clearHook(h.addr);
+            if (Jit* j = mInterp->jit()) j->invalidateAll();  // compiled code would still call it
+        }
+    }
 }
 
 bool Machine::hookAfter(const std::string& name, std::function<void(CpuContext&)> after, std::function<bool()> active) {
@@ -1792,7 +1829,82 @@ void Machine::paceFrame() {
     mPaceNext += kFrameNs;
 }
 
+// G2C_GUI_STATS: one VI frame (or a few, when a tick passed more than one) on the guest thread.
+void Machine::perfFrame(u64 frames) {
+    const u64 now = SDL_GetTicksNS();
+    if (mPerfLastNs) {
+        const float ms = static_cast<float>(static_cast<double>(now - mPerfLastNs) / 1e6 / static_cast<double>(frames));
+        for (u64 i = 0; i < frames; i++) mPerfFrameMs.push_back(ms);
+    }
+    mPerfLastNs = now;
+    if (mSampler && (mSampleFrames += frames) >= 600) sampleReport();
+    if (mPerfFrameMs.size() < 30) return;
+    // Publish: the counts since the last time, added to what the main thread has not taken yet.
+    std::lock_guard<std::mutex> g(mPerfLock);
+    mPerf.frameMs.insert(mPerf.frameMs.end(), mPerfFrameMs.begin(), mPerfFrameMs.end());
+    mPerfFrameMs.clear();
+    mInterp->drainHookCalls([this](u32 a, u64 n) { mPerf.hookCalls[a] += n; });
+    if (Jit* j = mInterp->jit()) j->drainEntries([this](u32 a, u64 n) { mPerf.blockEntries[a] += n; });
+    if (mPerfLastFallbacks.empty()) mPerfLastFallbacks.assign(65536, 0);
+    for (u32 k = 0; k < 65536; k++) {
+        if (gJitFallbackHist[k] != mPerfLastFallbacks[k]) mPerf.fallbacks[k] += gJitFallbackHist[k] - mPerfLastFallbacks[k], mPerfLastFallbacks[k] = gJitFallbackHist[k];
+    }
+    const Interpreter::Stats& st = mInterp->stats();
+    for (int i = 0; i < Interpreter::ExitCount; i++) mPerf.exits[i] += st.exits[i] - mPerfLastInterp.exits[i];
+    mPerf.steps += st.steps - mPerfLastInterp.steps;
+    mPerfLastInterp = st;
+    const u64 gw = mMmio.gatherWrites(), gb = mMmio.gxBytes(), gn = mMmio.gxBatches();
+    mPerf.gatherWrites += gw - mPerfLastGather, mPerf.gxBytes += gb - mPerfLastGxBytes, mPerf.gxBatches += gn - mPerfLastGxBatches;
+    mPerfLastGather = gw, mPerfLastGxBytes = gb, mPerfLastGxBatches = gn;
+}
+
+Machine::PerfStats Machine::takePerfStats() {
+    std::lock_guard<std::mutex> g(mPerfLock);
+    PerfStats out = std::move(mPerf);
+    mPerf = PerfStats{};
+    return out;
+}
+
+void Machine::sampleReport() {
+    static const u64 skip = std::getenv("G2C_PROF_SAMPLE_SKIP") ? std::strtoull(std::getenv("G2C_PROF_SAMPLE_SKIP"), nullptr, 10) : 0;
+    mSampleSeen += mSampleFrames;
+    mSampleFrames = 0;
+    const std::vector<GuestSampler::Sample> samples = mSampler->take();
+    if (mSampleSeen <= skip) return;  // still in the frames left out
+    Jit* j = mInterp->jit();
+    for (const GuestSampler::Sample& s : samples) {
+        const u64 ip = s.ip;
+        const u32 g = j ? j->guestAt(reinterpret_cast<const void*>(ip)) : 0;
+        if (g == 1) {
+            mSampleCounts["J\tcompiled code's entry and exit"]++;
+        } else if (g) {
+            const FuncSym* f = mSyms.containing(g);
+            char hex[16];
+            std::snprintf(hex, sizeof(hex), "%08X", g);
+            mSampleCounts[std::string("G\t") + (f ? f->name : hex)]++;
+        } else {
+            mSampleCounts[GuestSampler::nativeKey(ip)]++;
+            if (std::string c = GuestSampler::callerKey(s); !c.empty()) mSampleCounts[c]++;  // not in the total
+        }
+    }
+    static const char* path = std::getenv("G2C_PROF_SAMPLE");
+    std::vector<std::pair<u64, std::string>> rows;
+    u64 total = 0;
+    for (const auto& [k, n] : mSampleCounts) rows.push_back({n, k}), total += k[0] == 'C' ? 0 : n;
+    std::sort(rows.rbegin(), rows.rend());
+    if (FILE* f = std::fopen(path, "w")) {
+        std::fprintf(f, "%llu\tsamples\n", static_cast<unsigned long long>(total));
+        for (const auto& [n, k] : rows) std::fprintf(f, "%llu\t%s\n", static_cast<unsigned long long>(n), k.c_str());
+        std::fclose(f);
+    }
+}
+
 Interpreter::Stop Machine::run(u64 maxInsns) {
+    if (!mSampler && mPerfOn && std::getenv("G2C_PROF_SAMPLE")) {
+        mSampler = std::make_unique<GuestSampler>();
+        mSampler->start();
+        std::fprintf(stderr, "[prof] sampling the guest thread into %s\n", std::getenv("G2C_PROF_SAMPLE"));
+    }
     u64 done = 0;
     while (done < maxInsns) {
         const u64 before = mCpu->insns;
@@ -1808,7 +1920,8 @@ Interpreter::Stop Machine::run(u64 maxInsns) {
         const u64 viBefore = mMmio.viFrames();
         mMmio.tick(ran);
         if (mMmio.viFrames() != viBefore) {
-            paceFrame(), coopFrame();
+            paceFrame(), coopFrame(), updateHooksWhile();
+            if (mPerfOn) perfFrame(mMmio.viFrames() - viBefore);
             // G2C_DRAWLOG_VI=<VI frame> (debugging): every draw of the next picture after it, logged
             // (G2C_DRAWLOG_SEC=<seconds>: the same, that many seconds after the first VI frame)
             static const long long logVi = [] { const char* e = std::getenv("G2C_DRAWLOG_VI"); return e ? std::atoll(e) : -1ll; }();

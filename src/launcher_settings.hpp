@@ -32,6 +32,8 @@ inline constexpr const char* kDefaultRelayServer = G2C_DEFAULT_RELAY_SERVER;
 inline constexpr const char* kDefaultRelayServer = "127.0.0.1:27016";
 #endif
 inline constexpr const char* kOldRelayServer = "127.0.0.1:27016";
+// Hide and Seek's clocks, as the Host page and the player list let them be set (seconds)
+inline constexpr int kPartyHideMin = 10, kPartyHideMax = 120, kPartySeekMin = 60, kPartySeekMax = 900;
 
 enum class WindowMode { Windowed = 0, Borderless = 1, Fullscreen = 2 };
 
@@ -48,7 +50,8 @@ struct LauncherSettings {
     // Switching between 4:3 and the wider shapes applies the next time the game starts.
     std::string aspectRatio = "auto";
     // Internal resolution: "auto" draws as many pixels as the picture takes in the window, or
-    // "1x" (the Wii's own 640x528) to "4x". Wider shapes widen it so pixels stay square.
+    // the picture's height in lines: "480p" (the Wii's own 640x528), "720p", "1080p", "1440p" or
+    // "4k". Wider shapes widen it so pixels stay square. (Older settings' "1x" to "4x" are read as the nearest.)
     std::string resolution = "auto";
     bool gyroPointer = true;      // aim the pointer by turning a gamepad that has a gyroscope
     bool tiltStickOverride = true;  // steer the Rolling Ball and Fluzzard with the stick instead of remote tilt
@@ -78,11 +81,16 @@ struct LauncherSettings {
     }
     bool coopDirectIp = false;                     // hosting: IP:Port only (LAN), no room code
     bool coopPublic = false;                       // hosting with a room code: listed on everyone's Join page
+    bool discordStatus = true;                     // Discord shows what this player plays, and friends can join from there
     int coopPort = 27015;
     int coopMaxPlayers = 4;
     // When hosting: stars shared (anyone's star is everyone's) or a race.
     bool coopSharedStars = true;
     int coopInteraction = 1;  // players touching: 0 Off, 1 Co-op (head bounce), 2 PvP
+    // Hosting a party (Hide and Seek) instead of plain co-op: its hide time (10 s to 2 min) and seek time (1 to 15 min).
+    bool coopParty = false;
+    int partyHideSecs = 45, partySeekSecs = 300;
+    int partyNext = 0;  // who seeks the next round: 0 at random, 1 the first hider caught, 2 the last hider found
     // The save profile played last (save_profiles.hpp), for Play Solo and Host Co-op; the game
     // boots on it. "" none yet.
     std::string lastProfile;
@@ -109,7 +117,7 @@ const char* windowModeName(WindowMode m);
 float aspectRatioValue(const std::string& setting);
 std::string nextAspectRatio(const std::string& setting);
 std::string aspectRatioLabel(const std::string& setting);
-// Scale of the Wii's 640x528 for a resolution setting, or 0 for "auto".
+// Scale of the Wii's 640x528 for a resolution setting (its lines over the 456 the Wii shows), or 0 for "auto".
 float resolutionValue(const std::string& setting);
 std::string nextResolution(const std::string& setting);
 std::string resolutionLabel(const std::string& setting);

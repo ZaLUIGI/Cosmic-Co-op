@@ -7,6 +7,7 @@
 #include <imgui_impl_sdlgpu3.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 #ifdef _WIN32
@@ -189,11 +190,26 @@ void GpuCanvas::image(SDL_GPUTexture* tex, const SDL_FRect& dst) {
     add(tex, 2, v, 4, idx, 6, 1.0f);
 }
 
+void GpuCanvas::waitForFrame() {
+    static const double hz = [] {
+        const char* e = std::getenv("G2C_TEST_WINDOW_HZ");
+        return e ? std::atof(e) : 0.0;
+    }();
+    if (hz > 0.0) {
+        static Uint64 next = 0;
+        const Uint64 period = static_cast<Uint64>(1e9 / hz), now = SDL_GetTicksNS();
+        next = next + period < now ? now : next + period;
+        if (next > now) SDL_DelayPrecise(next - now);
+        return;
+    }
+#ifdef _WIN32
+    DwmFlush();
+#endif
+}
+
 bool GpuCanvas::begin(float r, float g, float b) {
     mClear[0] = r, mClear[1] = g, mClear[2] = b;
-#ifdef _WIN32
-    if (mPaceToCompositor) DwmFlush();
-#endif
+    if (mPaceToCompositor) waitForFrame();
     mCmd = SDL_AcquireGPUCommandBuffer(mDev);
     if (!mCmd) return false;
     mSwap = nullptr;

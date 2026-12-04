@@ -123,6 +123,7 @@ add_library(g2c_runtime STATIC
     runtime/coop_players.cpp
     runtime/coop_interact.cpp
     runtime/coop_bubble.cpp
+    runtime/coop_party.cpp
     runtime/coop_world.cpp
     runtime/character_looks.cpp
     runtime/character_yoshi.cpp
@@ -133,6 +134,7 @@ add_library(g2c_runtime STATIC
     runtime/voice_pack.cpp
     runtime/mods.cpp
     runtime/host_perf.cpp
+    runtime/sampler.cpp
     runtime/hle/ios.cpp
     runtime/hle/disc_patch.cpp
     runtime/hle/dsp_mixer.cpp
@@ -205,10 +207,14 @@ add_executable(Galaxy2Coop
     src/startup.cpp
     src/first_run.cpp
     src/coop_panel.cpp
+    src/discord_presence.cpp
+    src/galaxy_names.cpp
     src/join_screen.cpp
     src/coop_yoshi_patch.cpp
     src/crash_report.cpp
     src/title_menu.cpp
+    src/party_clock.cpp
+    src/party_result.cpp
     src/gpu_canvas.cpp
     src/logo_resource.cpp
     src/disc_archive.cpp
@@ -247,6 +253,12 @@ option(G2C_DEV_TOOLS "Developer panel, Debug Warp" OFF)
 if(G2C_DEV_TOOLS)
     target_compile_definitions(Galaxy2Coop PRIVATE G2C_DEV_TOOLS=1)
 endif()
+# The power-up switcher (Settings > Gameplay; buttons 1 and 2 change power-ups) is for test builds only,
+# not official releases: off, it has no row and does nothing, even when a host has it on.
+option(G2C_POWERUP_SWITCHER "Power-up switcher in Settings > Gameplay (test builds)" OFF)
+if(G2C_POWERUP_SWITCHER)
+    target_compile_definitions(g2c_runtime PUBLIC G2C_POWERUP_SWITCHER=1)  # the game and its runtime
+endif()
 # A release build: the build label is "Beta (<hash>)", with no "-dirty" check.
 option(G2C_RELEASE "Release build label (Beta, no -dirty)" OFF)
 # The room server (tools/coop_relay) players use unless their settings.ini names another:
@@ -255,6 +267,12 @@ option(G2C_RELEASE "Release build label (Beta, no -dirty)" OFF)
 set(G2C_DEFAULT_RELAY_SERVER "" CACHE STRING "Default room server (host:port) for room codes and public sessions")
 if(G2C_DEFAULT_RELAY_SERVER)
     target_compile_definitions(Galaxy2Coop PRIVATE G2C_DEFAULT_RELAY_SERVER="${G2C_DEFAULT_RELAY_SERVER}")
+endif()
+# The Discord application (Developer Portal) the game shows as on players' profiles, with its
+# "logo" art asset: Cosmic Co-op's. Empty: no Discord status (G2C_DISCORD_APP_ID in the environment still works).
+set(G2C_DISCORD_APP_ID "1578054287156715651" CACHE STRING "Discord application id for Rich Presence and joins")
+if(G2C_DISCORD_APP_ID)
+    target_compile_definitions(Galaxy2Coop PRIVATE G2C_DISCORD_APP_ID="${G2C_DISCORD_APP_ID}")
 endif()
 if(MSVC)
     # A map of the executable's functions, for naming the offsets in a crash report

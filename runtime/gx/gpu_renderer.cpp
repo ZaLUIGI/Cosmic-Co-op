@@ -17,6 +17,7 @@
 #include <cstring>
 #include <fstream>
 #include <unordered_set>
+#include <utility>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -254,6 +255,8 @@ bool GpuRenderer::init(const std::string& driver, std::string& err) {
     // Pictures go straight to the window when it shares the device; frame dumps (tests) and
     // G2C_XFB_CPU=1 read them back instead.
     mDirect = !mOwnDevice && !std::getenv("G2C_DUMP_FRAMES") && !std::getenv("G2C_XFB_CPU");
+    if (const char* e = std::getenv("G2C_GPU_IN_FLIGHT")) mInFlightMax = static_cast<std::size_t>(std::atoi(e));
+    if (const char* e = std::getenv("G2C_GPU_HELD_MB")) mHeldMax = static_cast<std::size_t>(std::atoll(e)) << 20;
     // One shader: SPIR-V built ahead of time (tools/build_spirv.py) for Vulkan, the same HLSL
     // compiled now by the system compiler for Direct3D 12.
     const auto shader = [&](SDL_GPUShaderStage stage, const std::string& hlsl, const std::uint32_t* spirv, std::size_t spirvBytes, u32 samplers, u32 uniforms,
@@ -402,7 +405,9 @@ GpuRenderer::~GpuRenderer() {
         mPipeThread.join();
         for (auto& [k, p] : mPipeDone) if (p) SDL_ReleaseGPUGraphicsPipeline(mDev, p);
     }
+    submitPending();
     SDL_WaitForGPUIdle(mDev);
+    for (auto& [f, bytes] : mInFlight) SDL_ReleaseGPUFence(mDev, f);
     for (auto& [k, p] : mPipelines) if (p) SDL_ReleaseGPUGraphicsPipeline(mDev, p);
     for (SpecShader& s : mSpecShaders) if (s.shader) SDL_ReleaseGPUShader(mDev, s.shader);
     for (auto& [k, t] : mTextures) if (t.tex) SDL_ReleaseGPUTexture(mDev, t.tex);
@@ -428,9 +433,13 @@ GpuRenderer::~GpuRenderer() {
     if (mRawMap) SDL_UnmapGPUTransferBuffer(mDev, mRawUp);
     if (mRawUp) SDL_ReleaseGPUTransferBuffer(mDev, mRawUp);
     if (mRawVbo) SDL_ReleaseGPUBuffer(mDev, mRawVbo);
+    if (mReplayUp) SDL_ReleaseGPUTransferBuffer(mDev, mReplayUp);
+    if (mReplayVbo) SDL_ReleaseGPUBuffer(mDev, mReplayVbo);
+    if (mReplayIbo) SDL_ReleaseGPUBuffer(mDev, mReplayIbo);
     if (mDown) SDL_ReleaseGPUTransferBuffer(mDev, mDown);
     if (mSnapFence) SDL_ReleaseGPUFence(mDev, mSnapFence);
-    if (mSnapDown) SDL_ReleaseGPUTransferBuffer(mDev, mSnapDown);
+    unmapSnapshotLocked();
+    for (SDL_GPUTransferBuffer* b : mSnapDown) if (b) SDL_ReleaseGPUTransferBuffer(mDev, b);
     if (mVs) SDL_ReleaseGPUShader(mDev, mVs);
     for (SDL_GPUShader* v : mVsTier) if (v) SDL_ReleaseGPUShader(mDev, v);
     for (SDL_GPUShader* v : mVsXf) if (v) SDL_ReleaseGPUShader(mDev, v);
@@ -633,7 +642,10 @@ void GpuRenderer::applyResolutionScale() {
         tb.size = static_cast<Uint32>(align512(static_cast<std::size_t>(pw) * ph * 4) + static_cast<std::size_t>(pw) * ph * 4);
         if (SDL_GPUTransferBuffer* d = SDL_CreateGPUTransferBuffer(mDev, &tb)) SDL_ReleaseGPUTransferBuffer(mDev, mDown), mDown = d;
     }
-    if (mSnapDown && !mUnscalePipe) SDL_ReleaseGPUTransferBuffer(mDev, mSnapDown), mSnapDown = nullptr;  // made again at the new size
+    if (!mUnscalePipe) {  // made again at the new size
+        if (mSnapMapped) unmapSnapshotLocked(), mSnapValid = false;
+        for (SDL_GPUTransferBuffer*& b : mSnapDown) if (b) SDL_ReleaseGPUTransferBuffer(mDev, b), b = nullptr;
+    }
     if (log) {
         char b[96];
         std::snprintf(b, sizeof(b), "[gpu] drawing at %ux%u (%.2fx%.2f)", pw, ph, mScaleX, mScaleY);
@@ -826,6 +838,7 @@ SDL_GPUTexture* GpuRenderer::texture(const GxState& st, u32 map, u32& w, u32& h)
             if (e.checkedFrame != mFrameSerial) {
                 // The guest may have reused this memory for something else since the copy.
                 const u64 hv = src.hash(mMem);
+                texHashes++, texHashBytes += src.levelAddr(src.levels) - src.addr;
                 if (e.ramHash == 0) e.ramHash = hv;
                 else valid = hv == e.ramHash;
                 e.checkedFrame = mFrameSerial;
@@ -858,6 +871,7 @@ SDL_GPUTexture* GpuRenderer::texture(const GxState& st, u32 map, u32& w, u32& h)
         return t.tex;
     }
     const u64 hash = src.hash(mMem);
+    texHashes++, texHashBytes += src.levelAddr(src.levels) - src.addr;
     if (!t.tex || t.w != src.w || t.h != src.h || t.hash != hash) {
         if (t.tex) mRelease.push_back(t.tex);  // earlier draws of this segment may still use it
         t.tex = nullptr;
@@ -1074,12 +1088,23 @@ bool GpuRenderer::prepareDraw(const GxState& st) {
     return true;
 }
 
+namespace {
+// G2C_REPLAY_OLD=1 (tests): Monitor mode's replays as before: a recorded frame is drawn while recorded
+// too, without batches, every picture uploads its vertices again and checks them all against the
+// near/far planes.
+bool replayOld() {
+    static const bool old = std::getenv("G2C_REPLAY_OLD") != nullptr;
+    return old;
+}
+}  // namespace
+
 // A batch of back-to-back draws (no state change between them): the state is set up once and the
 // runs go through the GPU transform together, splitting only where they must; a run that needs the
 // CPU path is drawn on its own, exactly as draw() would.
 void GpuRenderer::drawRuns(const GxState& st, const u32* runs, u32 count, GxVertices verts) {
-    // Recording for interpolation pairs draws between frames, so it keeps them as draw() makes them.
-    if (count == 1 || !mGpuXf || mCapturing) {
+    // (Recorded for interpolation, a batch pairs with the same batch of the frame before: a batch is
+    // one shape's strips, between two register writes.)
+    if (count == 1 || !mGpuXf || (mCapturing && replayOld())) {
         GxRenderer::drawRuns(st, runs, count, verts);
         return;
     }
@@ -1481,6 +1506,13 @@ u32 GpuRenderer::drawGpuXf(const GxState& st, const u32* runs, u32 runCount, GxV
         // Run by run: a run that does not fit ends the batch here, with its slots taken back.
         std::size_t at = 0;
         u32 why = 0;  // why a run doesn't fit (cpuXfWhy): 1 matrices, 2 texture matrices, 3 at or behind the eye, 4 past far, 5 before near
+        // G2C_GPU_CLIP=1 (trial, PERF_PLAN step 15): draws that cross the near or far plane or reach
+        // behind the eye stay on the GPU too, clipped there by the vertex shader's clip distances
+        // (the same bounds), instead of being clipped on the CPU. Pixels along the cut can differ.
+        static const bool gpuClip = [] {
+            const char* e = std::getenv("G2C_GPU_CLIP");
+            return e && e[0] == '1';
+        }();
         for (u32 r = 0; r < runCount; r++) {
             const std::size_t end = at + (runs[r] & 0xFFFFFF);
             const u32 pos0 = nPos, tex0 = nTex;
@@ -1502,6 +1534,7 @@ u32 GpuRenderer::drawGpuXf(const GxState& st, const u32* runs, u32 runCount, GxV
                     }
                 }
                 if (!fits) break;
+                if (gpuClip) continue;
                 if (v.pnmtx != lastIdx) {
                     const u32 b = v.pnmtx * 4u;
                     for (u32 k = 0; k < 4; k++) m2[k] = st.xfMemF(b + 8 + k);
@@ -1917,14 +1950,85 @@ void GpuRenderer::pushQuad(const Draw& proto, f32 x0, f32 y0, f32 x1, f32 y1, f3
 }
 
 // ------------------------------------------------------------------ submission
+SDL_GPUCommandBuffer* GpuRenderer::takeCmd() {
+    if (mPendingCmd) {
+        mPendingFlushes = 0;
+        return std::exchange(mPendingCmd, nullptr);
+    }
+    mPendingBytes = 0;
+    return SDL_AcquireGPUCommandBuffer(mDev);
+}
+
+void GpuRenderer::submitPending() {
+    if (mPendingCmd) submit(std::exchange(mPendingCmd, nullptr)), submits++;
+    mPendingFlushes = 0;
+}
+
+void GpuRenderer::submit(SDL_GPUCommandBuffer* cmd) {
+    const auto retire = [&] {
+        SDL_ReleaseGPUFence(mDev, mInFlight.front().first);
+        mInFlightBytes -= mInFlight.front().second;
+        mInFlight.pop_front();
+    };
+    while (!mInFlight.empty() && SDL_QueryGPUFence(mDev, mInFlight.front().first)) retire();
+    const std::size_t bytes = std::exchange(mPendingBytes, 0);
+    SDL_GPUFence* f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    if (!f) return;
+    mInFlight.emplace_back(f, bytes);
+    mInFlightBytes += bytes;
+    const std::size_t n = mInFlight.size(), mb = mInFlightBytes >> 20;
+    if (n > mInFlightPeak || mb >= mHeldPeak + 128) {
+        // (a new high: 4 to 8 command buffers, then powers of two; from 256 MB, every 128 MB more)
+        const bool more = (n > mInFlightPeak && n >= 4 && (n <= 8 || (n & (n - 1)) == 0)) || (mb >= mHeldPeak + 128 && mb >= 256);
+        mInFlightPeak = std::max(mInFlightPeak, n), mHeldPeak = std::max(mHeldPeak, mb);
+        if (log && more) {
+            log("[gpu] " + std::to_string(n) + " command buffers in flight holding " + std::to_string(mb) + " MB (the most so far; the render thread waits past " +
+                (mInFlightMax ? std::to_string(mInFlightMax) : std::string("any number")) + " or " + (mHeldMax ? std::to_string(mHeldMax >> 20) + " MB)" : "any size)"));
+        }
+    }
+    while (!mInFlight.empty() && ((mInFlightMax && mInFlight.size() > mInFlightMax) || (mHeldMax && mInFlightBytes > mHeldMax))) {
+        {
+            prof::Scope ps(prof::GpuWait);
+            SDL_WaitForGPUFences(mDev, true, &mInFlight.front().first, 1);
+        }
+        retire();
+    }
+}
+
 void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
     prof::Scope profScope(prof::GpuFlush);
-    if (mDraws.empty() && mUploads.empty() && !rr && !job) {
+    // A replay draws a recorded pass from its own vectors and the frame's uploaded vertices (uploadFrame).
+    const ReplayPass* const res = mResident;
+    const std::vector<Draw>& draws = res ? res->draws : mDraws;
+    const std::vector<TevUniforms>& uniforms = res ? res->uniforms : mUniforms;
+    if (draws.empty() && mUploads.empty() && !rr && !job) {
         return;
     }
     flushes++;
-    if (mCapturing && !mReplaying) capturePass(job);
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(mDev);
+    const u64 flushStart = prof::now();
+    struct FlushTimer {  // (stats) the recording's flushes
+        u64& total;
+        u64 start;
+        bool on;
+        ~FlushTimer() {
+            if (on) total += prof::now() - start;
+        }
+    } flushTimer{replayTicks[0], flushStart, mCapturing && !mReplaying};
+    if (mCapturing && !mReplaying) {
+        // Recording a frame for the replays, which draw it: only reading the EFB back now needs the
+        // frame so far on the GPU. Texture uploads wait for the next flush that draws.
+        if (!mDraws.empty() || job) capturePass(job);
+        if (!rr && !replayOld()) {
+            mFrameRelease.insert(mFrameRelease.end(), mRelease.begin(), mRelease.end());
+            mRelease.clear();
+            mXfRegsRow = ~0u, mXfMatRow = ~0u;
+            return;
+        }
+        drawRecorded();
+        job = nullptr;  // done with its pass
+    }
+    const u32 carried = mPendingFlushes;
+    SDL_GPUCommandBuffer* cmd = takeCmd();
     if (!cmd) {
         if (log) log(std::string("[gpu] SDL_AcquireGPUCommandBuffer: ") + SDL_GetError());
         return;
@@ -1962,7 +2066,7 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
     const std::size_t xOff = align512(iOff + iBytes), xBytes = mXfData.size() * 4;
     const std::size_t total = xBytes ? xOff + xBytes : iBytes ? iOff + iBytes : vOff + vboBytes;
     uploadBytes += total;
-    drawsSubmitted += mDraws.size();
+    drawsSubmitted += draws.size();
     uploadVertexBytes += vboBytes + directBytes, uploadIndexBytes += iBytes, uploadXfBytes += xBytes, uploadTextureBytes += mStage.size();
     if (total) {
         if (total > mUpSize) {
@@ -2039,8 +2143,11 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
             SDL_UploadToGPUBuffer(cp, &src, &dst, true);
         }
         SDL_EndGPUCopyPass(cp);
+        // What this flush keeps until the GPU is done with it: a whole copy of each cycled buffer (see submit).
+        mPendingBytes += mUpSize + (vboBytes ? mVboSize : 0) + (directBytes && mRawVbo ? mRawUpSize + mRawVboSize : 0) + (iBytes ? mIboSize : 0) +
+                         (xBytes ? mXfBufSize : 0);
     }
-    if (!mDraws.empty() || mFirstPass) {
+    if (!draws.empty() || mFirstPass) {
         SDL_GPUColorTargetInfo ct[2]{};
         ct[0].texture = mEfbColor;
         ct[0].load_op = mFirstPass ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
@@ -2064,8 +2171,8 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
         // The vertex buffer binding last made: GPU-XF and CPU-path draws may use different buffers.
         u32 boundOff = ~0u;
         SDL_GPUBuffer* boundBuf = nullptr;
-        if (iBytes) {
-            SDL_GPUBufferBinding ib{mIbo, 0};
+        if (iBytes || (res && mReplayIbo)) {
+            SDL_GPUBufferBinding ib{res ? mReplayIbo : mIbo, res ? res->iboAt : 0u};
             SDL_BindGPUIndexBuffer(rp, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
         }
         if (xBytes) {
@@ -2084,7 +2191,7 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
             mPipeDone.clear();
         }
         u64 uberCount = 0;
-        for (const Draw& d : mDraws) {
+        for (const Draw& d : draws) {
             SDL_GPUGraphicsPipeline* p = nullptr;
             if (d.ps) {
                 const u64 mapKey = d.pipeKey | (u64(d.ps) << 32);
@@ -2122,13 +2229,13 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
                 std::memcpy(curSampler, d.sampler, sizeof(curSampler));
             }
             if (d.uniform != curUniform) {
-                SDL_PushGPUFragmentUniformData(cmd, 0, &mUniforms[d.uniform], sizeof(TevUniforms));
+                SDL_PushGPUFragmentUniformData(cmd, 0, &uniforms[d.uniform], sizeof(TevUniforms));
                 curUniform = d.uniform;
             }
             if (d.gpuXf && rawLost) continue;
             if (d.gpuXf) {
-                const u32 off = directBytes ? d.rawOff : static_cast<u32>(rawOff) + d.rawOff;
-                SDL_GPUBuffer* const buf = directBytes ? mRawVbo : mVbo;
+                const u32 off = res ? res->rawAt + d.rawOff : directBytes ? d.rawOff : static_cast<u32>(rawOff) + d.rawOff;
+                SDL_GPUBuffer* const buf = res ? mReplayVbo : directBytes ? mRawVbo : mVbo;
                 if (off != boundOff || buf != boundBuf) {
                     SDL_GPUBufferBinding vbb{buf, off};
                     SDL_BindGPUVertexBuffers(rp, 0, &vbb, 1);
@@ -2145,16 +2252,18 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
                 SDL_DrawGPUIndexedPrimitives(rp, d.idxCount, 1, d.idxFirst, 0, 0);
                 continue;
             }
-            if (d.byteOff != boundOff || mVbo != boundBuf) {
-                SDL_GPUBufferBinding vbb{mVbo, d.byteOff};
+            const u32 off = (res ? res->vboAt : 0u) + d.byteOff;
+            SDL_GPUBuffer* const buf = res ? mReplayVbo : mVbo;
+            if (off != boundOff || buf != boundBuf) {
+                SDL_GPUBufferBinding vbb{buf, off};
                 SDL_BindGPUVertexBuffers(rp, 0, &vbb, 1);
-                boundOff = d.byteOff, boundBuf = mVbo;
+                boundOff = off, boundBuf = buf;
             }
             SDL_DrawGPUPrimitives(rp, d.count, 1, 0, 0);
         }
         SDL_EndGPURenderPass(rp);
         uberDraws.fetch_add(uberCount, std::memory_order_relaxed);
-        allDraws.fetch_add(mDraws.size(), std::memory_order_relaxed);
+        allDraws.fetch_add(draws.size(), std::memory_order_relaxed);
     }
     XfbSlot* xfbSlot = nullptr;
     int directPic = -1;
@@ -2267,13 +2376,22 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
         }
         std::memcpy(mReadRect, rr, sizeof(mReadRect));
         readbacks++;
+    } else if (static const bool batch = [] { const char* e = std::getenv("G2C_GPU_BATCH"); return e && *e == '1'; }();
+               directPic < 0 && batch && carried < 32 && (!mHeldMax || mPendingBytes < mHeldMax / 4)) {
+        mPendingCmd = cmd;  // goes with the picture (or the next readback)
+        mPendingFlushes = carried + 1;
     } else {
-        SDL_SubmitGPUCommandBuffer(cmd);
+        submit(cmd);
     }
+    if (mPendingCmd != cmd) submits++;
     if (directPic >= 0) {
         // Submitted: the window's later command buffers see it (one queue, in order).
         std::lock_guard<std::mutex> g(frameLock);
         mPicQueue.push_back({mNextDisplayAt, directPic});
+        const u64 arrived = SDL_GetTicksNS(), due = mNextDisplayAt ? mNextDisplayAt : arrived;
+        if (mLastArrival && mArrivals.size() < 8192) mArrivals.push_back(static_cast<float>(arrived - mLastArrival) / 1e6f);
+        if (mLastDue && mDues.size() < 8192) mDues.push_back(static_cast<float>(static_cast<s64>(due - mLastDue)) / 1e6f);
+        mLastArrival = arrived, mLastDue = due;
     }
     if (mCapturing) {
         mFrameRelease.insert(mFrameRelease.end(), mRelease.begin(), mRelease.end());
@@ -2331,24 +2449,27 @@ void GpuRenderer::completeSnapshotLocked(bool wait) {
     mSnapFence = nullptr;
     const u32 w = mSnapW, h = mSnapH;
     const std::size_t colorBytes = align512(static_cast<std::size_t>(w) * h * 4);
-    if (const u8* p = static_cast<const u8*>(SDL_MapGPUTransferBuffer(mDev, mSnapDown, false))) {
+    SDL_GPUTransferBuffer* buf = mSnapDown[mSnapPendBuf];
+    if (const u8* p = static_cast<const u8*>(SDL_MapGPUTransferBuffer(mDev, buf, false))) {
+        unmapSnapshotLocked();  // the one before
         if (w == EFB_W && h == EFB_H) {
-            mSnapDepth.resize(static_cast<std::size_t>(w) * h);
-            if (mSnapPendingColor) {
-                mSnapColor.resize(static_cast<std::size_t>(w) * h);
-                std::memcpy(mSnapColor.data(), p, mSnapColor.size() * 4);
-            }
-            std::memcpy(mSnapDepth.data(), p + colorBytes, mSnapDepth.size() * 4);
+            mSnapMapped = p, mSnapMappedBuf = mSnapPendBuf, mSnapDepthAt = colorBytes;  // peeks read it there
         } else {
             static constexpr s32 whole[4] = {0, 0, static_cast<s32>(EFB_W), static_cast<s32>(EFB_H)};
             if (mSnapPendingColor) unscale(reinterpret_cast<const u32*>(p), w, h, whole, mSnapColor);
             unscale(reinterpret_cast<const f32*>(p + colorBytes), w, h, whole, mSnapDepth);
+            SDL_UnmapGPUTransferBuffer(mDev, buf);
         }
         mSnapValid = true;
         mSnapSeqDone = mSnapSeqPending;
         mSnapHasColor = mSnapPendingColor;
-        SDL_UnmapGPUTransferBuffer(mDev, mSnapDown);
     }
+}
+
+void GpuRenderer::unmapSnapshotLocked() {
+    if (!mSnapMapped) return;
+    SDL_UnmapGPUTransferBuffer(mDev, mSnapDown[mSnapMappedBuf]);
+    mSnapMapped = nullptr, mSnapMappedBuf = -1;
 }
 
 void GpuRenderer::snapshotForPeeks() {
@@ -2364,14 +2485,16 @@ void GpuRenderer::snapshotForPeeks() {
     const std::size_t colorBytes = align512(static_cast<std::size_t>(w) * h * 4);
     completeSnapshotLocked(false);
     if (mSnapFence) return;  // the last one is still on its way
-    if (!mSnapDown) {
+    const int b = mSnapMappedBuf == 0 ? 1 : 0;  // not the one peeks are reading
+    if (!mSnapDown[b]) {
         SDL_GPUTransferBufferCreateInfo tb{};
         tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
         tb.size = static_cast<Uint32>(colorBytes + static_cast<std::size_t>(w) * h * 4);
-        mSnapDown = SDL_CreateGPUTransferBuffer(mDev, &tb);
-        if (!mSnapDown) return;
+        mSnapDown[b] = SDL_CreateGPUTransferBuffer(mDev, &tb);
+        if (!mSnapDown[b]) return;
     }
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(mDev);
+    mSnapPendBuf = b;
+    SDL_GPUCommandBuffer* cmd = takeCmd();  // after the passes so far
     if (!cmd) return;
     if (onGpu) {
         SDL_GPUColorTargetInfo ct[2]{};
@@ -2393,7 +2516,7 @@ void GpuRenderer::snapshotForPeeks() {
     SDL_GPUTextureRegion src{};
     src.texture = onGpu ? mSnapColorTex : mEfbColor;
     src.w = w, src.h = h, src.d = 1;
-    SDL_GPUTextureTransferInfo dst{mSnapDown, 0, w, h};
+    SDL_GPUTextureTransferInfo dst{mSnapDown[b], 0, w, h};
     // The game's pointer only reads depth: the colour half (half of the readback) is skipped until
     // something asks for a colour peek.
     mSnapPendingColor = mPeekWantColor.load(std::memory_order_relaxed);
@@ -2405,6 +2528,7 @@ void GpuRenderer::snapshotForPeeks() {
     mSnapW = w, mSnapH = h;
     mSnapSeqPending = ++mSnapSeqIssued;
     mSnapFence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    submits++;
 }
 
 bool GpuRenderer::peekCached(u32 x, u32 y, bool z, u32& out) {
@@ -2429,9 +2553,14 @@ bool GpuRenderer::peekCached(u32 x, u32 y, bool z, u32& out) {
     if (!mSnapValid) return false;
     const std::size_t i = static_cast<std::size_t>(y) * EFB_W + x;
     if (z) {
-        out = static_cast<u32>(std::clamp(std::lround(mSnapDepth[i] * 16777215.0f), 0l, 16777215l));
+        f32 d;
+        if (mSnapMapped) std::memcpy(&d, mSnapMapped + mSnapDepthAt + i * 4, 4);
+        else d = mSnapDepth[i];
+        out = static_cast<u32>(std::clamp(std::lround(d * 16777215.0f), 0l, 16777215l));
     } else {
-        const u32 c = mSnapColor[i];
+        u32 c;
+        if (mSnapMapped) std::memcpy(&c, mSnapMapped + i * 4, 4);
+        else c = mSnapColor[i];
         out = (chA(c) << 24) | (chR(c) << 16) | (chG(c) << 8) | chB(c);
     }
     return true;
@@ -2551,6 +2680,7 @@ void GpuRenderer::bpWritten(const GxState& st, u32 reg) {
         // answers those reads is taken here, at the same point of the frame; by the end of the frame
         // the depth there is cleared, and every pointer read came back "far".
         flush();
+        drawRecorded();  // a frame being recorded for the replays: what it has so far
         snapshotForPeeks();
         mTokenSnapshot = true;
     }
@@ -2558,12 +2688,118 @@ void GpuRenderer::bpWritten(const GxState& st, u32 reg) {
 
 // ------------------------------------------------------------------ interpolated rendering
 void GpuRenderer::capturePass(const CopyJob* job) {
-    mCurFrame.emplace_back();
-    ReplayPass& p = mCurFrame.back();
-    p.draws = mDraws, p.verts = mVerts, p.raw = mRaw, p.idx = mIdx, p.xf = mXfData, p.uniforms = mUniforms;
+    // The recorded vectors move into the pass, and recording goes on in a spare pass's (emptied, their
+    // room kept) instead of growing new ones every frame.
+    ReplayPass p;
+    if (!mSparePasses.empty()) {
+        p = std::move(mSparePasses.back());
+        mSparePasses.pop_back();
+    }
+    p.draws.swap(mDraws), p.verts.swap(mVerts), p.raw.swap(mRaw), p.idx.swap(mIdx), p.xf.swap(mXfData), p.uniforms.swap(mUniforms);
     p.cpuPathMats.swap(mCpuPathMats);
-    mCpuPathMats.clear();
-    if (job) p.hasJob = true, p.job = *job;
+    mDraws.clear(), mVerts.clear(), mRaw.clear(), mIdx.clear(), mXfData.clear(), mUniforms.clear(), mCpuPathMats.clear();
+    p.keys.clear();
+    p.drawn = false;
+    p.hasJob = job != nullptr;
+    if (job) p.job = *job;
+    mCurFrame.push_back(std::move(p));
+}
+
+// The frame being recorded is drawn only by its replays, once it is complete. Before that only an EFB
+// read (a readback, a peek snapshot) needs it on the GPU: the passes so far are drawn then, as recorded.
+void GpuRenderer::drawRecorded() {
+    if (!mCapturing || mReplaying) return;
+    const bool hold = mHoldXfb;
+    mReplaying = mHoldXfb = true;  // flush() draws the pass, and shows no picture
+    for (ReplayPass& p : mCurFrame) {
+        if (p.drawn) continue;
+        p.drawn = true;
+        mDraws = p.draws, mVerts = p.verts, mRaw = p.raw, mIdx = p.idx, mUniforms = p.uniforms, mXfData = p.xf;
+        flush(nullptr, p.hasJob ? &p.job : nullptr);
+    }
+    mReplaying = false, mHoldXfb = hold;
+}
+
+// The recorded frame's vertices (CPU-path and raw GPU-XF ones) and indices, uploaded once for all its
+// replays: each picture then sends only its XF data. False when the buffers could not be made.
+bool GpuRenderer::uploadFrame() {
+    auto align = [](std::size_t v, std::size_t a) { return (v + a - 1) & ~(a - 1); };
+    std::size_t vbo = 0, ibo = 0;
+    for (ReplayPass& p : mCurFrame) {
+        std::size_t v = 0;
+        for (Draw& d : p.draws) {
+            if (d.gpuXf) continue;
+            const u32 tier = (d.pipeKey >> 18) & 3, stride = 48 + (tier == 0 ? 2 : tier == 1 ? 4 : 8) * 12;
+            d.byteOff = static_cast<u32>(v);
+            v += static_cast<std::size_t>(d.count) * stride;
+        }
+        p.vboAt = static_cast<u32>(vbo);
+        p.rawAt = static_cast<u32>(vbo + align(v, 16));
+        vbo = align(p.rawAt + p.raw.size(), 256);
+        p.iboAt = static_cast<u32>(ibo);
+        ibo = align(ibo + p.idx.size() * 4, 256);
+    }
+    if (vbo + ibo > 0xFFFFFFFFull) return false;
+    if (vbo + ibo == 0) return true;
+    auto grow = [&](SDL_GPUBuffer*& buf, u32& size, std::size_t need, SDL_GPUBufferUsageFlags usage) {
+        if (!need || (buf && need <= size)) return;
+        if (buf) SDL_ReleaseGPUBuffer(mDev, buf);
+        size = static_cast<u32>(std::min<std::size_t>(std::max<std::size_t>(need + need / 2, 4u << 20), 0xFFFFFFFFull));
+        SDL_GPUBufferCreateInfo bi{};
+        bi.usage = usage;
+        bi.size = size;
+        buf = SDL_CreateGPUBuffer(mDev, &bi);
+        if (!buf) size = 0;
+    };
+    grow(mReplayVbo, mReplayVboSize, vbo, SDL_GPU_BUFFERUSAGE_VERTEX);
+    grow(mReplayIbo, mReplayIboSize, ibo, SDL_GPU_BUFFERUSAGE_INDEX);
+    if (vbo + ibo > mReplayUpSize || !mReplayUp) {
+        if (mReplayUp) SDL_ReleaseGPUTransferBuffer(mDev, mReplayUp);
+        mReplayUpSize = static_cast<u32>(std::min<std::size_t>(std::max<std::size_t>((vbo + ibo) * 3 / 2, 8u << 20), 0xFFFFFFFFull));
+        SDL_GPUTransferBufferCreateInfo tb{};
+        tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        tb.size = mReplayUpSize;
+        mReplayUp = SDL_CreateGPUTransferBuffer(mDev, &tb);
+        if (!mReplayUp) mReplayUpSize = 0;
+    }
+    if ((vbo && !mReplayVbo) || (ibo && !mReplayIbo) || !mReplayUp) return false;
+    u8* const m = static_cast<u8*>(SDL_MapGPUTransferBuffer(mDev, mReplayUp, true));
+    if (!m) return false;
+    for (const ReplayPass& p : mCurFrame) {
+        for (const Draw& d : p.draws) {
+            if (d.gpuXf) continue;
+            const u32 tier = (d.pipeKey >> 18) & 3, stride = 48 + (tier == 0 ? 2 : tier == 1 ? 4 : 8) * 12;
+            u8* o = m + p.vboAt + d.byteOff;
+            if (stride == sizeof(Vertex)) {
+                std::memcpy(o, &p.verts[d.first], static_cast<std::size_t>(d.count) * stride);
+            } else {
+                for (u32 k = 0; k < d.count; k++, o += stride) std::memcpy(o, &p.verts[d.first + k], stride);
+            }
+        }
+        if (!p.raw.empty()) std::memcpy(m + p.rawAt, p.raw.data(), p.raw.size());
+        if (!p.idx.empty()) std::memcpy(m + vbo + p.iboAt, p.idx.data(), p.idx.size() * 4);
+    }
+    SDL_UnmapGPUTransferBuffer(mDev, mReplayUp);
+    const u32 carried = mPendingFlushes;
+    SDL_GPUCommandBuffer* cmd = takeCmd();
+    if (!cmd) return false;
+    SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
+    if (vbo) {
+        SDL_GPUTransferBufferLocation src{mReplayUp, 0};
+        SDL_GPUBufferRegion dst{mReplayVbo, 0, static_cast<Uint32>(vbo)};
+        SDL_UploadToGPUBuffer(cp, &src, &dst, true);
+    }
+    if (ibo) {
+        SDL_GPUTransferBufferLocation src{mReplayUp, static_cast<Uint32>(vbo)};
+        SDL_GPUBufferRegion dst{mReplayIbo, 0, static_cast<Uint32>(ibo)};
+        SDL_UploadToGPUBuffer(cp, &src, &dst, true);
+    }
+    SDL_EndGPUCopyPass(cp);
+    mPendingBytes += mReplayUpSize + (vbo ? mReplayVboSize : 0) + (ibo ? mReplayIboSize : 0);  // held until the GPU is done (see submit)
+    mPendingCmd = cmd;  // goes with the first replay's draws
+    mPendingFlushes = carried;
+    uploadBytes += vbo + ibo, uploadVertexBytes += vbo, uploadIndexBytes += ibo;
+    return true;
 }
 
 u64 GpuRenderer::drawKey(const Draw& d, const std::vector<u8, NoInitAllocator<u8>>& raw) {
@@ -2571,12 +2807,22 @@ u64 GpuRenderer::drawKey(const Draw& d, const std::vector<u8, NoInitAllocator<u8
     u64 h = 1469598103934665603ull;
     auto mix = [&](u64 v) { h = (h ^ v) * 1099511628211ull; };
     mix(d.vtxCount), mix(d.idxCount), mix(d.pipeKey), mix(d.xfHdr[1]), mix(d.xfHdr[2]);
+    // The vertices in four lanes: one chain of multiplies waits for each one in turn.
+    const u8* const v = raw.data() + d.rawOff;
     const std::size_t n = (44 + ntex * 8) * static_cast<std::size_t>(d.vtxCount);
-    for (std::size_t i = 0; i + 8 <= n; i += 8) {
-        u64 w;
-        std::memcpy(&w, raw.data() + d.rawOff + i, 8);
-        mix(w);
+    u64 lane[4] = {h, h + 1, h + 2, h + 3};
+    std::size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        u64 w[4];
+        std::memcpy(w, v + i, 32);
+        for (int k = 0; k < 4; k++) lane[k] = (lane[k] ^ w[k]) * 1099511628211ull;
     }
+    for (; i + 8 <= n; i += 8) {
+        u64 w;
+        std::memcpy(&w, v + i, 8);
+        lane[0] = (lane[0] ^ w) * 1099511628211ull;
+    }
+    for (u64 l : lane) mix(l);
     return h;
 }
 
@@ -2586,7 +2832,8 @@ u64 GpuRenderer::drawKey(const Draw& d, const std::vector<u8, NoInitAllocator<u8
 // (particles, new objects) simply keeps its latest matrices.
 void GpuRenderer::matchPass(const std::unordered_map<u64, std::vector<std::pair<u32, u32>>>& table, std::unordered_map<u64, std::vector<char>>& used, const ReplayPass& cur, std::vector<XfMatch>& out) const {
     const std::unordered_set<u32> cpuPath(cur.cpuPathMats.begin(), cur.cpuPathMats.end());
-    for (const Draw& d : cur.draws) {
+    for (u32 di = 0; di < cur.draws.size(); di++) {
+        const Draw& d = cur.draws[di];
         if (!d.gpuXf) continue;
         // A mesh is often split into draws that share a matrix. If any part needed CPU clipping it
         // can't move, and the parts around it must not either, or the seam between them opens.
@@ -2595,7 +2842,7 @@ void GpuRenderer::matchPass(const std::unordered_map<u64, std::vector<std::pair<
             heldBack = cpuPath.count(matrixHash(&cur.xf[(d.xfHdr[0] + m * 3) * 4])) != 0;
         }
         if (heldBack) continue;
-        const u64 k = drawKey(d, cur.raw);
+        const u64 k = cur.keys[di];
         auto it = table.find(k);
         if (it == table.end()) continue;
         const u32 curRow = d.xfHdr[0], nPos = d.xfHdr[1];
@@ -2607,7 +2854,8 @@ void GpuRenderer::matchPass(const std::unordered_map<u64, std::vector<std::pair<
         for (u32 c = 0; c < it->second.size() && scanned < kMaxScan; c++) {
             if (taken[c]) continue;
             scanned++;
-            const auto [pass, row] = it->second[c];
+            const auto [pass, pd] = it->second[c];
+            const u32 row = mPrevFrame[pass].draws[pd].xfHdr[0];
             const std::vector<u32>& px = mPrevFrame[pass].xf;
             if (row * 4 + (nPos * 6 + d.xfHdr[2] * 3) * 4 > px.size()) continue;
             f32 dist = 0;
@@ -2619,8 +2867,9 @@ void GpuRenderer::matchPass(const std::unordered_map<u64, std::vector<std::pair<
         }
         if (best == ~0u) continue;
         taken[best] = 1;
-        const auto [prevPass, prevRow] = it->second[best];
+        const auto [prevPass, prevDraw] = it->second[best];
         const ReplayPass& prev = mPrevFrame[prevPass];
+        const u32 prevRow = prev.draws[prevDraw].xfHdr[0];
         // An object that jumped (a respawn, a camera cut) is not interpolated.
         bool jumped = false;
         for (u32 i = 0; i < nPos && !jumped; i++) {
@@ -2631,7 +2880,7 @@ void GpuRenderer::matchPass(const std::unordered_map<u64, std::vector<std::pair<
             }
             jumped = dist > 400.0f * 400.0f;
         }
-        if (!jumped) out.push_back({curRow, prevPass, prevRow, nPos, d.xfHdr[2]});
+        if (!jumped) out.push_back({curRow, prevPass, prevRow, nPos, d.xfHdr[2], di, prevDraw});
     }
 }
 
@@ -2674,39 +2923,189 @@ void GpuRenderer::updatePictures() {
     }
 }
 
+namespace {
+// When pictures go on screen. G2C_PRESENT_ASAP=1 (testing): as before, a 60 Hz picture is shown as
+// soon as it is done and Monitor mode's pictures are spaced evenly, whatever the window's frames.
+// G2C_PACE_SLACK_US, G2C_PACE_SLEW_US, G2C_PACE_AHEAD_US (testing) set the times below.
+struct PaceKnobs {
+    bool asap = std::getenv("G2C_PRESENT_ASAP") != nullptr;
+    u64 slackNs = 0, slewNs = 0, aheadNs = 0;
+    PaceKnobs() {
+        auto us = [](const char* name, u64 ns) {
+            const char* e = std::getenv(name);
+            return e ? std::strtoull(e, nullptr, 10) * 1000 : ns;
+        };
+        slackNs = us("G2C_PACE_SLACK_US", asap ? 3000000 : 5000000);
+        slewNs = us("G2C_PACE_SLEW_US", asap ? 2000000 : 50000);
+        aheadNs = us("G2C_PACE_AHEAD_US", 4000000);
+    }
+};
+const PaceKnobs& paceKnobs() {
+    static const PaceKnobs k;
+    return k;
+}
+}  // namespace
+
+// Pictures go on screen on a steady 60 Hz schedule, not when the render thread happens to finish
+// them: when it finishes a frame varies by several ms (the game's own work per frame varies), and
+// pictures shown as they came would miss a window frame now and then and be doubled up on the next,
+// in both frame-rate modes. The schedule follows the frames arriving: a frame that comes later than
+// its place moves it at once (shown as soon as it is done); while they come early it keeps up to
+// 5 ms of slack and eases back by only 0.05 ms a frame (3 ms a second), so it stays near the latest
+// of the recent frames and the next late one rarely moves it. Frames coming faster than 60 a second
+// (loading, the guest catching up after a stall) would run it ahead of the clock: more than half a
+// frame past its slack, it goes straight back. In Haunty Halls at 165 Hz this took pictures shown for
+// other than 2 or 3 window frames from 4.5 a second to 0.1.
+u64 GpuRenderer::displayBase() {
+    const PaceKnobs& k = paceKnobs();
+    const u64 now = SDL_GetTicksNS();
+    if (mDisplayBase < now) mDisplayBase = now;
+    else if (mDisplayBase > now + k.slackNs + 1000000000ull / 120) mDisplayBase = now + k.slackNs;
+    else if (mDisplayBase > now + k.slackNs) mDisplayBase -= std::min(mDisplayBase - now - k.slackNs, k.slewNs);
+    return mDisplayBase;
+}
+
+void GpuRenderer::windowClock(u64& phase, u64& period) const {
+    phase = mWinPhaseNs.load(std::memory_order_relaxed), period = mWinPeriodNs.load(std::memory_order_relaxed);
+    if (period < 3000000 || period > 34000000 || SDL_GetTicksNS() > phase + 200000000) period = 0;
+}
+
+// The first middle of a window frame at or after `at`. A picture due there is shown by the call that
+// ends that window frame, with half a window frame to spare either way.
+u64 GpuRenderer::nextWindowMid(u64 at, u64 phase, u64 period) {
+    const u64 mid = phase + period / 2;
+    return at > mid ? mid + (at - mid + period - 1) / period * period : mid - (mid - at) / period * period;
+}
+
+// A single picture's due time: the middle of the window frame it falls in, so it is neither shown a
+// window frame early nor late by a ms of difference in when the render thread finishes it. One that
+// falls in the same window frame as the last picture replaces it (the display is slower than 60 Hz).
+u64 GpuRenderer::snapToWindow(u64 at) {
+    u64 phase = 0, period = 0;
+    windowClock(phase, period);
+    if (!period) return mLastSlot = 0, at;
+    return mLastSlot = std::max(nextWindowMid(at, phase, period), mLastSlot);
+}
+
 void GpuRenderer::replayFrame() {
     static constexpr u64 kPeriodNs = 1000000000ull / 60;
     static const bool immediate = std::getenv("G2C_DUMP_FRAMES") != nullptr || std::getenv("G2C_XFB_SYNC") != nullptr || std::getenv("G2C_INTERP") != nullptr;
     const bool lerp = !mPrevFrame.empty();
+    u64 tick = prof::now();
+    auto lap = [&](u32 bucket) {  // (stats) the time since the last lap goes to replayTicks[bucket]
+        const u64 t = prof::now();
+        replayTicks[bucket] += t - tick;
+        tick = t;
+    };
+    replayFrames++;
+    // This frame's draw keys, made once: they are looked up again as the previous frame's.
+    for (ReplayPass& p : mCurFrame) {
+        p.keys.resize(p.draws.size());
+        for (std::size_t k = 0; k < p.draws.size(); k++) p.keys[k] = p.draws[k].gpuXf ? drawKey(p.draws[k], p.raw) : 0;
+    }
     std::vector<std::vector<XfMatch>> matches(mCurFrame.size());
+    std::vector<std::vector<char>> inside(mCurFrame.size());  // per draw: needs no near/far check (below)
     if (lerp) {
         // Keys are looked up across the whole previous frame: EFB peeks split frames into a
         // varying number of passes.
         std::unordered_map<u64, std::vector<std::pair<u32, u32>>> table;
         for (u32 i = 0; i < mPrevFrame.size(); i++) {
-            for (const Draw& d : mPrevFrame[i].draws) {
-                if (d.gpuXf) table[drawKey(d, mPrevFrame[i].raw)].push_back({i, d.xfHdr[0]});
+            const ReplayPass& pp = mPrevFrame[i];
+            for (u32 k = 0; k < pp.draws.size(); k++) {
+                if (pp.draws[k].gpuXf) table[pp.keys[k]].push_back({i, k});
             }
         }
         std::unordered_map<u64, std::vector<char>> used;
-        for (std::size_t i = 0; i < mCurFrame.size(); i++) matchPass(table, used, mCurFrame[i], matches[i]);
-    }
-    const u32 pictures = mPictures;
-    const u64 now = SDL_GetTicksNS();
-    // Pictures are spaced evenly from this base, but it must not run ahead of the frames arriving:
-    // each late frame would otherwise add its delay to every later picture for good.
-    static constexpr u64 kSlackNs = 3000000, kSlewNs = 2000000;
-    if (mDisplayBase < now) mDisplayBase = now;
-    else if (mDisplayBase > now + kSlackNs) mDisplayBase -= std::min(mDisplayBase - now - kSlackNs, kSlewNs);
-    mReplaying = true;
-    for (u32 k = 1; k <= pictures; k++) {
-        if (k < pictures && !lerp) continue;
-        mNextDisplayAt = immediate ? 0 : mDisplayBase + kPeriodNs * k / pictures;
-        const f32 t = static_cast<f32>(k) / static_cast<f32>(pictures);
+        std::vector<u32> rowFirst;
         for (std::size_t i = 0; i < mCurFrame.size(); i++) {
             const ReplayPass& p = mCurFrame[i];
-            mDraws = p.draws, mVerts = p.verts, mRaw = p.raw, mIdx = p.idx, mUniforms = p.uniforms, mXfData = p.xf;
-            if (k < pictures) {
+            matchPass(table, used, p, matches[i]);
+            // Every vertex of a GPU-XF draw was between the near and far planes in both frames (or it
+            // would have taken the CPU path), and a vertex's depth in a pose between two is between its
+            // depths in those two. So a matched draw stays inside when its matrices are blended from its
+            // own pair (several draws may share one matrix block: the first match of a block sets it)
+            // under the same projection; the others are checked vertex by vertex.
+            std::vector<char>& in = inside[i];
+            in.assign(p.draws.size(), 0);
+            rowFirst.assign(p.xf.size() / 4, ~0u);
+            for (u32 j = 0; j < matches[i].size(); j++) {
+                const XfMatch& m = matches[i][j];
+                u32& first = rowFirst[m.curRow];
+                if (first == ~0u) first = j;
+                const XfMatch& f = matches[i][first];
+                if (f.prevPass != m.prevPass || f.prevRow != m.prevRow) continue;
+                const ReplayPass& pp = mPrevFrame[m.prevPass];
+                const u32 cr = (p.draws[m.draw].xfHdr[4] + 1) * 4, pr = (pp.draws[m.prevDraw].xfHdr[4] + 1) * 4;
+                in[m.draw] = cr + 3 <= p.xf.size() && pr + 3 <= pp.xf.size() && std::equal(p.xf.begin() + cr, p.xf.begin() + cr + 3, pp.xf.begin() + pr);
+            }
+        }
+    }
+    const u32 pictures = mPictures;
+    const PaceKnobs& pace = paceKnobs();
+    // The pictures: when each is due and where it falls between the last frame (0) and this one (1).
+    struct Shot {
+        u64 at;
+        f32 t;
+    };
+    std::array<Shot, 8> plan{};
+    u32 shots = 0;
+    displayBase();
+    u64 phase = 0, period = 0;
+    if (!immediate && !pace.asap) windowClock(phase, period);
+    if (period && period < kPeriodNs) {
+        // One picture for each window frame whose middle falls in this frame's 1/60 s on the schedule
+        // (which starts a little after its place, so the first has time to be drawn), showing that
+        // moment: the motion is even on screen at any refresh rate, with no picture drawn and never
+        // shown. The real frame is the last 1/60 s later, the next frame is needed to interpolate.
+        const u64 from = mDisplayBase + pace.aheadNs, to = from + kPeriodNs;
+        u64 mid = nextWindowMid(from + 1, phase, period);
+        if (mLastSlot && mid < mLastSlot + period / 2) mid += ((mLastSlot + period / 2 - mid) / period + 1) * period;
+        for (; mid <= to && shots < plan.size(); mid += period) {
+            plan[shots++] = {mid, static_cast<f32>(static_cast<double>(mid - from) / static_cast<double>(kPeriodNs))};
+        }
+        // At a whole multiple of 60 Hz (60, 120, 240) the window frames keep their place against the
+        // guest's frames: the moments shift so the last picture is the real frame. The motion stays
+        // as even (each picture's moment is still its window frame's, one place earlier for all), and
+        // the last replay is exact, with no interpolating to pay for (about 1 ms of the render
+        // thread a picture in Haunty Halls). The same while the render thread can't make a picture
+        // for every window frame (fewer pictures than the rate asks for): the motion is uneven then
+        // anyway, and the cheaper replay keeps it from dropping to one picture more often.
+        const double perFrame = static_cast<double>(kPeriodNs) / static_cast<double>(period);
+        if (shots && (std::fabs(perFrame - std::round(perFrame)) < 0.01 || pictures < mFrameMultiple)) {
+            const f32 slip = static_cast<f32>(static_cast<double>(to - plan[shots - 1].at) / static_cast<double>(kPeriodNs));
+            for (u32 s = 0; s < shots; s++) plan[s].t = std::min(plan[s].t + slip, 1.0f);
+        }
+        if (shots > pictures) {  // fewer pictures than window frames (the render thread is busy): the latest
+            std::copy(plan.begin() + (shots - pictures), plan.begin() + shots, plan.begin());
+            shots = pictures;
+        }
+        if (shots == 0) plan[shots++] = {std::max(to, mLastSlot), 1.0f};
+        if (!lerp) plan[0] = {plan[shots - 1].at, 1.0f}, shots = 1;
+        mLastSlot = plan[shots - 1].at;
+    } else {
+        // Spaced evenly from the schedule's place, the real frame last.
+        for (u32 k = 1; k <= pictures; k++) {
+            if (k < pictures && !lerp) continue;
+            plan[shots++] = {immediate ? 0 : mDisplayBase + kPeriodNs * k / pictures, static_cast<f32>(k) / static_cast<f32>(pictures)};
+        }
+        mLastSlot = 0;
+    }
+    lap(1);
+    const bool resident = !replayOld() && uploadFrame();
+    lap(5);
+    mReplaying = true;
+    for (u32 s = 0; s < shots; s++) {
+        mNextDisplayAt = plan[s].at;
+        const f32 t = plan[s].t;
+        const bool between = lerp && t < 0.9999f;
+        replayPictures++, replayBetween += between ? 1 : 0;
+        for (std::size_t i = 0; i < mCurFrame.size(); i++) {
+            const ReplayPass& p = mCurFrame[i];
+            if (resident) mXfData = p.xf, mResident = &p;
+            else mDraws = p.draws, mVerts = p.verts, mRaw = p.raw, mIdx = p.idx, mUniforms = p.uniforms, mXfData = p.xf;
+            replayDraws += p.draws.size();
+            lap(6);
+            if (between) {
                 mRowSeen.assign(mXfData.size() / 4, 0);
                 for (const XfMatch& m : matches[i]) {
                     if (mRowSeen[m.curRow]) continue;
@@ -2730,11 +3129,13 @@ void GpuRenderer::replayFrame() {
                         }
                     }
                 }
+                lap(2);
                 // Real draws that cross the near/far planes take the CPU clipping path. An
                 // interpolated pose may cross them where neither real frame does: such a draw
                 // keeps its real matrices.
-                for (const Draw& d : p.draws) {
-                    if (!d.gpuXf || !mRowSeen[d.xfHdr[0]]) continue;
+                for (std::size_t k = 0; k < p.draws.size(); k++) {
+                    const Draw& d = p.draws[k];
+                    if (!d.gpuXf || !mRowSeen[d.xfHdr[0]] || (inside[i][k] && !replayOld())) continue;
                     const u32 xtier = (d.pipeKey >> 21) & 3, stride = 44 + (xtier == 0 ? 0 : xtier == 1 ? 2 : xtier == 2 ? 4 : 8) * 8;
                     const u32 regs = d.xfHdr[4], matRow = d.xfHdr[0];
                     const f32 p4 = asFloat(mXfData[(regs + 1) * 4]), p5 = asFloat(mXfData[(regs + 1) * 4 + 1]);
@@ -2753,18 +3154,26 @@ void GpuRenderer::replayFrame() {
                         std::copy_n(p.xf.begin() + matRow * 4, (d.xfHdr[1] * 6 + d.xfHdr[2] * 3) * 4, mXfData.begin() + matRow * 4);
                     }
                 }
+                lap(3);
             }
             flush(nullptr, p.hasJob ? &p.job : nullptr);
+            mResident = nullptr;
+            lap(4);
         }
         pollXfb(false);
+        lap(4);
     }
     mReplaying = false;
     mNextDisplayAt = 0;
     mDisplayBase += kPeriodNs;
     for (SDL_GPUTexture* t : mFrameRelease) SDL_ReleaseGPUTexture(mDev, t);
     mFrameRelease.clear();
+    // The frame before this one is done with: its passes keep their room for the next recording.
+    for (ReplayPass& p : mPrevFrame) {
+        if (mSparePasses.size() < 64) mSparePasses.push_back(std::move(p));
+    }
+    mPrevFrame.clear();
     mPrevFrame.swap(mCurFrame);
-    mCurFrame.clear();
 }
 
 int GpuRenderer::acquirePicture(u32 w, u32 h) {
@@ -2807,9 +3216,41 @@ bool GpuRenderer::currentPicture(SDL_GPUTexture*& tex, u32& w, u32& h) {
     return true;
 }
 
+std::vector<float> GpuRenderer::takeArrivals(std::vector<float>* due) {
+    std::lock_guard<std::mutex> g(frameLock);
+    if (due) due->swap(mDues);
+    mDues.clear();
+    return std::exchange(mArrivals, {});
+}
+
 void GpuRenderer::presentDue(u64 nowNs) {
     std::lock_guard<std::mutex> g(frameLock);
+    u32 shown = 0;
+    screenFrames++;
+    // The window's frame clock (see windowClock). The calls come a little after the compositor's
+    // frames, later when the window thread was held up: the phase follows them slowly, so one late
+    // call moves it little.
+    if (mWinLast && nowNs > mWinLast && nowNs - mWinLast < 40000000) {
+        mWinGaps[mWinGapCount++ % mWinGaps.size()] = nowNs - mWinLast;
+        if (mWinGapCount >= mWinGaps.size()) {
+            std::array<u64, 31> gaps = mWinGaps;
+            std::nth_element(gaps.begin(), gaps.begin() + 15, gaps.end());
+            mWinPeriodNs.store(gaps[15], std::memory_order_relaxed);
+        }
+        const u64 period = mWinPeriodNs.load(std::memory_order_relaxed);
+        if (period && mWinPhase && nowNs > mWinPhase) {
+            const u64 predicted = mWinPhase + (nowNs - mWinPhase + period / 2) / period * period;
+            mWinPhase = static_cast<u64>(static_cast<s64>(predicted) + static_cast<s64>(nowNs - predicted) / 8);
+        } else {
+            mWinPhase = nowNs;
+        }
+    } else {
+        mWinPhase = nowNs;
+    }
+    mWinLast = nowNs;
+    mWinPhaseNs.store(mWinPhase, std::memory_order_relaxed);
     while (!mPicQueue.empty() && mPicQueue.front().first <= nowNs) {
+        shown++;
         // The one shown until now is free once the window's next frame no longer draws it; its
         // command buffers were submitted before the render thread can submit a new copy into it.
         if (mPicCurrent >= 0) mPics[mPicCurrent].busy = false;
@@ -2823,6 +3264,13 @@ void GpuRenderer::presentDue(u64 nowNs) {
         frameW = q.w, frameH = q.h;
         frameCount++;
         mPresent.pop_front();
+        shown++;
+    }
+    if (shown) {
+        if (mPicHeld) screenHeld[std::min(mPicHeld, 5u) - 1]++;
+        mPicHeld = 1, screenNew++, screenSkipped += shown - 1;
+    } else if (mPicHeld) {
+        mPicHeld++;
     }
 }
 
@@ -2895,10 +3343,29 @@ void GpuRenderer::efbCopy(const GxState& st) {
         updatePictures();
         const bool captured = mCapturing;
         mHoldXfb = captured;  // the pictures come from replayFrame
+        // One picture this frame: due at the schedule's place, in the middle of a window frame (in
+        // Monitor mode where replayFrame puts the real frame, so falling back to one picture and back
+        // moves nothing).
+        static const bool asap = paceKnobs().asap || std::getenv("G2C_DUMP_FRAMES") != nullptr ||
+                                 std::getenv("G2C_XFB_SYNC") != nullptr || std::getenv("G2C_INTERP") != nullptr;
+        if (!captured && !asap) {
+            const u64 base = displayBase();
+            u64 phase = 0, period = 0;
+            windowClock(phase, period);
+            mNextDisplayAt = mFrameMultiple > 1 ? (period ? snapToWindow(base + paceKnobs().aheadNs + 1000000000ull / 60 - period + 1)
+                                                         : base + 1000000000ull / 60)
+                                                : snapToWindow(base);
+        }
         flush(nullptr, &job);
+        if (!captured && !asap) mNextDisplayAt = 0, mDisplayBase += 1000000000ull / 60;
         mHoldXfb = false;
         if (captured) replayFrame();
         mCapturing = mFrameMultiple > 1 && mPictures > 1;
+        if (!mCapturing && !mPrevFrame.empty()) {
+            // Recording again later must not blend from this frame, seconds old by then.
+            mPrevFrame.clear();
+            mSparePasses.clear();
+        }
         if (!mTokenSnapshot) snapshotForPeeks();  // frames without a draw-sync token: the finished frame
         mTokenSnapshot = false;
         applyResolutionScale();

@@ -55,15 +55,26 @@ private:
 // The other players' name tags over the game picture [g0, g1] (ImGui points), each with their
 // character's head icon (made on `canvas` the first time it is needed).
 void drawCoopTags(ImDrawList* dl, Machine& machine, GpuCanvas& canvas, ImVec2 g0, ImVec2 g1);
+// Hide and Seek (coop_party.cpp): the timer and who is left at the top, the seekers' dark screen in the hide
+// time, and the scoreboard when a round is over
+void drawCoopPartyHud(ImDrawList* dl, Machine& machine, ImVec2 g0, ImVec2 g1);
 // The co-op player list (shown while its key, Tab, is held): everyone in the session, their
 // character, where they are and their ping, with a warp to each (Machine::coopWarpTo).
 void drawCoopPlayerList(Machine& machine, GpuCanvas& canvas, ImVec2 g0, ImVec2 g1);
 // The shared world's notices ("<name> got the star!"), at the top of the game picture.
 void drawCoopNotices(ImDrawList* dl, Machine& machine, ImVec2 g0, ImVec2 g1);
+// The text chat: the last lines at the bottom left of the picture (each fades after 10 s; all show while `open`), and
+// while `open` a one-line box that takes the keyboard. Enter sends and closes it, Esc closes; `open` is cleared then.
+// Also takes in the lines received. The game must not see the keyboard while it is open (main.cpp).
+void drawCoopChat(ImDrawList* dl, Machine& machine, ImVec2 g0, ImVec2 g1, bool& open);
+// In Stars = Race, the right edge of the picture lists every player's stars of this session, most first.
+void drawCoopRaceScoreboard(ImDrawList* dl, Machine& machine, GpuCanvas& canvas, ImVec2 g0, ImVec2 g1);
 // Frees the tags' icons (before the canvas goes).
 void releaseCoopTagIcons(GpuCanvas& canvas);
 
 // A character's tag colour (characters.hpp order).
 ImU32 coopCharacterColour(int character, int alpha = 255);
+// A galaxy as the public room list shows it ("Starship", "Yosshi Home"; "in the menus" for none).
+std::string coopStageName(const std::string& galaxy);
 
 }  // namespace g2c

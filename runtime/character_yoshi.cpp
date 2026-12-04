@@ -16,7 +16,7 @@
 //     yet, or still running about after a hit) after a while Yoshi appears under Mario as from an
 //     egg, already ridden;
 //   - Mario isn't drawn while he rides (Yoshi looks unridden);
-//   - D-pad down or 2, while riding, switches B between Yoshi's tongue (the game's) and Star Bits:
+//   - 2, while riding, switches B between Yoshi's tongue (the game's) and Star Bits:
 //     the Star Pointer is set up as on foot (StarPointerOnOffController's normal mode instead of its
 //     two Yoshi modes, so the pointer is the Star Bit one and shooting is allowed) and the tongue's
 //     B press isn't seen.
@@ -34,12 +34,14 @@
 #include "characters.hpp"
 #include "machine.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -55,6 +57,30 @@ constexpr u32 kMmXanime = 0x18, kMmModel = 0x1C;  // ModelManager: XanimePlayer*
 constexpr u32 kModelBaseMtx = 0x24;         // J3DModel
 constexpr u32 kMarioPlayerMode = 0x6F8;     // MarioActor: u16 player mode (0 normal, 10 Yoshi; MR::isPlayerElementMode*)
 constexpr u16 kModeNormal = 0, kModeYoshi = 10;
+// The power-up switcher's forms in order (Settings > Gameplay, Qol::PowerUps): the player mode, the
+// change the item makes (Normal is MarioAccess::changeItemStatus(0); changePlayerModeFoo is Flying
+// Mario in this game) and the resource switch its item turns on (MarioHolder; MR::enablePlayerResource*).
+// Ice only when its models are there (iceReady): this game has none, a mod can add SMG1's. Flying
+// is his black suit (he doesn't take off in this game). Yoshi's player gets neither.
+struct SwitchForm {
+    const char* name;
+    u16 mode;
+    const char* change;
+    u32 resource;
+};
+constexpr u16 kModeCloud = 12, kModeIce = 3, kModeFoo = 7, kModeRock = 13;
+constexpr u32 kRollingRockSize = 0x128;    // sizeof(RollingRock) (MorphItemRock's ctor)
+constexpr u32 kRollingRockName = 0x806A6FC8;  // its name, as MorphItemRock gives it
+constexpr u32 kRockIter = 0x80002B80;      // free low memory: the JMapInfoIter it's made with (8 bytes)
+constexpr SwitchForm kSwitchForms[] = {
+    {"Normal", 0, "changeItemStatus__11MarioAccessFl", 0},     {"Fire", 2, "changePlayerModeFire__2MRFv", 0x1A},
+    {"Ice", kModeIce, "changePlayerModeIce__2MRFv", 0x1B},
+    {"Bee", 4, "changePlayerModeBee__2MRFv", 0x18},            {"Spring", 5, "changePlayerModeHopper__2MRFv", 0x19},
+    {"Boo", 6, "changePlayerModeTeresa__2MRFv", 0x1D},         {"Cloud", kModeCloud, "changePlayerModeCloud__2MRFv", 0x22},
+    {"Rock", kModeRock, "changePlayerModeRock__2MRFv", 0x23},         {"Flying", kModeFoo, "changePlayerModeFoo__2MRFv", 0},
+    {"Rainbow Star", 1, "changePlayerModeInvincible__2MRFv", 0x1C},
+};
+constexpr u32 kButton1 = 0x200, kButton2 = 0x100;  // Wii Remote buttons (mPrevButtons)
 constexpr u32 kMarioYoshiHolder = 0xEE4;    // MarioActor: YoshiHolder*, or 0 when the scene has no Yoshi
 constexpr u32 kHolderYoshi = 0x00;          // YoshiHolder: Yoshi*
 constexpr u32 kResourceYoshi = 0x20;        // MarioHolder: Yoshi's resources asked for
@@ -64,7 +90,7 @@ constexpr u32 kFlipVec = 0x80002B40;        // ... and the backflip's take-off v
 constexpr u32 kMarioMario = 0x584;          // MarioActor: Mario*
 constexpr u32 kMarioShadowModel = 0xF04;    // MarioActor: ModelHolder of his shadow model (MarioShadow / LuigiShadow)
 
-constexpr u32 kSwitchButtons = 0x4 | 0x100;  // Wii Remote D-pad down, 2
+constexpr u32 kSwitchButtons = 0x100;  // Wii Remote 2 (D-pad down is the free camera now)
 constexpr u32 kButtonZ = 0x2000, kButtonA = 0x800;
 constexpr float kFlipUp = 30, kFlipBack = 4;  // backflip take-off speed: up, back (about twice a Yoshi jump's height)
 constexpr int kFlipFrames = 40;
@@ -94,6 +120,34 @@ constexpr int kAsideGiveUp = 300;             // stepped aside for an on-foot it
 }  // namespace
 
 void Machine::installYoshi() {
+    // Ice Mario's archives (initIceMario: his or Luigi's body, the ice steps on water; the hands): a
+    // scene that asks for Ice without them can't load. MarioFreezeIce goes with it.
+    const auto iceReady = [this] {
+        static const bool ready = [this] {
+            for (const char* a : {"IceMario", "IceLuigi", "IceMarioHandL", "IceMarioHandR", "IceStep"})
+                if (!discHasFile(std::string("ObjectData/") + a + ".arc")) return false;
+            return true;
+        }();
+        return ready;
+    };
+    // The game's own name for Rock Mario's boulder (MorphItemRock's RollingRock, Shift-JIS "Iwa Mario"),
+    // kept by the actor as its name: checked once, as the address is this build's.
+    const auto rockNameOk = [this] {
+        static const bool ok = [this] {
+            static const u8 kName[] = {0x8A, 0xE2, 0x83, 0x7D, 0x83, 0x8A, 0x83, 0x49, 0x00};
+            for (u32 i = 0; i < sizeof kName; i++)
+                if (!mMem->isMapped(kRollingRockName + i, 1) || mMem->read8(kRollingRockName + i) != kName[i]) return false;
+            return true;
+        }();
+        return ok;
+    };
+    // Ice's and Flying's first-time messages: their event flags may not be in this game's table
+    // (Flying's isn't, and reading it faults), so they read as seen.
+    if (kPowerUpSwitcher)
+        for (const char* f : {"IceMario", "FlyingMario"}) {
+            hook(std::string("isOnGameEventFlag") + f + "AtFirst__2MRFv", [](CpuContext& c) { c.gpr[3] = 1; return true; });
+            hook(std::string("onGameEventFlag") + f + "AtFirst__2MRFv", [](CpuContext&) { return true; });
+        }
     struct State {
         bool on = false;     // Yoshi was the character when this scene began
         bool swimming = false;  // MarioSwim is running (start .. close)
@@ -127,7 +181,17 @@ void Machine::installYoshi() {
         bool floorPending = false;
         u32 slamGround = 0;      // the last ground sensor under Yoshi during the slam  // the landing's floor message is still to be sent     // a hit sensor of Yoshi's (the one Mario messages every frame he rides)
         u32 movesButtons = 0;
-        u64 zTapAt = 0;          // VI frame of the last Z press on the ground while riding
+        u32 switchButtons = 0;   // the power-up switcher: last frame's buttons
+        u64 switchReady = 0;     // VI frame it may switch again
+        int switchTo = -1;       // the power-up asked for (kSwitchForms), while the game is asked if Mario may change
+        u32 rollingRock = 0;     // this scene's Rock Mario boulder (RollingRock), 0 for none yet
+        GuestChain rockChain;    // making that boulder, as the stage loads
+        int rockPhase = 0;       // 1: allocating it, 2: making it
+        u32 marioIter[2] = {};   // Mario's placement entry (JMapInfoIter: JMapInfo*, index), what it's made with
+        bool switcherRock = false;  // Rock came from the switcher (no item showed the boulder)
+        bool switcherCloud = false; // Cloud came from the switcher: his clouds still to give
+        u64 rockRetry = 0;       // VI frame the boulder may be shown again
+        u64 zTapAt = 0;         // VI frame of the last Z press on the ground while riding
         u32 lastActor = 0;       // the MarioActor in control
         std::vector<u32> hideForCostume;  // Mario's own power-up parts a costume replaces (cloud cap, Boo body)
         u32 flipActor = 0;   // MarioActor in calcAndSetBaseMtx
@@ -180,11 +244,16 @@ void Machine::installYoshi() {
     {
         constexpr u32 kSwimStart = 0x803F7590, kSwimEnd = 0x804036D0;
         static const bool raw = std::getenv("G2C_YOSHI_SWIM_RAW") != nullptr;
-        hook("isPlayerModeYoshi__11MarioModuleCFv", [st](CpuContext& c) {
-            if (raw || !st->on || c.lr < kSwimStart || c.lr >= kSwimEnd) return false;
-            c.gpr[3] = 0, c.pc = c.lr;
-            return true;
-        });
+        // Called about 476 times a frame, so hooked only while Yoshi is played (st->on, set as a scene
+        // begins; the hook goes in or out at the next VI frame).
+        hookWhile(
+            "isPlayerModeYoshi__11MarioModuleCFv",
+            [st](CpuContext& c) {
+                if (!st->on || c.lr < kSwimStart || c.lr >= kSwimEnd) return false;
+                c.gpr[3] = 0, c.pc = c.lr;
+                return true;
+            },
+            [st] { return !raw && st->on; });
     }
 
     // Shells under water. A Koopa shell (JetTurtle) is grabbed through MarioActor's item handler:
@@ -219,8 +288,63 @@ void Machine::installYoshi() {
             [st] { return st->actionActor != 0; });
     }
 
+    // Rock Mario rolls inside a boulder of the stage's (a RollingRock named "Iwa Mario", his rush actor),
+    // which each Rock Mushroom makes with itself. Which ones the scene has, for the switcher (below).
+    if (kPowerUpSwitcher) {
+        hook("__ct__9GameSceneFv", [st](CpuContext&) {
+            st->rollingRock = 0, st->rockChain = GuestChain{}, st->rockPhase = 0, st->marioIter[0] = st->marioIter[1] = 0;
+            st->switcherRock = false, st->switcherCloud = false, st->rockRetry = 0;
+            return false;
+        });
+        hook("__ct__11RollingRockFPCc", [st](CpuContext& c) {
+            st->rollingRock = c.gpr[3];
+            return false;
+        });
+        // With the switcher on, a stage without a Rock Mushroom gets a boulder of its own, made as the
+        // item makes its: placed in the main zone, left hidden (shown when the switcher makes Mario Rock).
+        // Made as the stage loads, after its placement (MarioActor::initAfterPlacement): its archive
+        // can only be read in then (mid-play the game waits for a load that never starts). Its init
+        // reads its placement entry with no check (an empty one faults): it gets Mario's.
+        hook("init__10MarioActorFRC12JMapInfoIter", [this, st](CpuContext& c) {
+            if (mMem->isMapped(c.gpr[4], 8)) st->marioIter[0] = mMem->read32(c.gpr[4]), st->marioIter[1] = mMem->read32(c.gpr[4] + 4);
+            return false;
+        });
+        const u32 afterPlacement = mSyms.addressOf("initAfterPlacement__10MarioActorFv");
+        hook("initAfterPlacement__10MarioActorFv", [this, st, rockNameOk, afterPlacement](CpuContext& c) {
+            static const u32 alloc = mSyms.addressOf("__nw__FUl"), rockCt = mSyms.addressOf("__ct__11RollingRockFPCc");
+            static const u32 rockInit = mSyms.addressOf("init__11RollingRockFRC12JMapInfoIter");
+            static const u32 setZone = mSyms.addressOf("setCurrentPlacementZoneId__2MRFl"), clearZone = mSyms.addressOf("clearCurrentPlacementZoneId__2MRFv");
+            if (st->rockChain.running) {
+                if (st->rockChain.step(c, afterPlacement)) return true;
+                const u32 rock = st->rockPhase != 1 || st->rockChain.results.empty() ? 0 : st->rockChain.results[0];
+                if (st->rockPhase == 1 && rock) {
+                    st->rockPhase = 2;
+                    log("[powerup] a boulder for Rock (the stage has no Rock Mushroom)");
+                    mMem->write32(kRockIter, st->marioIter[0]), mMem->write32(kRockIter + 4, st->marioIter[1]);
+                    st->rockChain.start({{setZone, {0}}, {rockCt, {rock, kRollingRockName}}, {rockInit, {rock, kRockIter}}, {clearZone}});
+                    return st->rockChain.step(c, afterPlacement);
+                }
+                st->rockPhase = 0;
+                return false;
+            }
+            // Cloud Mario's cloud platforms too (a SpinCloudBlockGroup, which a stage with a Cloud Flower
+            // makes as it loads; made again it's left as it is): made mid-play it would never run (no
+            // platform when he spins), as nothing made after the stage loads joins its update lists.
+            static const u32 cloudGroup = mSyms.addressOf("createSpinCloudBlockGroup__2MRFv");
+            if (!qolValue(Qol::PowerUps) || coopNet->active() || phase.load() != static_cast<int>(GamePhase::InGame) || !setZone || !clearZone) return false;
+            const bool needRock = !st->rollingRock && st->marioIter[0] && rockNameOk() && alloc && rockCt && rockInit;
+            if (!needRock && !cloudGroup) return false;
+            std::vector<GuestChain::Call> calls;
+            if (needRock) calls.push_back({alloc, {kRollingRockSize}});  // (first: its result is the boulder)
+            if (cloudGroup) calls.insert(calls.end(), {{setZone, {0}}, {cloudGroup}, {clearZone}});
+            st->rockPhase = needRock ? 1 : 3;
+            st->rockChain.start(std::move(calls));
+            return st->rockChain.step(c, afterPlacement);
+        });
+    }
+
     // A new scene (MarioHolder is made with it): ask for Yoshi's resources.
-    hookAfter("__ct__11MarioHolderFv", [this, st](CpuContext& c) {
+    hookAfter("__ct__11MarioHolderFv", [this, st, iceReady](CpuContext& c) {
         // (G2C_YOSHI_ANY=1, testing: any character gets Yoshi the same way)
         static const bool anyone = std::getenv("G2C_YOSHI_ANY") != nullptr;
         st->on = anyone || qolValue(Qol::Character) == static_cast<int>(Character::Yoshi);
@@ -233,6 +357,14 @@ void Machine::installYoshi() {
         st->asideAsk = 0, st->aside = false, st->asideRush = false, st->asideFrames = 0, st->asideItem = 0;
         yoshiTint = 0;
         if (st->on && mMem->isMapped(c.gpr[3] + kResourceYoshi, 1)) mMem->write8(c.gpr[3] + kResourceYoshi, 1);
+        st->switchTo = -1, st->switchReady = 0;
+        // The power-up switcher (below): every form's resources, as each item asks for its own. Solo
+        // only: hosting or joined, it's off.
+        if (kPowerUpSwitcher && qolValue(Qol::PowerUps) && !coopNet->active()) {
+            for (const SwitchForm& f : kSwitchForms)
+                if (f.resource && (f.mode != kModeIce || iceReady()) && mMem->isMapped(c.gpr[3] + f.resource, 1)) mMem->write8(c.gpr[3] + f.resource, 1);
+            if (iceReady() && discHasFile("ObjectData/MarioFreezeIce.arc") && mMem->isMapped(c.gpr[3] + 0x25, 1)) mMem->write8(c.gpr[3] + 0x25, 1);
+        }
         // G2C_TEST_MODE (testing, below): that power-up's resources too, as the item in a stage asks
         // for them (MR::enablePlayerResource*: MarioHolder +0x18 Bee, +0x19 Hopper, +0x1A Fire,
         // +0x1B Ice, +0x1C Invincible, +0x1D Teresa, +0x22 Cloud, +0x23 Rock).
@@ -403,6 +535,111 @@ void Machine::installYoshi() {
                         return st->chain.step(c, control);
                     }
                 }
+            }
+        }
+        // Rock from the switcher: the boulder he rolls in is shown, as the Rock Mushroom shows its when
+        // taken. Its waiting part follows Rock Mario and starts the roll when he spins, and stops for good
+        // the first frame it sees him not Rock, so it's shown only once he is (and again if it stopped).
+        // Moved onto him first: far from the camera it would be clipped before it ever ran.
+        if (kPowerUpSwitcher && st->switcherRock && !st->chain.running) {
+            const u32 rock = st->rollingRock;
+            const u32 state = rock && mMem->isMapped(rock + 0x98, 4) ? mMem->read32(rock + 0x98) : 0;
+            if (mMem->read16(c.gpr[3] + kMarioPlayerMode) != kModeRock) {
+                if (mMmio.viFrames() >= st->switchReady) st->switcherRock = false;  // (not before the change has had its frames)
+            } else if (state && mMem->isMapped(state + 8, 1) && mMem->read8(state + 8) != 0 && mMmio.viFrames() >= st->rockRetry) {
+                static const u32 playerPos = mSyms.addressOf("getPlayerPos__2MRFv"), resetPos = mSyms.addressOf("resetPosition__2MRFP9LiveActorRCQ29JGeometry8TVec3<f>");
+                static const u32 appear = mSyms.addressOf("makeActorAppeared__11RollingRockFv");
+                st->rockRetry = mMmio.viFrames() + 30;
+                if (playerPos && resetPos && appear) {
+                    log("[powerup] Rock's boulder shown at VI " + std::to_string(mMmio.viFrames()));
+                    st->stage = 5;
+                    st->chain.start({{playerPos}, {resetPos, {rock, GuestChain::chainResult(0)}}, {appear, {rock}}});
+                    return st->chain.step(c, control);
+                }
+            }
+        }
+        // Cloud from the switcher: his three clouds (the puffs he makes platforms of) are given, as the
+        // Cloud Flower gives them the frame after it changes him (fn_8030B200: fills the stage's
+        // SpinCloudBlockGroup up to 3; it only does once he is Cloud). Without them a spin makes none.
+        if (kPowerUpSwitcher && st->switcherCloud && !st->chain.running) {
+            static const u32 giveClouds = mSyms.addressOf("fn_8030B200");
+            if (mMem->read16(c.gpr[3] + kMarioPlayerMode) != kModeCloud) {
+                if (mMmio.viFrames() >= st->switchReady) st->switcherCloud = false;
+            } else {
+                st->switcherCloud = false;
+                if (giveClouds) {
+                    log("[powerup] Cloud's clouds given");
+                    st->stage = 5;
+                    st->chain.start({{giveClouds}});
+                    return st->chain.step(c, control);
+                }
+            }
+        }
+        // The power-up switcher (test builds' Settings > Gameplay, off by default; the host's choice in co-op): 2
+        // steps forward and 1 back through kSwitchForms. The game is asked first whether Mario may
+        // change now (not launching, dying, in a cutscene or a talk); then the change is the item's
+        // own. Another form (Flying, Yoshi on foot's) goes back to Normal first; riding Yoshi keeps
+        // 1 and 2 for him.
+        {
+            const u32 buttons = mPrevButtons, pressed = buttons & ~st->switchButtons;
+            st->switchButtons = buttons;
+            const u32 step = pressed & (kButton1 | kButton2);
+            if (kPowerUpSwitcher && step && step != (kButton1 | kButton2) && !st->chain.running && qolValue(Qol::PowerUps) && !coopNet->active() && mMmio.viFrames() >= st->switchReady &&
+                mMem->isMapped(c.gpr[3] + kMarioPlayerMode, 2) && mMem->read16(c.gpr[3] + kMarioPlayerMode) != kModeYoshi) {
+                const u16 mode = mMem->read16(c.gpr[3] + kMarioPlayerMode);
+                constexpr int n = static_cast<int>(std::size(kSwitchForms));
+                int at = -1;
+                for (int i = 0; i < n; i++)
+                    if (kSwitchForms[i].mode == mode) at = i;
+                const auto skip = [&](const SwitchForm& f) {
+                    return (f.mode == kModeIce && (!iceReady() || st->on)) || (f.mode == kModeFoo && st->on);
+                };
+                int to = at < 0 ? 0 : at;
+                if (at >= 0)
+                    do to = (to + (step == kButton2 ? 1 : n - 1)) % n;
+                    while (skip(kSwitchForms[to]));
+                st->switchTo = to;
+                static const std::vector<u32> checks = [this] {
+                    std::vector<u32> v;
+                    for (const char* f : {"isPlayerInRush__2MRFv", "isPlayerDead__2MRFv", "isDemoActive__2MRFv", "isNormalTalking__2MRFv", "isSystemTalking__2MRFv"})
+                        if (const u32 a = mSyms.addressOf(f)) v.push_back(a);
+                    return v;
+                }();
+                std::vector<GuestChain::Call> calls;
+                for (const u32 f : checks) calls.push_back({f});
+                st->stage = 20;
+                st->chain.start(std::move(calls));
+                return st->chain.step(c, control);
+            }
+        }
+        if (st->chain.running && st->stage == 20) {
+            if (st->chain.step(c, control)) return true;
+            st->stage = 0;
+            const bool busy = std::any_of(st->chain.results.begin(), st->chain.results.end(), [](u32 r) { return (r & 0xFF) != 0; });
+            const SwitchForm& to = kSwitchForms[std::clamp(st->switchTo, 0, static_cast<int>(std::size(kSwitchForms)) - 1)];
+            const u16 from = mMem->read16(c.gpr[3] + kMarioPlayerMode);
+            st->switchTo = -1;
+            static const u32 cloudGroup = mSyms.addressOf("createSpinCloudBlockGroup__2MRFv");
+            static const u32 setZone = mSyms.addressOf("setCurrentPlacementZoneId__2MRFl"), clearZone = mSyms.addressOf("clearCurrentPlacementZoneId__2MRFv");
+            const u32 fn = mSyms.addressOf(to.change);
+            if (busy || !fn || !setZone || !clearZone) {
+                st->switchReady = mMmio.viFrames() + 10;
+            } else {
+                log(std::string("[powerup] ") + to.name);
+                st->switchReady = mMmio.viFrames() + 30;
+                // Cloud's exit clears the stage's cloud platforms (its SpinCloudBlockGroup), made as the stage
+                // loads (above); if it wasn't (the switcher turned on mid-stage), made here when Cloud is either
+                // side (they won't work then, but leaving Cloud is safe). In the stage's main zone, as its placement would: after placement the zone
+                // is cleared to -1, and their collision then took the word before the zone list as its zone
+                // (a fault in Yoshi Star Galaxy, a player's crash report).
+                std::vector<GuestChain::Call> calls;
+                if (cloudGroup && (from == kModeCloud || to.mode == kModeCloud)) calls.insert(calls.end(), {{setZone, {0}}, {cloudGroup}, {clearZone}});
+                calls.push_back({fn});
+                st->switcherCloud = to.mode == kModeCloud && cloudGroup;
+                st->switcherRock = to.mode == kModeRock, st->rockRetry = mMmio.viFrames() + 60;  // (after his change: during it the boulder gives up)
+                st->stage = 5;
+                st->chain.start(std::move(calls));
+                return st->chain.step(c, control);
             }
         }
         // G2C_CALL=<VI frame>:<symbol>[:<r4 argument>] (testing): calls that function once at that
@@ -973,6 +1210,29 @@ void Machine::installYoshi() {
         c.pc = c.lr;
         return true;
     });
+    // ... and runs faster, as Star Mario does: Mario::updateWalkSpeed multiplies the target speed by the
+    // constants table's dash factor (+0x274) when getPlayerMode() is 1, which it now answers there.
+    // The "metal dash" run animation it then puts on Mario (hidden on Yoshi) is skipped.
+    {
+        const u32 walk = addr("updateWalkSpeed__5MarioFv"), getMode = addr("getPlayerMode__11MarioModuleCFv");
+        constexpr u32 kModeAsk = 0x2C0, kDashAnim = 0x344;  // the calls' offsets in updateWalkSpeed
+        auto isCall = [this](u32 at, u32 to) { return at && to && mMem->isMapped(at, 4) && mMem->read32(at) == (0x48000001u | ((to - at) & 0x03FFFFFCu)); };
+        const u32 trackAnim = addr("changeTrackAnim__13MarioAnimatorFUcPCc");
+        if (isCall(walk + kModeAsk, getMode) && isCall(walk + kDashAnim, trackAnim)) {
+            hook("getPlayerMode__11MarioModuleCFv", [st, walk](CpuContext& c) {
+                if (c.lr != walk + kModeAsk + 4 || !st->on || st->power != kPowerStar) return false;
+                c.gpr[3] = 1, c.pc = c.lr;
+                return true;
+            });
+            hook("changeTrackAnim__13MarioAnimatorFUcPCc", [st, walk](CpuContext& c) {
+                if (c.lr != walk + kDashAnim + 4 || !st->on || st->power != kPowerStar) return false;
+                c.pc = c.lr;
+                return true;
+            });
+        } else {
+            log("[yoshi] Star Yoshi's speed unavailable: Mario::updateWalkSpeed isn't as expected");
+        }
+    }
 
     // Backflip: Z + A on Yoshi doesn't get off. fn_803B0E60 (Mario*) checks Yoshi mode, A pressed
     // and Z held, then calls fn_803B0EF0 and sets Mario +0xA91; here the call returns straight to its

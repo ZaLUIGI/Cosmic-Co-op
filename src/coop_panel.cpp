@@ -1,24 +1,99 @@
 #include "coop_panel.hpp"
 
 #include "characters.hpp"
+#include "discord_presence.hpp"
+#include "galaxy_names.hpp"
 #include "gpu_canvas.hpp"
 #include "machine.hpp"
+#include "party_clock.hpp"
+#include "party_result.hpp"
 
 #include <SDL3/SDL_clipboard.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cstdarg>
+#include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <string>
 
 namespace g2c {
 
 namespace {
+
+// Hide and Seek: who seeks the next round (the host's rule)
+constexpr const char* kPartyNextNames[3] = {"Random", "First caught", "Last hider"};
+constexpr const char* kPartyNextTips[3] = {"Anyone at random (not the same player twice in a row)", "The first hider caught last round",
+                                           "The last hider found last round (the one who stayed free longest)"};
+
+// Hide and Seek's clocks as sliders: the hide time in 5 s steps, the seek time in half minutes
+std::string seekText(int secs) { return std::to_string(secs / 60) + " min" + (secs % 60 ? " " + std::to_string(secs % 60) + " s" : std::string()); }
+bool hideSlider(const char* id, int& secs, float width) {
+    int v = std::clamp(secs, kPartyHideMin, kPartyHideMax) / 5;
+    ImGui::SetNextItemWidth(width);
+    const std::string text = std::to_string(v * 5) + " s";
+    if (!ImGui::SliderInt(id, &v, kPartyHideMin / 5, kPartyHideMax / 5, text.c_str(), ImGuiSliderFlags_NoInput)) return false;
+    secs = v * 5;
+    return true;
+}
+bool seekSlider(const char* id, int& secs, float width) {
+    int v = std::clamp(secs, kPartySeekMin, kPartySeekMax) / 30;
+    ImGui::SetNextItemWidth(width);
+    if (!ImGui::SliderInt(id, &v, kPartySeekMin / 30, kPartySeekMax / 30, seekText(v * 30).c_str(), ImGuiSliderFlags_NoInput)) return false;
+    secs = v * 30;
+    return true;
+}
+// A tooltip in the panel's text size (a tooltip is a window of its own: the panel's font scale
+// doesn't reach it, and it came out at the font's full size, wider than the window)
+float gTipScale = 1.0f;
+void tip(const char* fmt, ...) {
+    ImGui::BeginTooltip();
+    ImGui::SetWindowFontScale(gTipScale);
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
+    va_list args;
+    va_start(args, fmt);
+    ImGui::TextV(fmt, args);
+    va_end(args);
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+}
+// A setting's name at the start of its row (the controls follow at `at`)
+void rowLabel(const char* name, float at) {
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(name);
+    ImGui::SameLine(at);
+}
+// ImGui::BeginCombo with its arrow readable: the panels' buttons are white, and so is the text
+bool beginCombo(const char* id, const char* preview) {
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.30f, 0.50f, 0.85f, 0.75f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.40f, 0.62f, 0.95f, 0.90f));
+    const bool open = ImGui::BeginCombo(id, preview);
+    ImGui::PopStyleColor(2);
+    return open;
+}
+// A dropdown of `n` choices (its width set before), each with a tooltip; true when one was picked
+bool pickCombo(const char* id, int& value, const char* const* names, const char* const* tips, int n) {
+    value = std::clamp(value, 0, n - 1);
+    bool picked = false;
+    if (beginCombo(id, names[value])) {
+        for (int i = 0; i < n; i++) {
+            if (ImGui::Selectable(names[i], value == i)) value = i, picked = true;
+            if (value == i) ImGui::SetItemDefaultFocus();
+            if (ImGui::IsItemHovered()) tip("%s", tips[i]);
+        }
+        ImGui::EndCombo();
+    } else if (ImGui::IsItemHovered()) {
+        tip("%s", tips[value]);
+    }
+    return picked;
+}
 
 // The menus' colours: the pause menu's white buttons with a blue edge over a night-blue veil.
 constexpr ImU32 kVeil = IM_COL32(0, 10, 40, 150);
@@ -68,6 +143,9 @@ const char* modeName(CoopStatus::Mode m) {
 std::string publicStageText(const std::string& galaxy, int scenario) {
     if (galaxy.empty() || galaxy == "FileSelect") return "in the menus";
     if (galaxy == "MarioFaceShipGalaxy") return "Starship";
+    if (galaxy.rfind("WorldMap", 0) == 0) scenario = 0;  // (a world map has no missions)
+    // the game's own English names; a stage it doesn't name (unused ones) from its file name
+    if (const char* name = galaxyName(galaxy)) return scenario > 0 ? std::string(name) + " (" + std::to_string(scenario) + ")" : std::string(name);
     std::string g = galaxy;
     if (g.size() > 6 && g.compare(g.size() - 6, 6, "Galaxy") == 0) g.resize(g.size() - 6);
     std::string out;
@@ -103,6 +181,8 @@ void roomStatusLine(CoopNet& net, const CoopStatus& st, bool big = false, float 
 }
 
 }  // namespace
+
+std::string coopStageName(const std::string& galaxy) { return publicStageText(galaxy, 0); }
 
 ImU32 coopCharacterColour(int character, int alpha) {
     const unsigned char* c = kCharacterColours[character >= 0 && character < static_cast<int>(std::size(kCharacterColours)) ? character : 0];
@@ -149,7 +229,9 @@ bool CoopPanel::frame(const MenuInput& in, LauncherSettings& settings, CoopNet& 
 
     ImGui::SetNextWindowPos(pos);
     ImGui::SetNextWindowSize(size);
-    ImGui::SetNextWindowFocus();
+    // kept on top of the veil, but not while one of its dropdowns is open: focusing the panel
+    // closes every popup over it, so a dropdown shut again the frame after it opened
+    if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) ImGui::SetNextWindowFocus();
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14 * ui);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2 * ui);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18 * ui, 14 * ui));
@@ -166,6 +248,7 @@ bool CoopPanel::frame(const MenuInput& in, LauncherSettings& settings, CoopNet& 
     ImGui::Begin("Co-op##coop", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
     if (gFont) ImGui::PushFont(gFont);
     const float fs = gFont ? ui * 15.0f / gFont->FontSize : ui;  // body text 15 px at 456 lines
+    gTipScale = fs;
     ImGui::SetWindowFontScale(fs * 1.5f);
     ImGui::TextUnformatted(mTab == 0 ? "Host Co-op" : "Join Co-op");
     ImGui::SetWindowFontScale(fs);
@@ -213,49 +296,60 @@ bool CoopPanel::frame(const MenuInput& in, LauncherSettings& settings, CoopNet& 
         ImGui::TextUnformatted("Save");
         if (mSaves.draw(profiles, settings.lastProfile, ui, 150 * ui, true)) changed = true;
         ImGui::EndDisabled();
-        const float half = size.x * 0.52f;  // the second setting of a line
-        // the session's rules: whose stage everyone plays, and whose stars count
+        // the session's rules in two columns, a name then its box: the mode (plain co-op, or Hide and
+        // Seek with its next seeker and its clocks), then bumping and stars
         ImGui::BeginDisabled(live);
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("Mode");
-        ImGui::SameLine(110 * ui);
-        ImGui::TextUnformatted("Co-op");
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Everyone goes wherever they like, and the World Map shows where each friend is");
+        const float x0 = ImGui::GetCursorPosX(), gap = 28 * ui, name = 110 * ui;
+        const float col = (ImGui::GetContentRegionAvail().x - gap) * 0.5f, box = col - name;
+        auto cell = [&](const char* text, int column) {
+            const float x = x0 + column * (col + gap);
+            if (column) ImGui::SameLine(x);
+            rowLabel(text, x + name);
+            ImGui::SetNextItemWidth(box);
+        };
+        static const char* const kModes[] = {"Co-op", "Hide and Seek"};
+        static const char* const kModeTips[] = {"Everyone goes wherever they like, and the World Map shows where each friend is",
+                                                "One player seeks, the others hide; a caught hider seeks too. Hold Tab in game to start a round"};
+        cell("Mode", 0);
+        int mode = settings.coopParty ? 1 : 0;
+        if (pickCombo("##mode", mode, kModes, kModeTips, 2)) settings.coopParty = mode == 1, changed = true;
+        if (settings.coopParty) {
+            cell("Next seeker", 1);
+            if (pickCombo("##next", settings.partyNext, kPartyNextNames, kPartyNextTips, 3)) changed = true;
+            cell("Hide time", 0);
+            if (hideSlider("##hide", settings.partyHideSecs, box)) changed = true;
+            if (ImGui::IsItemHovered()) tip("How long the hiders have to hide while the seekers wait");
+            cell("Seek time", 1);
+            if (seekSlider("##seek", settings.partySeekSecs, box)) changed = true;
+            if (ImGui::IsItemHovered()) tip("How long the seekers have to find everyone");
+        }
         // players touching each other: off, bouncing off a teammate's head, or also pushing (PvP)
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("Bumping");
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("What happens when players run into each other");
-        ImGui::SameLine(110 * ui);
+        static const char* const kBumps[] = {"Off", "Bounce", "Push"};
+        static const char* const kBumpTips[] = {"Players pass through each other", "Jump on a friend's head to bounce higher",
+                                                "Bounce, and spins or ground pounds knock friends away (no damage)"};
+        static const char* const kStars[] = {"Shared", "Race"};
+        static const char* const kStarTips[] = {"One player gets a star, everyone gets it", "Only the player who grabs a star gets it"};
+        cell("Bumping", 0);
         int touch = std::clamp(settings.coopInteraction, 0, 2);
-        if (ImGui::RadioButton("Off", &touch, 0)) settings.coopInteraction = 0, changed = true;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Players pass through each other");
-        ImGui::SameLine();
-        if (ImGui::RadioButton("Bounce", &touch, 1)) settings.coopInteraction = 1, changed = true;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Jump on a friend's head to bounce higher");
-        ImGui::SameLine();
-        if (ImGui::RadioButton("Push", &touch, 2)) settings.coopInteraction = 2, changed = true;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Bounce, and spins or ground pounds knock friends away (no damage)");
-        ImGui::SameLine(half);
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("Stars");
-        ImGui::SameLine(half + 80 * ui);
+        if (pickCombo("##bump", touch, kBumps, kBumpTips, 3)) settings.coopInteraction = touch, changed = true;
+        cell("Stars", 1);
         int stars = settings.coopSharedStars ? 0 : 1;
-        if (ImGui::RadioButton("Shared", &stars, 0)) settings.coopSharedStars = true, changed = true;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("One player gets a star, everyone gets it");
-        ImGui::SameLine();
-        if (ImGui::RadioButton("Race", &stars, 1)) settings.coopSharedStars = false, changed = true;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Only the player who grabs a star gets it");
+        if (pickCombo("##stars", stars, kStars, kStarTips, 2)) settings.coopSharedStars = stars == 0, changed = true;
         ImGui::EndDisabled();
-        // listed on everyone's Join page (the relay's public list); can change while hosting
+        if (live && st.room != CoopStatus::RoomState::None) roomStatusLine(net, st, true, fs);
+        const bool host = button(live ? "Play" : "Host", 170 * ui);
+        // beside it: listed on everyone's Join page (the relay's public list); can change while hosting
+        ImGui::SameLine(0, 24 * ui);
         ImGui::BeginDisabled(settings.coopDirectIp);
         bool pub = settings.coopPublic && !settings.coopDirectIp;
         if (ImGui::Checkbox("Show in public list", &pub)) settings.coopPublic = pub, net.setPublic(pub), changed = true;
         ImGui::EndDisabled();
-        if (live && st.room != CoopStatus::RoomState::None) roomStatusLine(net, st, true, fs);
-        if (button(live ? "Play" : "Host", 170 * ui)) {
+        if (host) {
             CoopRules rules;
             rules.sharedCampaign = 0, rules.sharedStars = settings.coopSharedStars ? 1 : 0;
             rules.interaction = static_cast<u8>(std::clamp(settings.coopInteraction, 0, 2));
+            rules.party = settings.coopParty ? 1 : 0, rules.hideSecs = static_cast<u16>(settings.partyHideSecs), rules.seekSecs = static_cast<u16>(settings.partySeekSecs);
+            rules.partyNext = static_cast<u8>(std::clamp(settings.partyNext, 0, 2));
             if (!live) {
                 net.setName(mName), net.setRelay(settings.roomServers()), net.setPublic(settings.coopPublic && !settings.coopDirectIp);
                 net.requestHost(mPort, mMax, rules, !settings.coopDirectIp);
@@ -377,7 +471,7 @@ bool CoopPanel::frame(const MenuInput& in, LauncherSettings& settings, CoopNet& 
             ImGui::SetNextItemWidth(120 * ui);
             if (ImGui::InputInt("##port", &mPort, 0, 0)) mPort = std::clamp(mPort, 1, 65535), settings.coopPort = mPort, changed = true;
             if (ImGui::Checkbox("Direct IP only (no room code)", &settings.coopDirectIp)) changed = true;
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("For LAN play: friends type your IP address and port %d in their Room code box.", mPort);
+            if (ImGui::IsItemHovered()) tip("For LAN play: friends type your IP address and port %d in their Room code box.", mPort);
             ImGui::EndDisabled();
         }
         // the room server(s), for both pages; empty means the default
@@ -390,14 +484,17 @@ bool CoopPanel::frame(const MenuInput& in, LauncherSettings& settings, CoopNet& 
             changed = true;
         }
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Where room codes and public sessions are looked up. Leave the default unless your group runs its own (see the Room Server folder).");
+            tip("Where room codes and public sessions are looked up. Leave the default unless your group runs its own (see the Room Server folder).");
         if (ImGui::Checkbox("Run a room server on this PC", &settings.roomServerHere)) {
             if (settings.roomServerHere) { if (roomServerStart(27016)) routerOpen(27016); }
             else roomServerStop(), routerClose(27016);
             changed = true;
         }
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("For a group that wants its own room server: your friends put this PC's address in their Room server box (see the Room Server folder).");
+            tip("For a group that wants its own room server: your friends put this PC's address in their Room server box (see the Room Server folder).");
+        if (ImGui::Checkbox("Show on Discord", &settings.discordStatus)) discord::setEnabled(settings.discordStatus), changed = true;
+        if (ImGui::IsItemHovered())
+            tip("Your Discord profile shows the galaxy you're in and your co-op room. Friends can join your room from Discord, or you can invite them from a chat.");
         if (mTab == 1) ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kMuted), "The Room code box also accepts IP:Port.");
     }
     if (go) mOpen = false;
@@ -494,7 +591,13 @@ void drawCoopTags(ImDrawList* dl, Machine& machine, GpuCanvas& canvas, ImVec2 g0
         const ImU32 ink = IM_COL32(255, 255, 255, alpha);
         dl->AddRectFilled(ImVec2(p0.x + 1.5f * ui, p0.y + 2 * ui), ImVec2(p1.x + 1.5f * ui, p1.y + 2 * ui), IM_COL32(0, 10, 30, alpha / 3), h * 0.5f);
         dl->AddRectFilled(p0, p1, IM_COL32(10, 22, 60, alpha * 200 / 255), h * 0.5f);
-        dl->AddRect(p0, p1, coopCharacterColour(t.character, alpha), h * 0.5f, 0, 2 * ui * k);
+        // Hide and Seek: a seeker's tag is red, with SEEKER over it; a hider's green
+        const ImU32 edge = t.role == 2 ? IM_COL32(235, 50, 45, alpha) : t.role == 1 ? IM_COL32(90, 220, 110, alpha) : coopCharacterColour(t.character, alpha);
+        if (t.role == 2) {
+            const ImVec2 ls = font->CalcTextSizeA(size * 0.7f, 1e9f, 0, "SEEKER");
+            dl->AddText(font, size * 0.7f, ImVec2(c.x - ls.x * 0.5f, p0.y - ls.y - 1 * ui), IM_COL32(255, 70, 60, alpha), "SEEKER");
+        }
+        dl->AddRect(p0, p1, edge, h * 0.5f, 0, 2 * ui * k);
         const float midY = (p0.y + p1.y) * 0.5f;
         if (icon.tex) {
             const ImVec2 i0(p0.x - iconSide * 0.12f, midY - iconSide * 0.5f), i1(i0.x + iconSide, i0.y + iconSide);
@@ -548,6 +651,7 @@ void drawCoopPlayerList(Machine& machine, GpuCanvas& canvas, ImVec2 g0, ImVec2 g
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
     if (gFont) ImGui::PushFont(gFont);
     const float fs = gFont ? ui * 15.0f / gFont->FontSize : ui;
+    gTipScale = fs;
     ImGui::SetWindowFontScale(fs * 1.25f);
     ImGui::TextUnformatted("Players");
     ImGui::SetWindowFontScale(fs);
@@ -556,12 +660,69 @@ void drawCoopPlayerList(Machine& machine, GpuCanvas& canvas, ImVec2 g0, ImVec2 g
     } else {
         const CoopRules& rules = net.rules();
         ImGui::SameLine();
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kMuted), "%s, stars %s, bumping %s", "Co-op", rules.sharedStars ? "shared" : "race",
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kMuted), "%s, stars %s, bumping %s", machine.coopPartyView().phase ? "Hide and Seek" : "Co-op", rules.sharedStars ? "shared" : "race",
                            rules.interaction == 2 ? "push" : rules.interaction ? "bounce" : "off");
         if (!st.roomCode.empty() || st.room != CoopStatus::RoomState::None) {
             // the room code to send to friends, or where the room server stands
             if (st.room == CoopStatus::RoomState::Ready || st.room == CoopStatus::RoomState::None) ImGui::SameLine();
             roomStatusLine(net, st);
+        }
+        const Machine::CoopPartyView party = machine.coopPartyView();
+        if (party.host) {
+            // the host's mode, live: plain co-op or Hide and Seek (and its times), no one leaves
+            // (one setting to a row, its name on the left)
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kInk));
+            const float label = 100 * ui, wide = 220 * ui;
+            rowLabel("Mode", label);
+            if (ImGui::RadioButton("Co-op", party.phase == 0)) machine.coopPartyWant = 0;
+            ImGui::SameLine();
+            if (ImGui::RadioButton("Hide and Seek", party.phase != 0)) machine.coopPartyWant = 1;
+            if (party.phase != 0) {
+                rowLabel("Hide time", label);
+                if (int secs = party.hideSecs; hideSlider("##hide", secs, wide)) machine.coopPartyHideSet = secs;
+                if (ImGui::IsItemHovered()) tip("How long the hiders have to hide (from the next round)");
+                rowLabel("Seek time", label);
+                if (int secs = party.seekSecs; seekSlider("##seek", secs, wide)) machine.coopPartySeekSet = secs;
+                if (ImGui::IsItemHovered()) tip("How long the seekers have to find everyone (from the next round)");
+                // the map of the next round: Random (never the same twice in a row) or one, unlocked or not
+                rowLabel("Map", label);
+                ImGui::SetNextItemWidth(wide);
+                if (beginCombo("##partymap", party.nextName.c_str())) {
+                    for (int i = 0; i <= Machine::coopPartyMapCount(); i++)
+                        if (ImGui::Selectable(i == 0 ? "Random" : Machine::coopPartyMapName(i - 1), party.map == i)) machine.coopPartyMapSet = i;
+                    ImGui::EndCombo();
+                }
+                // the next round's seeker: a player the host picks, or a rule (at random, the first caught, the last hider)
+                rowLabel("Seeker", label);
+                std::string who = kPartyNextNames[std::clamp(party.nextRule, 0, 2)];
+                for (const CoopPlayerInfo& p : st.players)
+                    if (p.id == party.nextSeeker) who = p.name;
+                ImGui::SetNextItemWidth(wide);
+                if (beginCombo("##partyseeker", who.c_str())) {
+                    for (int i = 0; i < 3; i++) {
+                        if (ImGui::Selectable(kPartyNextNames[i], party.nextSeeker < 0 && party.nextRule == i)) machine.coopPartyNextSet = i, machine.coopPartySeekerSet = -1;
+                        if (ImGui::IsItemHovered()) tip("%s", kPartyNextTips[i]);
+                    }
+                    ImGui::Separator();
+                    for (const CoopPlayerInfo& p : st.players)
+                        if (ImGui::Selectable((p.name + "##s" + std::to_string(p.id)).c_str(), party.nextSeeker == p.id)) machine.coopPartySeekerSet = p.id;
+                    ImGui::EndCombo();
+                }
+                if (ImGui::IsItemHovered()) tip("Who seeks the next round: a player, or a rule");
+            }
+            ImGui::PopStyleColor();
+        }
+        if (party.phase) {
+            static const char* phases[] = {"", "lobby", "loading the stage", "hiding", "seeking", "round over"};
+            const std::string where = party.phase >= 2 ? party.mapName : party.host ? "next map: " + party.nextName : std::string();
+            ImGui::TextColored(ImVec4(1.0f, 0.86f, 0.25f, 1.0f), "Hide and Seek: round %d, %s%s%s", party.round + (party.phase == 1 ? 1 : 0), phases[party.phase % 6],
+                               where.empty() ? "" : ", ", where.c_str());
+            if (party.host && party.phase == 1) {
+                ImGui::SameLine();
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.10f, 0.26f, 1.0f));
+                if (ImGui::Button("Start round")) machine.coopPartyStart = true;
+                ImGui::PopStyleColor();
+            }
         }
         if (ImGui::BeginTable("##players", 5, ImGuiTableFlags_SizingFixedFit)) {
             const float icon = 26 * ui;
@@ -576,7 +737,10 @@ void drawCoopPlayerList(Machine& machine, GpuCanvas& canvas, ImVec2 g0, ImVec2 g
                     ImGui::SameLine();
                 }
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted((p.name + (p.id == st.localId ? " (you)" : p.id == 0 ? " (host)" : "")).c_str());
+                const u8 role = party.phase >= 2 && p.id < kCoopMaxPlayers ? party.role[p.id] : 0;
+                ImGui::TextUnformatted((p.name + (p.id == st.localId ? " (you)" : p.id == 0 ? " (host)" : "") + (role == 2 ? " [seeker]" : role == 1 ? " [hider]" : "") +
+                                        (party.phase && p.id < kCoopMaxPlayers ? "  " + std::to_string(party.score[p.id]) + " pts" : ""))
+                                           .c_str());
                 ImGui::TableNextColumn();
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kMuted), "%s", characterInfo(p.characterId).name);
@@ -592,7 +756,7 @@ void drawCoopPlayerList(Machine& machine, GpuCanvas& canvas, ImVec2 g0, ImVec2 g
                 ImGui::TableNextColumn();
                 if (p.id != st.localId) {
                     ImGui::PushID(p.id);
-                    ImGui::BeginDisabled(p.galaxy.empty());
+                    ImGui::BeginDisabled(p.galaxy.empty() || party.blocks(p.id));  // (a seeker may not go to a hider)
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.10f, 0.26f, 1.0f));
                     if (ImGui::Button("Warp")) machine.coopWarpTo = p.id;
                     // watch them (the camera follows their puppet; Tab or Stop comes back)
@@ -628,6 +792,237 @@ void drawCoopNotices(ImDrawList* dl, Machine& machine, ImVec2 g0, ImVec2 g1) {
         dl->AddText(font, size, ImVec2(p0.x + 12 * ui, y + 4 * ui), IM_COL32(255, 255, 255, 255), n.c_str());
         y = p1.y + 6 * ui;
     }
+}
+
+void drawCoopChat(ImDrawList* dl, Machine& machine, ImVec2 g0, ImVec2 g1, bool& open) {
+    struct Line {
+        std::string name, text;
+        int character;
+        double at;
+    };
+    static std::deque<Line> lines;
+    static char buf[CoopNet::kChatMaxBytes + 1];
+    CoopNet& net = *machine.coopNet;
+    const double now = ImGui::GetTime();
+    const CoopStatus st = net.status();
+    auto add = [&](u8 id, const std::string& text) {
+        Line l{"?", text, 0, now};
+        for (const CoopPlayerInfo& p : st.players)
+            if (p.id == id) l.name = p.name, l.character = p.characterId;
+        lines.push_back(std::move(l));
+        while (lines.size() > 12) lines.pop_front();
+    };
+    std::vector<CoopNet::ChatMsg> in;
+    net.takeChat(in);
+    for (const CoopNet::ChatMsg& m : in) add(m.from, m.text);
+    if (open && !net.active()) open = false;  // the session ended
+    const float W = g1.x - g0.x, H = g1.y - g0.y;
+    const float ui = H / 456.0f;
+    ImFont* font = gFont ? gFont : ImGui::GetFont();
+    const float size = 15 * ui, wrap = W * 0.45f;
+    float y = g1.y - 14 * ui - (open ? 30 * ui : 0);
+    // the newest at the bottom: the last 6 still shown, or every one while the box is open
+    int shown = 0;
+    for (auto it = lines.rbegin(); it != lines.rend() && (open || shown < 6); ++it) {
+        const double age = now - it->at;
+        if (!open && age > 10) continue;
+        const float a = open || age < 8 ? 1.0f : static_cast<float>((10 - age) / 2);
+        const std::string who = it->name + ": ";
+        const float nameW = font->CalcTextSizeA(size, 1e9f, 0, who.c_str()).x;
+        const ImVec2 ts = font->CalcTextSizeA(size, 1e9f, wrap, it->text.c_str());
+        y -= ts.y + 6 * ui;
+        shown++;
+        dl->AddRectFilled(ImVec2(g0.x + 10 * ui, y), ImVec2(g0.x + 10 * ui + nameW + ts.x + 14 * ui, y + ts.y + 4 * ui), IM_COL32(10, 22, 60, static_cast<int>(170 * a)), 6 * ui);
+        dl->AddText(font, size, ImVec2(g0.x + 17 * ui, y + 2 * ui), coopCharacterColour(it->character, static_cast<int>(255 * a)), who.c_str());
+        dl->AddText(font, size, ImVec2(g0.x + 17 * ui + nameW, y + 2 * ui), IM_COL32(255, 255, 255, static_cast<int>(255 * a)), it->text.c_str(), nullptr, wrap);
+        y -= 2 * ui;
+    }
+    if (!open) {
+        buf[0] = 0;
+        return;
+    }
+    ImGui::SetNextWindowPos(ImVec2(g0.x + 10 * ui, g1.y - 12 * ui), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+    ImGui::SetNextWindowSize(ImVec2(W * 0.45f, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4 * ui, 4 * ui));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6 * ui);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::ColorConvertU32ToFloat4(kPanel));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(1, 1, 1, 0.16f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kInk));
+    ImGui::Begin("##coopchat", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav);
+    if (gFont) ImGui::PushFont(gFont);
+    ImGui::SetWindowFontScale(gFont ? ui * 15.0f / gFont->FontSize : ui);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::SetKeyboardFocusHere();
+    const bool enter = ImGui::InputText("##chat", buf, sizeof(buf), ImGuiInputTextFlags_EnterReturnsTrue);
+    if (gFont) ImGui::PopFont();
+    ImGui::End();
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(2);
+    if (enter || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        const std::string text = enter ? buf : "";
+        buf[0] = 0, open = false;
+        if (!text.empty() && text.find_first_not_of(' ') != std::string::npos) {
+            net.sendChat(text);
+            add(st.localId, text);
+        }
+    }
+}
+
+void drawCoopRaceScoreboard(ImDrawList* dl, Machine& machine, GpuCanvas& canvas, ImVec2 g0, ImVec2 g1) {
+    const CoopStatus st = machine.coopNet->status();
+    if (machine.coopNet->rules().sharedStars || st.players.size() < 2) return;
+    std::vector<CoopPlayerInfo> rows = st.players;
+    // in the menus (no stage) there is nothing to race for
+    for (const CoopPlayerInfo& p : rows)
+        if (p.id == st.localId && p.galaxy.empty()) return;
+    std::stable_sort(rows.begin(), rows.end(), [](const CoopPlayerInfo& a, const CoopPlayerInfo& b) { return a.stars > b.stars; });
+    const float W = g1.x - g0.x, H = g1.y - g0.y;
+    const float ui = H / 456.0f;
+    ImFont* font = gFont ? gFont : ImGui::GetFont();
+    const float size = 15 * ui, rowH = 26 * ui, pad = 8 * ui, icon = 22 * ui, starR = 7 * ui;
+    float nameW = 0;
+    for (const CoopPlayerInfo& p : rows) nameW = std::max(nameW, font->CalcTextSizeA(size, 1e9f, 0, p.name.c_str()).x);
+    const float w = pad * 4 + icon + nameW + starR * 2 + 6 * ui + font->CalcTextSizeA(size, 1e9f, 0, "000").x;
+    const ImVec2 p0(g1.x - w - 10 * ui, g0.y + H * 0.5f - rows.size() * rowH * 0.5f - pad), p1(g1.x - 10 * ui, p0.y + rows.size() * rowH + pad * 2);
+    dl->AddRectFilled(p0, p1, IM_COL32(10, 22, 60, 200), 10 * ui);
+    float y = p0.y + pad;
+    for (const CoopPlayerInfo& p : rows) {
+        if (p.id == st.localId) dl->AddRectFilled(ImVec2(p0.x + 3 * ui, y), ImVec2(p1.x - 3 * ui, y + rowH), IM_COL32(255, 255, 255, 40), 7 * ui);
+        Machine::CoopTag t;
+        t.character = p.characterId, t.toadColour = p.toadColour, t.yoshiColour = p.yoshiColour;
+        const TagIcon& ic = tagIcon(machine, canvas, t);
+        const float midY = y + rowH * 0.5f;
+        if (ic.tex)
+            dl->AddImage(static_cast<ImTextureID>(reinterpret_cast<std::intptr_t>(&ic.binding)), ImVec2(p0.x + pad, midY - icon * 0.5f), ImVec2(p0.x + pad + icon, midY + icon * 0.5f));
+        else
+            dl->AddCircleFilled(ImVec2(p0.x + pad + icon * 0.5f, midY), icon * 0.4f, coopCharacterColour(p.characterId));
+        dl->AddText(font, size, ImVec2(p0.x + pad * 2 + icon, midY - size * 0.5f), IM_COL32(255, 255, 255, 255), p.name.c_str());
+        // a star (five points) and the count
+        const float sx = p1.x - pad - font->CalcTextSizeA(size, 1e9f, 0, "000").x - 6 * ui - starR;
+        ImVec2 pts[10];
+        for (int i = 0; i < 10; i++) {
+            const float a = -1.5708f + i * 0.62832f, r = i % 2 ? starR * 0.45f : starR;
+            pts[i] = ImVec2(sx + std::cos(a) * r, midY + std::sin(a) * r);
+        }
+        dl->AddConvexPolyFilled(pts, 10, IM_COL32(255, 214, 40, 255));
+        dl->AddText(font, size, ImVec2(sx + starR + 6 * ui, midY - size * 0.5f), IM_COL32(255, 255, 255, 255), std::to_string(p.stars).c_str());
+        y += rowH;
+    }
+}
+
+void drawCoopPartyHud(ImDrawList* dl, Machine& machine, ImVec2 g0, ImVec2 g1) {
+    const Machine::CoopPartyView v = machine.coopPartyView();
+    if (v.phase < 1) return;
+    const CoopStatus st = machine.coopNet->status();
+    const float W = g1.x - g0.x, H = g1.y - g0.y;
+    const float ui = H / 456.0f;
+    ImFont* font = gFont ? gFont : ImGui::GetFont();
+    const u64 now = static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch() / std::chrono::milliseconds(1));
+    const int secs = v.endMs > now ? static_cast<int>((v.endMs - now + 999) / 1000) : 0;
+    char clock[16];
+    std::snprintf(clock, sizeof clock, "%d:%02d", secs / 60, secs % 60);
+    static u64 endSeen = 0;  // when this round's end came (its scoreboard waits for the race's words)
+    if (v.phase != 5) endSeen = 0;
+    else if (!endSeen) endSeen = now;
+    auto centred = [&](const std::string& text, float size, float y, ImU32 col) {
+        const ImVec2 ts = font->CalcTextSizeA(size, 1e9f, 0, text.c_str());
+        dl->AddText(font, size, ImVec2(g0.x + (W - ts.x) * 0.5f + 1.5f * ui, y + 1.5f * ui), IM_COL32(0, 0, 0, 200), text.c_str());
+        dl->AddText(font, size, ImVec2(g0.x + (W - ts.x) * 0.5f, y), col, text.c_str());
+    };
+    if (v.phase == 1) {
+        centred(v.host ? "Hide and Seek (" + v.nextName + "): hold Tab and press Start round" : std::string("Hide and Seek: waiting for the host to start a round"), 16 * ui, g0.y + 10 * ui,
+                IM_COL32(255, 235, 120, 255));
+        return;
+    }
+    if (v.phase == 2) {
+        centred("Loading " + (v.mapName.empty() ? std::string("the round") : v.mapName) + "...", 22 * ui, g0.y + 10 * ui, IM_COL32(255, 255, 255, 255));
+        return;
+    }
+    if (v.phase == 5) {
+        // the round is over: who won, then each player's round (catches, or how long they stayed free), the
+        // points it gave and the party's total, best first; how points come under it. Who won is PartyResult's
+        // (the race's words, up the middle) when it draws: the board then comes a moment later, under them
+        const bool race = partyResultDrawn();
+        if (race && now < endSeen + 1300) return;
+        const float size = 17 * ui, small = 13 * ui, rowH = 23 * ui, pad = 16 * ui, gap = 18 * ui;
+        std::vector<CoopPlayerInfo> rows = st.players;
+        std::stable_sort(rows.begin(), rows.end(), [&](const CoopPlayerInfo& a, const CoopPlayerInfo& b) { return v.score[a.id % kCoopMaxPlayers] > v.score[b.id % kCoopMaxPlayers]; });
+        auto result = [&](int id) {
+            const u16 f = v.freeSecs[id];
+            const int n = v.catches[id];
+            const std::string got = n == 1 ? "1 catch" : std::to_string(n) + " catches";
+            if (f == 0xFFFF) return std::string("never caught!");
+            if (f == 0) return n ? got : std::string("no catches");
+            char b[48];
+            std::snprintf(b, sizeof b, "caught at %d:%02d", (f - 1) / 60, (f - 1) % 60);
+            return std::string(b) + (n ? ", " + got : "");
+        };
+        auto textW = [&](const std::string& t, float sz) { return font->CalcTextSizeA(sz, 1e9f, 0, t.c_str()).x; };
+        float nameW = 0, resW = 0;
+        for (const CoopPlayerInfo& p : rows) nameW = std::max(nameW, textW(p.name, size)), resW = std::max(resW, textW(result(p.id % kCoopMaxPlayers), size));
+        const std::string legend = "Catch +3     Every 30 s free +1     Never caught +5";
+        const float numW = textW("+000", size), totW = textW("000", size);
+        const float w = std::max({300 * ui, pad * 2 + nameW + gap + resW + gap + numW + gap + totW, textW(legend, small) + pad * 2});
+        const float head = race ? 22 * ui : 64 * ui, h = head + rows.size() * rowH + 30 * ui;
+        const float top = race ? std::min(g0.y + H * 0.58f, g1.y - 8 * ui - h) : g0.y + H * 0.5f - h * 0.5f;
+        const ImVec2 p0(g0.x + (W - w) * 0.5f, top), p1(p0.x + w, p0.y + h);
+        dl->AddRectFilled(p0, p1, v.winner == 1 ? IM_COL32(90, 12, 12, 225) : IM_COL32(12, 70, 30, 225), 14 * ui);
+        if (!race) {
+            const float ts = 30 * ui;
+            const std::string title = !v.result.empty() ? v.result : v.winner == 1 ? "SEEKERS WIN!" : "HIDERS WIN!";
+            dl->AddText(font, ts, ImVec2(p0.x + (w - textW(title, ts)) * 0.5f, p0.y + 10 * ui), IM_COL32(255, 235, 120, 255), title.c_str());
+        }
+        float y = p0.y + head - 10 * ui;
+        const u16 best = rows.empty() ? 0 : v.score[rows.front().id % kCoopMaxPlayers];
+        for (const CoopPlayerInfo& p : rows) {
+            const int id = p.id % kCoopMaxPlayers;
+            const ImU32 col = v.role[id] == 2 ? IM_COL32(255, 120, 110, 255) : IM_COL32(150, 240, 160, 255);
+            float x = p0.x + pad;
+            dl->AddText(font, size, ImVec2(x, y), col, p.name.c_str());
+            x += nameW + gap;
+            const std::string res = result(id);
+            dl->AddText(font, size, ImVec2(x, y), IM_COL32(230, 230, 230, 255), res.c_str());
+            const std::string plus = "+" + std::to_string(v.gain[id]), tot = std::to_string(v.score[id]);
+            dl->AddText(font, size, ImVec2(p1.x - pad - totW - gap - textW(plus, size), y), IM_COL32(255, 235, 120, 255), plus.c_str());
+            dl->AddText(font, size, ImVec2(p1.x - pad - textW(tot, size), y), v.score[id] == best && best > 0 ? IM_COL32(255, 215, 60, 255) : IM_COL32(255, 255, 255, 255), tot.c_str());
+            y += rowH;
+        }
+        dl->AddText(font, small, ImVec2(p0.x + (w - textW(legend, small)) * 0.5f, p1.y - 24 * ui), IM_COL32(210, 210, 210, 230), legend.c_str());
+        return;
+    }
+    if (partyClockDrawn()) {
+        // the clock (and a blinded seeker's black screen) in the game's look: PartyClock, on the canvas. Here
+        // only what is on and who is left, at the top
+        if (v.phase == 3 && v.myRole == 2) return;
+        centred(std::string(v.phase == 3 ? "HIDE" : "SEEK") + "   " + (v.myRole == 2 ? "You seek" : v.myRole == 1 ? "You hide" : "Watching") + "   Hiders left: " + std::to_string(v.hidersLeft),
+                15 * ui, g0.y + 8 * ui, v.phase == 3 ? IM_COL32(120, 240, 150, 255) : IM_COL32(255, 150, 140, 255));
+        return;
+    }
+    if (v.phase == 3 && v.myRole == 2) {
+        // a seeker waits blind while the hiders hide
+        dl->AddRectFilled(g0, g1, IM_COL32(0, 0, 8, 250));
+        centred(clock, 110 * ui, g0.y + H * 0.5f - 90 * ui, IM_COL32(255, 255, 255, 255));
+        centred("Hiders are hiding...", 26 * ui, g0.y + H * 0.5f + 40 * ui, IM_COL32(255, 120, 110, 255));
+        return;
+    }
+    // the top centre: a clock in the look of the game's comet timer (a clock and mm:ss, white, yellow in the
+    // last minute, red and pulsing in the last ten seconds), what is on, and who is left
+    const bool hide = v.phase == 3;
+    const float pulse = secs <= 10 ? 1.0f + 0.12f * std::sin(static_cast<float>(now % 1000) * 0.0062832f) : 1.0f;
+    const ImU32 col = secs <= 10 ? IM_COL32(255, 70, 60, 255) : secs <= 60 ? IM_COL32(255, 220, 60, 255) : IM_COL32(255, 255, 255, 255);
+    const float size = 30 * ui * pulse;
+    const ImVec2 ts = font->CalcTextSizeA(size, 1e9f, 0, clock);
+    const float iconR = size * 0.45f, gap = 8 * ui, w = iconR * 2 + gap + ts.x + 24 * ui, h = size + 10 * ui;
+    const ImVec2 p0(g0.x + (W - w) * 0.5f, g0.y + 8 * ui), p1(p0.x + w, p0.y + h);
+    dl->AddRectFilled(p0, p1, IM_COL32(10, 22, 60, 215), h * 0.5f);
+    dl->AddRect(p0, p1, col, h * 0.5f, 0, 2 * ui);
+    const ImVec2 ic(p0.x + 12 * ui + iconR, (p0.y + p1.y) * 0.5f);
+    dl->AddCircle(ic, iconR, col, 0, 2.5f * ui);
+    dl->AddLine(ic, ImVec2(ic.x, ic.y - iconR * 0.65f), col, 2.5f * ui);
+    dl->AddLine(ic, ImVec2(ic.x + iconR * 0.5f, ic.y), col, 2.5f * ui);
+    dl->AddText(font, size, ImVec2(ic.x + iconR + gap, p0.y + (h - ts.y) * 0.5f), col, clock);
+    centred(std::string(hide ? "HIDE" : "SEEK") + "   " + (v.myRole == 2 ? "You seek" : v.myRole == 1 ? "You hide" : "Watching") + "   Hiders left: " + std::to_string(v.hidersLeft), 15 * ui, p1.y + 4 * ui,
+            hide ? IM_COL32(120, 240, 150, 255) : IM_COL32(255, 150, 140, 255));
 }
 
 void releaseCoopTagIcons(GpuCanvas& canvas) {

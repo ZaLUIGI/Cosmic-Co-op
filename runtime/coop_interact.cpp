@@ -2,8 +2,10 @@
 //   - Head bounce (lobby: Co-op or PvP): this player falling onto a teammate's head (feet in the
 //     cylinder above it, moving down along the teammate's up) bounces off as off a stomped enemy
 //     (MarioActor::trampleJump: the jump, its animation, voice and dust), a bit higher.
-//   - PvP: a teammate spinning or ground-pounding close by pushes this player away a little
-//     (Mario's reaction velocity, fn_803966C0: Mario +0x92C += v; no damage).
+//   - Push (lobby setting; "PvP" in settings.ini): a teammate spinning or ground-pounding close by
+//     pushes this player away a little, and a ground pound onto this player's head knocks them
+//     away harder while the pounder bounces off it (Mario's reaction velocity, fn_803966C0:
+//     Mario +0x92C += v; no damage).
 //   - Puppet dust and sparkles: a teammate landing or running fast raises soft dust puffs at their
 //     feet, spinning or ground-pounding golden sparkles. They are the port's own particles, never
 //     the game's effect system (hosting Mario's effects for a puppet faulted in it): simulated
@@ -67,6 +69,10 @@ struct CoopInteractState {
     std::array<u8, kCoopMaxPlayers> lastFlags{};
     std::array<u32, kCoopMaxPlayers> lastTick{};
     std::array<int, kCoopMaxPlayers> dustWait{};
+    std::array<u32, kCoopMaxPlayers> pushTick{};   // their newest state looked at for a push
+    std::array<int, kCoopMaxPlayers> poundOver{};  // frames left: they were ground-pounding over this player
+    V3 pushedFrom;                                 // (G2C_COOP_LOG: how far a push took this player)
+    int pushedFrames = -1;
     // the port's own particles (world space)
     struct Particle {
         V3 pos, vel, up;
@@ -111,6 +117,10 @@ bool Machine::coopInteractFrame(u32 actor, const std::string& galaxy, s32 scenar
     st.lastPos = me, st.hasLast = true;
     const u32 mario = mMem->read32(actor + kMarioMario);
     const bool inAir = mMem->isMapped(mario + kMarioGround, 4) && !(mMem->read32(mario + kMarioGround) & 0x40000000u);
+    if (st.pushedFrames >= 0 && ++st.pushedFrames == 40) {
+        if (trace) log("[interact] 40 frames after the push: moved " + std::to_string(static_cast<int>(len(me - st.pushedFrom))) + " units");
+        st.pushedFrames = -1;
+    }
 
     bool acted = false;
     // a direction across the ground (perpendicular to up), at random
@@ -207,7 +217,11 @@ bool Machine::coopInteractFrame(u32 actor, const std::string& galaxy, s32 scenar
         const float height = (s.actionFlags & kCoopRidingYoshi ? 200.0f : 150.0f) * characterInfo(r.info.characterId).height * (s.scale > 0 ? s.scale : 1.0f);
         // (not off one going up themselves: two players on one spot would bounce off each other for good)
         const bool theyRise = dot(V3{s.vel[0], s.vel[1], s.vel[2]}, up) > 2.0f;
-        if (trample && inAir && !theyRise && !st.bounceWait && side < 70.0f && h > height * 0.55f && h < height + 25.0f && dot(vel, up) < -0.5f) {
+        // (along this frame's move, not only where it ends: a ground pound falls up to about 100 units
+        // a frame, as much as that window is tall, and went through it now and then without a bounce)
+        const float fall = -dot(vel, up), hWas = h + fall;
+        const bool onHead = h < height + 25.0f && (h > height * 0.55f || (hWas > height * 0.55f && h > -30.0f && fall < 200.0f));
+        if (trample && inAir && !theyRise && !st.bounceWait && side < 70.0f && onHead && fall > 0.5f) {
             const u32 table = mMem->read32(actor + kMarioConst);
             const u32 consts = mMem->isMapped(table + 12, 4) ? mMem->read32(table + mMem->read32(table + 12) * 4) : 0;
             float jump = mMem->isMapped(consts + kTrampleJump, 8) ? mMem->read_f32(consts + kTrampleJump) : 19.0f;
@@ -221,16 +235,52 @@ bool Machine::coopInteractFrame(u32 actor, const std::string& galaxy, s32 scenar
             if (trace) log("[interact] bounced off " + r.info.name + "'s head (jump " + std::to_string(jump * 1.3f) + ", " + std::to_string(static_cast<int>(h)) + " over their feet)");
         }
 
-        // PvP: their spin or ground pound close by pushes this player away
-        if (mode == 2 && reaction && !st.pushWait && (s.actionFlags & (kCoopSpinning | kCoopGroundPound)) && len(rel) < 140.0f) {
-            V3 away = rel - up * h;
-            const float l = len(away);
-            away = l > 1.0f ? away * (1.0f / l) : V3{up.y, up.z, up.x};  // right on top: any side
-            const V3 push = away * (s.actionFlags & kCoopGroundPound ? 10.0f : 7.0f);
-            mMem->write32(kPushVec, std::bit_cast<u32>(push.x)), mMem->write32(kPushVec + 4, std::bit_cast<u32>(push.y)), mMem->write32(kPushVec + 8, std::bit_cast<u32>(push.z));
-            calls.push_back({reaction, {mario, kPushVec}});
-            st.pushWait = 20, acted = true;
-            if (trace) log(std::string("[interact] pushed by ") + r.info.name + "'s " + (s.actionFlags & kCoopGroundPound ? "ground pound" : "spin"));
+        // Push: their spin or ground pound close by pushes this player away, and so does their ground
+        // pound onto this player's head (they bounce off it, on their side). Every state of theirs
+        // since the last frame is looked at, not only the newest: on their side the bounce ends the
+        // pound at once, well over this player's feet (out of the 140 units a spin needs), so the
+        // pound onto a head shows in a state or two at most, and two states can come in one frame.
+        // Not while they hang in the air spinning before the drop (still, the pound's start): this
+        // player would be gone from under them before they come down, and they wouldn't bounce.
+        if (mode == 2 && reaction) {
+            if (st.poundOver[id] > 0) st.poundOver[id]--;
+            const u32 since = s.tick < st.pushTick[id] ? 0 : st.pushTick[id];  // (lower: they restarted)
+            st.pushTick[id] = s.tick;
+            const float myHeight = (mCoopPowerUp == 10 ? 200.0f : 150.0f) * characterInfo(qolValue(Qol::Character)).height;  // (10: on Yoshi)
+            int how = 0;  // 1 their spin, 2 their ground pound close by, 3 their ground pound onto this player
+            V3 from = them, fromUp = up;
+            for (const PlayerState& q : r.states) {
+                if (q.tick <= since || q.tick + 30 < s.tick) continue;  // (the new ones, of the last half second)
+                const V3 at{q.pos[0], q.pos[1], q.pos[2]};
+                const V3 qup = upOf(q);
+                const V3 d = me - at;
+                const float over = -dot(d, qup);       // their feet over this player's
+                const float off = len(d + qup * over);  // and to the side
+                const bool pounding = q.actionFlags & kCoopGroundPound;
+                const bool still = std::fabs(dot(V3{q.vel[0], q.vel[1], q.vel[2]}, qup)) < 3.0f;
+                if (pounding && over > 0.0f && off < 100.0f) st.poundOver[id] = 20;  // a pound over this player
+                int now = 0;
+                // their feet down at this player's head (where they bounce: up to 25 over it), coming down or just bounced off it
+                if (st.poundOver[id] && over > -30.0f && over < myHeight + 40.0f && off < 75.0f && !(pounding && still)) now = 3;
+                else if (pounding && len(d) < 140.0f) now = 2;
+                else if ((q.actionFlags & kCoopSpinning) && len(d) < 140.0f) now = 1;
+                if (now > how) how = now, from = at, fromUp = qup;
+            }
+            if (how && !st.pushWait) {
+                V3 away = me - from;
+                away = away - fromUp * dot(away, fromUp);  // along the ground
+                const float l = len(away);
+                away = l > 1.0f ? away * (1.0f / l) : V3{fromUp.y, fromUp.z, fromUp.x};  // right on top: any side
+                // (the game takes a fifth off it each frame, Mario::pushedByReaction: it carries this player
+                // about 5 times as far, 200 units for a pound onto the head, 50 and 35 for the others)
+                const V3 push = away * (how == 3 ? 40.0f : how == 2 ? 10.0f : 7.0f);
+                mMem->write32(kPushVec, std::bit_cast<u32>(push.x)), mMem->write32(kPushVec + 4, std::bit_cast<u32>(push.y)), mMem->write32(kPushVec + 8, std::bit_cast<u32>(push.z));
+                calls.push_back({reaction, {mario, kPushVec}});
+                st.pushWait = 20, st.poundOver[id] = 0, acted = true;
+                st.pushedFrom = me, st.pushedFrames = 0;
+                if (trace) log(std::string("[interact] pushed by ") + r.info.name + "'s " + (how == 3 ? "ground pound onto this player" : how == 2 ? "ground pound" : "spin") + " (" +
+                               std::to_string(static_cast<int>(dot(from - me, fromUp))) + " over, " + std::to_string(static_cast<int>(l)) + " to the side)");
+            }
         }
     }
     return acted;

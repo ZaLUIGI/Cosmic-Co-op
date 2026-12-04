@@ -10,8 +10,9 @@
 // everything else out of line), and the rest calls back into the interpreter for that one
 // instruction, so the JIT's coverage can grow without ever being incomplete. Blocks jump straight
 // to each other until CpuContext::linkUntil, which the dispatcher in Interpreter::run sets to the
-// next point where timing, interrupts or the end of the slice need attention; hooked addresses are
-// never linked to.
+// next point where timing, interrupts or the end of the slice need attention. A block that starts
+// at a hooked address runs the hook first (Interpreter::hookForJit), so blocks link and call to
+// hooked functions like to any other.
 //
 // Guest calls (bl, bctrl) are host calls: each pushes the guest return address and calls the
 // target block, and a blr whose LR matches the top entry returns with a host ret. This lets the
@@ -21,10 +22,17 @@
 #include "cpu.hpp"
 
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace g2c {
+
+// Interpreter fallbacks by instruction: gJitFallbackHist[jitOpKey(w)] counts each one the JIT ran
+// through the interpreter; jitOpName names a key.
+extern u64 gJitFallbackHist[65536];
+u32 jitOpKey(u32 w);
+std::string jitOpName(u32 key);
 
 class Interpreter;
 struct JitEmitter;
@@ -38,6 +46,8 @@ public:
         u32 start = 0, end = 0;  // [start, end) guest addresses
         u32 count = 0;
         bool usesFp = false;     // contains FP instructions: needs MSR[FP] set to run
+        u64 entries = 0;         // entries from the dispatcher (G2C_GUI_STATS)
+        std::vector<std::pair<u32, u32>> inlined;  // [start, end) of leaf functions compiled into it
     };
 
     Jit(CpuContext& c, Interpreter& interp);
@@ -51,9 +61,27 @@ public:
     u32 enter(const Block* blk) { return mEnter(&c, blk->body); }
     void invalidateAll();
     void invalidateRange(u32 addr, u32 len);
+    // Counts the invalidations: a hook run from compiled code that changed it hands over to the
+    // dispatcher.
+    u64 generation() const { return mGeneration; }
 
     // Compiles a block of exactly the instruction words given (self-test entry point).
     Block* compileWords(u32 pc, const u32* words, u32 count);
+
+    // Calls f(block start, entries) for each block the dispatcher entered since the last drain, and
+    // resets its count (G2C_GUI_STATS).
+    void noteEntry(Block* b) {
+        if (b->entries++ == 0) mEntered.push_back(b);
+    }
+    template <class F>
+    void drainEntries(F&& f) {
+        for (Block* b : mEntered) f(b->start, b->entries), b->entries = 0;
+        mEntered.clear();
+    }
+
+    // The block whose code holds host address p (G2C_PROF_SAMPLE): its guest start address, 1 for the
+    // shared entry and exit code, 0 when p is not compiled code. Guest thread only.
+    u32 guestAt(const void* p) const;
 
     u64 blocksCompiled = 0;
     u64 nativeInsns = 0;    // compiled natively
@@ -85,6 +113,14 @@ private:
     std::vector<Block*> mDirect;                // pc -> block for the main code region
     std::unordered_map<u32, Block*> mOther;     // everything else
     std::vector<std::unique_ptr<Block>> mBlocks;
+    std::vector<Block*> mEntered;  // blocks with entries counted since the last drain
+    u64 mGeneration = 0;
+    // Calls to tiny leaf functions compiled into the caller's block (see compile); off until timed.
+    // G2C_JIT_INLINE=1: the callee and the code after the call, up to 4 calls a block (much more
+    // code: every point after a call becomes a block start of its own too); 2: only the callee, then
+    // on to the code after the call as its own block. compileWords (the self-test) never inlines.
+    int mInline = 0;
+    std::vector<std::pair<const u8*, u32>> mCodeMap;  // each block's first code byte and guest start, in code order
 };
 
 }  // namespace g2c

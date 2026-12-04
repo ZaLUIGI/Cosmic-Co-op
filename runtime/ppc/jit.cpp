@@ -4,8 +4,15 @@
 
 #include <xbyak/xbyak.h>
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
+#include <initializer_list>
+#include <string>
 #include <memory>
 
 namespace g2c {
@@ -47,13 +54,100 @@ void jitWrite32(CpuContext* c, u32 a, u32 v) {
     try { c->mem.write32(a, v); } catch (const GuestFault&) { c->jitFault = 1; }
 }
 u32 jitFallback(Interpreter* in, u32 w, u32 pc) {
-    u32 key = (w >> 26) << 10;
-    const u32 op = w >> 26;
-    if (op == 31 || op == 19 || op == 63) key |= (w >> 1) & 0x3FF;
-    else if (op == 4 || op == 59) key |= (w >> 1) & 0x1F;
-    gJitFallbackHist[key & 0xFFFF]++;
+    gJitFallbackHist[jitOpKey(w)]++;
     return in->execForJit(w, pc) ? 1u : 0u;
 }
+u32 jitHook(Interpreter* in, u32 pc) { return in->hookForJit(pc); }
+void jitHookDeclined(Interpreter* in, u32 pc) { in->hookDeclined(pc); }
+
+// Quantized psq_l/psq_st: the GQR's 6-bit signed scale s as 2^-s (loads) and 2^s (stores), as
+// dequant()/quant() compute it.
+struct PsqScales {
+    f64 load[64], store[64];
+    PsqScales() {
+        for (int i = 0; i < 64; i++) {
+            const int s = (i & 0x20) ? i - 64 : i;
+            load[i] = std::ldexp(1.0, -s);
+            store[i] = std::ldexp(1.0, s);
+        }
+    }
+};
+const PsqScales kPsqScales;
+
+}  // namespace
+
+// Primary opcode in the high bits, the extended opcode that tells instructions apart below.
+u32 jitOpKey(u32 w) {
+    const u32 op = w >> 26, xo10 = (w >> 1) & 0x3FF, xo5 = (w >> 1) & 0x1F, x6 = (w >> 1) & 0x3F;
+    u32 sub = 0;
+    if (op == 31 || op == 19) sub = xo10;
+    else if (op == 59) sub = xo5;
+    else if (op == 63) sub = xo5 >= 18 ? xo5 : xo10;  // A-form (frC in the xo bits) or X-form
+    else if (op == 4) sub = (x6 == 6 || x6 == 7 || x6 == 38 || x6 == 39) ? x6 : xo5 >= 10 ? xo5 : xo10;
+    return (op << 10) | sub;
+}
+
+std::string jitOpName(u32 key) {
+    const u32 op = key >> 10, sub = key & 0x3FF;
+    auto pick = [](u32 v, std::initializer_list<std::pair<u32, const char*>> names) -> const char* {
+        for (const auto& [k, n] : names) {
+            if (k == v) return n;
+        }
+        return nullptr;
+    };
+    const char* n = nullptr;
+    switch (op) {
+    case 3: n = "twi"; break;
+    case 7: n = "mulli"; break;
+    case 17: n = "sc"; break;
+    case 46: n = "lmw"; break;
+    case 47: n = "stmw"; break;
+    case 56: n = "psq_l (quantized)"; break;
+    case 57: n = "psq_lu (quantized)"; break;
+    case 60: n = "psq_st (quantized)"; break;
+    case 61: n = "psq_stu (quantized)"; break;
+    case 4:
+        n = pick(sub, {{6, "psq_lx"}, {7, "psq_stx"}, {38, "psq_lux"}, {39, "psq_stux"}, {10, "ps_sum0"}, {11, "ps_sum1"}, {12, "ps_muls0"},
+                       {13, "ps_muls1"}, {14, "ps_madds0"}, {15, "ps_madds1"}, {18, "ps_div"}, {20, "ps_sub"}, {21, "ps_add"}, {23, "ps_sel"},
+                       {24, "ps_res"}, {25, "ps_mul"}, {26, "ps_rsqrte"}, {28, "ps_msub"}, {29, "ps_madd"}, {30, "ps_nmsub"}, {31, "ps_nmadd"},
+                       {0, "ps_cmpu0"}, {32, "ps_cmpo0"}, {64, "ps_cmpu1"}, {96, "ps_cmpo1"}, {40, "ps_neg"}, {72, "ps_mr"}, {136, "ps_nabs"},
+                       {264, "ps_abs"}, {528, "ps_merge00"}, {560, "ps_merge01"}, {592, "ps_merge10"}, {624, "ps_merge11"}, {1014, "dcbz_l"}});
+        break;
+    case 59:
+        n = pick(sub, {{18, "fdivs"}, {20, "fsubs"}, {21, "fadds"}, {22, "fsqrts"}, {24, "fres"}, {25, "fmuls"}, {28, "fmsubs"}, {29, "fmadds"},
+                       {30, "fnmsubs"}, {31, "fnmadds"}});
+        break;
+    case 63:
+        n = pick(sub, {{18, "fdiv"}, {20, "fsub"}, {21, "fadd"}, {22, "fsqrt"}, {23, "fsel"}, {25, "fmul"}, {26, "frsqrte"}, {28, "fmsub"},
+                       {29, "fmadd"}, {30, "fnmsub"}, {31, "fnmadd"}, {0, "fcmpu"}, {32, "fcmpo"}, {12, "frsp"}, {14, "fctiw"}, {15, "fctiwz"},
+                       {38, "mtfsb1"}, {40, "fneg"}, {64, "mcrfs"}, {70, "mtfsb0"}, {72, "fmr"}, {134, "mtfsfi"}, {136, "fnabs"}, {264, "fabs"},
+                       {583, "mffs"}, {711, "mtfsf"}});
+        break;
+    case 19:
+        n = pick(sub, {{0, "mcrf"}, {16, "bclr"}, {528, "bcctr"}, {50, "rfi"}, {150, "isync"}, {33, "crnor"}, {129, "crandc"}, {193, "crxor"},
+                       {225, "crnand"}, {257, "crand"}, {289, "creqv"}, {417, "crorc"}, {449, "cror"}});
+        break;
+    case 31:
+        n = pick(sub, {{0, "cmp"}, {32, "cmpl"}, {4, "tw"}, {20, "lwarx"}, {150, "stwcx."}, {24, "slw"}, {536, "srw"}, {792, "sraw"}, {824, "srawi"},
+                       {339, "mfspr (time base / decrementer)"}, {467, "mtspr"}, {371, "mftb"}, {1014, "dcbz"}, {982, "icbi"}, {598, "sync"},
+                       {146, "mtmsr"}, {83, "mfmsr"}, {210, "mtsr"}, {242, "mtsrin"}, {595, "mfsr"}, {659, "mfsrin"}, {534, "lwbrx"},
+                       {662, "stwbrx"}, {790, "lhbrx"}, {918, "sthbrx"}, {533, "lswx"}, {597, "lswi"}, {661, "stswx"}, {725, "stswi"},
+                       {512, "mcrxr"}, {310, "eciwx"}, {438, "ecowx"}, {306, "tlbie"}, {566, "tlbsync"}, {19, "mfcr"}, {144, "mtcrf"}});
+        if (!n && (sub & 0x200)) {  // XO-form with OE set
+            n = pick(sub & 0x1FF, {{266, "addo"}, {10, "addco"}, {138, "addeo"}, {202, "addzeo"}, {234, "addmeo"}, {40, "subfo"}, {8, "subfco"},
+                                   {136, "subfeo"}, {200, "subfzeo"}, {232, "subfmeo"}, {104, "nego"}, {235, "mullwo"}, {459, "divwuo"},
+                                   {491, "divwo"}});
+        }
+        if (!n) n = pick(sub & 0x1FF, {{459, "divwu (by 0 or overflow)"}, {491, "divw (by 0 or overflow)"}});
+        break;
+    default: break;
+    }
+    if (n) return n;
+    if (op >= 32 && op <= 55) return "load/store op " + std::to_string(op) + " (update form)";
+    return "op " + std::to_string(op) + " xo " + std::to_string(sub);
+}
+
+namespace {
 
 inline u32 mask32(u32 mb, u32 me) {
     const u32 a = 0xFFFFFFFFu >> mb;
@@ -86,8 +180,17 @@ bool isTerminator(u32 w) {
 
 // ------------------------------------------------------------------ emitter
 struct JitEmitter : Xbyak::CodeGenerator {
-    static constexpr std::size_t kCodeSize = 64u << 20;
-    JitEmitter() : Xbyak::CodeGenerator(kCodeSize) {}
+    // The code space: 64 MB, or G2C_JIT_CODE_MB (testing). When it runs out every block is compiled
+    // again from wherever the game goes next, so blocks can start at other places than before.
+    static std::size_t codeSize() {
+        static const std::size_t n = [] {
+            const char* e = std::getenv("G2C_JIT_CODE_MB");
+            const long mb = e ? std::atol(e) : 0;
+            return static_cast<std::size_t>(mb > 0 ? mb : 64) << 20;
+        }();
+        return n;
+    }
+    JitEmitter() : Xbyak::CodeGenerator(codeSize()) {}
 };
 
 namespace {
@@ -115,6 +218,8 @@ struct JitExitSite {
 class BlockBuilder {
 public:
     BlockBuilder(JitEmitter& e, const Offsets& o, Interpreter& in) : g(e), off(o), interp(in) {}
+
+    GatherPipeFast* gather = nullptr;  // the gather pipe's fast path, or none
 
     // Set by the compiler before emitting: block start, return-to-dispatcher code, direct table.
     u32 blockStart = 0;
@@ -179,6 +284,10 @@ public:
     // blr with c.pc = r15d = LR: a host ret when the innermost guest call pushed that address.
     void returnGuest(u32 pc) {
         countTo(pc);
+        returnToR15();
+        exited = true;
+    }
+    void returnToR15() {
         Xbyak::Label table;
         g.cmp(r15d, g.dword[rsp + 8]);
         g.jne(table);
@@ -186,7 +295,22 @@ public:
         g.L(table);
         lookupDynamic();
         g.jmp(g.qword[rax]);
-        exited = true;
+    }
+    // A block at a hooked address runs the hook first (Interpreter::hookForJit): when it declines,
+    // the function's own code follows; when it replaced the function, on to c.pc like a blr; else
+    // back to the dispatcher.
+    void hookPrologue(u32 pc) {
+        Xbyak::Label body;
+        g.mov(ARG0, reinterpret_cast<std::size_t>(&interp));
+        g.mov(ARG1d, pc);
+        callAbs(reinterpret_cast<const void*>(&jitHook));
+        g.test(eax, eax);
+        g.jz(body, Xbyak::CodeGenerator::T_NEAR);
+        g.cmp(eax, 1);
+        g.jne(exit0);
+        g.mov(r15d, PC());
+        returnToR15();
+        g.L(body);
     }
 
     // Code emitted after the block (slow paths), out of the way of the fast ones.
@@ -198,7 +322,7 @@ public:
     }
 
     Xbyak::Address R(u32 r) { return g.dword[rbx + off.gpr + static_cast<int>(r) * 4]; }
-    Xbyak::Address CR() { return g.dword[rbx + off.cr]; }
+    Xbyak::Address CRF(u32 field) { return g.byte[rbx + off.cr + static_cast<int>(field)]; }
     Xbyak::Address LR() { return g.dword[rbx + off.lr]; }
     Xbyak::Address CTR() { return g.dword[rbx + off.ctr]; }
     Xbyak::Address XER() { return g.dword[rbx + off.xer]; }
@@ -220,38 +344,33 @@ public:
         g.sub(rbp, g.qword[rbx + off.insns]);
     }
 
-    // CR field `field` from the flags of a preceding cmp/test (signed or unsigned).
+    // A compare sets a CR field in two parts: soFirst() before the cmp/test (r9d = XER[SO]), then
+    // crFromFlags() after it, which leaves the host flags alone, so a conditional branch on that
+    // field right after can test them directly (liveField).
+    void soFirst() {
+        g.movzx(r9d, g.byte[rbx + off.xer + 3]);
+        g.shr(r9d, 7);
+    }
     void crFromFlags(u32 field, bool isSigned) {
-        if (isSigned) {
-            g.setl(r8b);
-            g.setg(r9b);
-        } else {
-            g.setb(r8b);
-            g.seta(r9b);
-        }
-        g.sete(r10b);
-        g.movzx(r8d, r8b);
-        g.movzx(r9d, r9b);
-        g.movzx(r10d, r10b);
-        g.shl(r8d, 3);
-        g.shl(r9d, 2);
-        g.shl(r10d, 1);
-        g.or_(r8d, r9d);
-        g.or_(r8d, r10d);
-        g.mov(r9d, XER());
-        g.shr(r9d, 31);
-        g.or_(r8d, r9d);
-        const u32 sh = 28 - field * 4;
-        if (sh) g.shl(r8d, static_cast<int>(sh));
-        g.mov(r9d, CR());
-        g.and_(r9d, ~(0xFu << sh));
-        g.or_(r9d, r8d);
-        g.mov(CR(), r9d);
+        g.lea(r8d, g.ptr[r9 + 4]);
+        g.lea(r10d, g.ptr[r9 + 8]);
+        if (isSigned) g.cmovl(r8d, r10d);
+        else g.cmovb(r8d, r10d);
+        g.lea(r10d, g.ptr[r9 + 2]);
+        g.cmove(r8d, r10d);
+        g.mov(CRF(field), r8b);
+        liveField = static_cast<int>(field);
+        liveSigned = isSigned;
     }
     void recordEax() {
+        soFirst();
         g.test(eax, eax);
         crFromFlags(0, true);
     }
+    // The CR field whose compare's host flags are still live (-1: none), for the next instruction.
+    int liveField = -1;
+    bool liveSigned = false;
+    int prevLiveField = -1;  // liveField as the instruction being emitted found it
     // XER[CA] = host CF.
     void caFromCf() {
         g.setc(r8b);
@@ -379,6 +498,30 @@ public:
             access(r13);
             g.jmp(done, Xbyak::CodeGenerator::T_NEAR);
             g.L(slow);
+            if (gather) {
+                // The gather pipe (0xCC008000-0xCC008FFF): the bytes go straight into Mmio's buffer
+                // while there is room and the path is on (GatherPipeFast), else the call below.
+                Xbyak::Label call;
+                g.mov(eax, r14d);
+                g.and_(eax, 0xFFFFF000u);
+                g.cmp(eax, 0xCC008000u);
+                g.jne(call, Xbyak::CodeGenerator::T_NEAR);
+                g.mov(rcx, reinterpret_cast<std::size_t>(gather));
+                g.mov(rax, g.qword[rcx + offsetof(GatherPipeFast, cur)]);
+                g.lea(rdx, g.ptr[rax + size]);
+                g.cmp(rdx, g.qword[rcx + offsetof(GatherPipeFast, end)]);
+                g.ja(call, Xbyak::CodeGenerator::T_NEAR);
+                switch (size) {
+                case 8: g.mov(r8, r15); g.bswap(r8); g.mov(g.qword[rax], r8); break;
+                case 4: g.mov(r8d, r15d); g.bswap(r8d); g.mov(g.dword[rax], r8d); break;
+                case 2: g.mov(r8d, r15d); g.rol(r8w, 8); g.mov(g.word[rax], r8w); break;
+                default: g.mov(g.byte[rax], r15b); break;
+                }
+                g.mov(g.qword[rcx + offsetof(GatherPipeFast, cur)], rdx);
+                g.add(g.qword[rcx + offsetof(GatherPipeFast, writes)], size == 8 ? 2 : 1);  // as two 4-byte writes
+                g.jmp(done, Xbyak::CodeGenerator::T_NEAR);
+                g.L(call);
+            }
             g.mov(ARG0, rbx);
             g.mov(ARG1d, r14d);
             g.mov(ARG2, r15);
@@ -401,10 +544,35 @@ public:
             else g.je(notTaken, Xbyak::CodeGenerator::T_NEAR);
         }
         if (!(bo & 16)) {
-            g.bt(CR(), static_cast<int>(31 - bi));
-            if ((bo >> 3) & 1) g.jnc(notTaken, Xbyak::CodeGenerator::T_NEAR);
-            else g.jc(notTaken, Xbyak::CodeGenerator::T_NEAR);
+            g.test(CRF(bi >> 2), 8u >> (bi & 3));
+            if ((bo >> 3) & 1) g.jz(notTaken, Xbyak::CodeGenerator::T_NEAR);
+            else g.jnz(notTaken, Xbyak::CodeGenerator::T_NEAR);
         }
+    }
+    // The condition alone (no CTR decrement) on LT, GT or EQ of the field the previous instruction
+    // compared into: one jump on its host flags. False (nothing emitted) otherwise.
+    bool fusedCond(u32 bo, u32 bi, bool useCtr, Xbyak::Label& notTaken) {
+        if ((bo & 16) || (useCtr && !(bo & 4)) || static_cast<int>(bi >> 2) != prevLiveField || (bi & 3) == 3) return false;
+        const bool want = (bo >> 3) & 1;  // branch when the bit is set
+        const auto T = Xbyak::CodeGenerator::T_NEAR;
+        const u32 bit = bi & 3;
+        if (bit == 2) {  // EQ
+            if (want) g.jne(notTaken, T);
+            else g.je(notTaken, T);
+        } else if (bit == 0 && liveSigned) {  // LT
+            if (want) g.jge(notTaken, T);
+            else g.jl(notTaken, T);
+        } else if (bit == 0) {
+            if (want) g.jae(notTaken, T);
+            else g.jb(notTaken, T);
+        } else if (liveSigned) {  // GT
+            if (want) g.jle(notTaken, T);
+            else g.jg(notTaken, T);
+        } else {
+            if (want) g.jbe(notTaken, T);
+            else g.ja(notTaken, T);
+        }
+        return true;
     }
 
     Xbyak::Address F0(u32 r) { return g.qword[rbx + off.fpr + static_cast<int>(r) * 16]; }
@@ -454,11 +622,10 @@ public:
 
     // CR bit operation: CR[d] = op(CR[a], CR[b]).
     void crLogic(u32 xo, u32 d, u32 a, u32 b) {
-        g.mov(eax, CR());
-        g.mov(ecx, eax);
-        g.shr(ecx, static_cast<int>(31 - a));
-        g.mov(edx, eax);
-        g.shr(edx, static_cast<int>(31 - b));
+        g.movzx(ecx, CRF(a >> 2));
+        g.shr(ecx, static_cast<int>(3 - (a & 3)));
+        g.movzx(edx, CRF(b >> 2));
+        g.shr(edx, static_cast<int>(3 - (b & 3)));
         switch (xo) {
         case 257: g.and_(ecx, edx); break;                // crand
         case 129: g.not_(edx); g.and_(ecx, edx); break;   // crandc
@@ -470,10 +637,11 @@ public:
         default: g.or_(ecx, edx); g.not_(ecx); break;     // crnor
         }
         g.and_(ecx, 1);
-        g.shl(ecx, static_cast<int>(31 - d));
-        g.btr(eax, static_cast<int>(31 - d));
+        g.shl(ecx, static_cast<int>(3 - (d & 3)));
+        g.movzx(eax, CRF(d >> 2));
+        g.and_(eax, ~(8u >> (d & 3)));
         g.or_(eax, ecx);
-        g.mov(CR(), eax);
+        g.mov(CRF(d >> 2), al);
     }
 
     // Interpreter call for one instruction (shared with the generic fallback path).
@@ -508,27 +676,14 @@ public:
     }
     // CR field from a ucomisd (unordered -> 1, as cmpFloat).
     void crFromUcomisd(u32 field) {
-        Xbyak::Label un, lt, eq, done;
-        g.jp(un);
-        g.jb(lt);
-        g.je(eq);
-        g.mov(r8d, 4);
-        g.jmp(done);
-        g.L(lt);
-        g.mov(r8d, 8);
-        g.jmp(done);
-        g.L(eq);
-        g.mov(r8d, 2);
-        g.jmp(done);
-        g.L(un);
-        g.mov(r8d, 1);
-        g.L(done);
-        const u32 sh = 28 - field * 4;
-        if (sh) g.shl(r8d, static_cast<int>(sh));
-        g.mov(r9d, CR());
-        g.and_(r9d, ~(0xFu << sh));
-        g.or_(r9d, r8d);
-        g.mov(CR(), r9d);
+        g.mov(r8d, 4);  // GT, unless
+        g.mov(r9d, 8);
+        g.cmovb(r8d, r9d);  // LT (and unordered: CF ZF PF all set)
+        g.mov(r9d, 2);
+        g.cmove(r8d, r9d);  // EQ
+        g.mov(r9d, 1);
+        g.cmovp(r8d, r9d);  // unordered
+        g.mov(CRF(field), r8b);
     }
 
     bool emitFpMem(u32 w, Xbyak::Label& fail) {
@@ -603,9 +758,96 @@ public:
         if (upd) g.mov(R(a), r14d);
         g.jmp(done, Xbyak::CodeGenerator::T_NEAR);
         g.L(quant);
-        fallbackCall(w, pc, fail);
+        eaD(a, offs);
+        if (isLoad) psqLoadQuant(d, gi, wb != 0, fail);
+        else psqStoreQuant(d, gi, wb != 0, fail);
+        if (upd) g.mov(R(a), r14d);
         g.L(done);
         return true;
+    }
+
+    // Quantized psq_l (GQR load type 4 u8, 5 u16, 6 s8, 7 s16), EA in r14d, as psq_load: per value
+    // size (type bit 0: 16-bit) the integer is loaded, sign-extended for 6 and 7 (bit 1) and scaled
+    // by 2^-scale; ps0 is written before ps1 is read (wb: ps1 = 1.0).
+    void psqLoadQuant(u32 d, u32 gi, bool wb, Xbyak::Label& fail) {
+        Xbyak::Label half, end;
+        g.test(GQR(gi), 0x00010000u);
+        g.jnz(half, Xbyak::CodeGenerator::T_NEAR);
+        for (u32 size : {1u, 2u}) {
+            if (size == 2) g.L(half);
+            for (u32 k = 0; k < (wb ? 1u : 2u); k++) {
+                if (k) g.add(r14d, size);
+                load(size, false, fail);
+                if (k) g.sub(r14d, size);
+                Xbyak::Label noSign;
+                g.test(GQR(gi), 0x00020000u);
+                g.jz(noSign);
+                if (size == 1) g.movsx(eax, al);
+                else g.movsx(eax, ax);
+                g.L(noSign);
+                g.cvtsi2sd(xmm0, eax);
+                g.mov(ecx, GQR(gi));
+                g.shr(ecx, 24);
+                g.and_(ecx, 63);
+                g.mov(rax, reinterpret_cast<std::size_t>(kPsqScales.load));
+                g.mulsd(xmm0, g.qword[rax + rcx * 8]);
+                g.movsd(k ? F1(d) : F0(d), xmm0);
+            }
+            if (wb) {
+                g.mov(rax, 0x3FF0000000000000ull);
+                g.mov(F1(d), rax);
+            }
+            if (size == 1) g.jmp(end, Xbyak::CodeGenerator::T_NEAR);
+        }
+        g.L(end);
+    }
+
+    // Quantized psq_st (GQR store type 4-7), EA in r14d, as psq_store: each value is scaled by
+    // 2^scale, clamped to the type's range (x < lo ? lo : x > hi ? hi : x, so a NaN stays one) and
+    // truncated (cvttsd2si, as the C++ cast); ps0 is stored first, then ps1 unless wb.
+    void psqStoreQuant(u32 d, u32 gi, bool wb, Xbyak::Label& fail) {
+        static constexpr f64 kLo[4] = {0.0, 0.0, -128.0, -32768.0}, kHi[4] = {255.0, 65535.0, 127.0, 32767.0};
+        Xbyak::Label type[4], end;
+        g.mov(eax, GQR(gi));
+        g.and_(eax, 3);
+        g.cmp(eax, 1);
+        g.je(type[1], Xbyak::CodeGenerator::T_NEAR);
+        g.cmp(eax, 2);
+        g.je(type[2], Xbyak::CodeGenerator::T_NEAR);
+        g.cmp(eax, 3);
+        g.je(type[3], Xbyak::CodeGenerator::T_NEAR);
+        for (u32 t = 0; t < 4; t++) {
+            if (t) g.L(type[t]);
+            const u32 size = (t & 1) ? 2 : 1;
+            for (u32 k = 0; k < (wb ? 1u : 2u); k++) {
+                Xbyak::Label keep, conv;
+                g.movsd(xmm0, k ? F1(d) : F0(d));
+                g.mov(ecx, GQR(gi));
+                g.shr(ecx, 8);
+                g.and_(ecx, 63);
+                g.mov(rax, reinterpret_cast<std::size_t>(kPsqScales.store));
+                g.mulsd(xmm0, g.qword[rax + rcx * 8]);
+                g.mov(rax, std::bit_cast<u64>(kLo[t]));
+                g.movq(xmm1, rax);
+                g.ucomisd(xmm1, xmm0);  // lo > x (ordered): lo
+                g.jbe(keep);
+                g.movapd(xmm0, xmm1);
+                g.jmp(conv);
+                g.L(keep);
+                g.mov(rax, std::bit_cast<u64>(kHi[t]));
+                g.movq(xmm1, rax);
+                g.ucomisd(xmm0, xmm1);  // x > hi (ordered): hi
+                g.jbe(conv);
+                g.movapd(xmm0, xmm1);
+                g.L(conv);
+                g.cvttsd2si(r15d, xmm0);
+                if (k) g.add(r14d, size);
+                store(size, fail);
+                if (k) g.sub(r14d, size);
+            }
+            if (t < 3) g.jmp(end, Xbyak::CodeGenerator::T_NEAR);
+        }
+        g.L(end);
     }
 
     // op 59 (single) / op 63 (double) arithmetic.
@@ -628,6 +870,12 @@ public:
         case 21: g.movsd(xmm0, F0(a)); g.addsd(xmm0, F0(b)); return finish();
         case 20: g.movsd(xmm0, F0(a)); g.subsd(xmm0, F0(b)); return finish();
         case 25: g.movsd(xmm0, F0(a)); g.mulsd(xmm0, F0(c)); return finish();
+        case 24:  // fres (single only): 1 / b, rounded to single, into both halves
+            if (!single) return false;
+            g.mov(rax, 0x3FF0000000000000ull);
+            g.movq(xmm0, rax);
+            g.divsd(xmm0, F0(b));
+            return finish();
         case 18: g.movsd(xmm0, F0(a)); g.divsd(xmm0, F0(b)); return finish();
         case 29: case 28: case 31: case 30:
             g.movsd(xmm0, F0(a));
@@ -754,6 +1002,11 @@ public:
             g.mov(F1(d), rcx);
             return true;
         case 72: g.movupd(xmm0, FP(b)); g.movupd(FP(d), xmm0); return true;  // ps_mr
+        case 0: case 32: case 64: case 96:  // ps_cmpu0, ps_cmpo0, ps_cmpu1, ps_cmpo1
+            g.movsd(xmm0, xo >= 64 ? F1(a) : F0(a));
+            g.ucomisd(xmm0, xo >= 64 ? F1(b) : F0(b));
+            crFromUcomisd(d >> 2);
+            return true;
         case 40: case 264: case 136:  // ps_neg, ps_abs, ps_nabs
             g.movupd(xmm0, FP(b));
             signMask(xmm1);
@@ -769,6 +1022,8 @@ public:
     // Emits instruction w at pc natively. Returns false (emitting nothing) when unsupported.
     // `ends` is set for native control flow (which writes c.pc itself).
     bool emit(u32 w, u32 pc, Xbyak::Label& fail, bool& ends) {
+        prevLiveField = liveField;  // only this instruction may use the flags of the one before
+        liveField = -1;
         const u32 op = w >> 26;
         const u32 d = (w >> 21) & 31, a = (w >> 16) & 31, b = (w >> 11) & 31;
         const u32 rc5 = (w >> 6) & 31, me = (w >> 1) & 31;
@@ -805,11 +1060,13 @@ public:
             g.mov(R(d), eax);
             return true;
         case 11:  // cmpi
+            soFirst();
             g.mov(eax, R(a));
             g.cmp(eax, simm);
             crFromFlags(d >> 2, true);
             return true;
         case 10:  // cmpli
+            soFirst();
             g.mov(eax, R(a));
             g.cmp(eax, imm);
             crFromFlags(d >> 2, false);
@@ -859,6 +1116,21 @@ public:
             if (op & 1) g.mov(R(a), r14d);
             return true;
         }
+        case 17:  // sc: the system call exception as Interpreter::exception takes it, then on to its handler
+            // (DCFlushRange and friends end with one, hundreds of times a frame). Before, the
+            // interpreter took it and the dispatcher went on to the handler; with the time still to
+            // run (rbp) unchanged, the dispatcher had nothing else to do there, so a linked jump is
+            // the same.
+            g.mov(eax, g.dword[rbx + off.msr]);
+            g.mov(ecx, eax);
+            g.and_(ecx, 0x87C0FFFFu);
+            g.mov(g.dword[rbx + off.srr1], ecx);
+            g.and_(eax, ~(CpuContext::MSR_EE | 0x4000u | 0x2000u | 0x0800u | 0x0100u | 0x0030u | 0x0004u));
+            g.mov(g.dword[rbx + off.msr], eax);
+            g.mov(g.dword[rbx + off.srr0], pc + 4);
+            exitStatic(0x80000C00u, pc);
+            ends = true;
+            return true;
         case 18: {  // b
             s32 li = static_cast<s32>(w & 0x03FFFFFC);
             if (li & 0x02000000) li -= 0x04000000;
@@ -878,7 +1150,7 @@ public:
             if (bd & 0x8000) bd -= 0x10000;
             const u32 target = (w & 2) ? static_cast<u32>(bd) : pc + static_cast<u32>(bd);
             Xbyak::Label notTaken;
-            branchCond(d, a, true, notTaken);
+            if (!fusedCond(d, a, true, notTaken)) branchCond(d, a, true, notTaken);
             if (w & 1) g.mov(LR(), pc + 4);
             exitStatic(target, pc);
             g.L(notTaken);
@@ -910,10 +1182,11 @@ public:
             }
             if (xo != 16 && xo != 528) return false;
             Xbyak::Label notTaken;
+            const bool fused = fusedCond(d, a, xo == 16, notTaken);  // before the and below changes the flags
             g.mov(r8d, xo == 16 ? LR() : CTR());  // target read before LR/CTR change
             g.and_(r8d, ~3u);
             g.mov(r15d, r8d);
-            branchCond(d, a, xo == 16, notTaken);
+            if (!fused) branchCond(d, a, xo == 16, notTaken);
             if (w & 1) g.mov(LR(), pc + 4);
             g.mov(PC(), r15d);
             if (xo == 16 && !(w & 1)) returnGuest(pc);             // blr
@@ -1009,6 +1282,7 @@ public:
             g.L(slow);
             fallbackCall(w, pc, fail);
             g.L(done);
+            liveField = -1;  // the fallback leaves other flags
             return true;
         }
         default: break;
@@ -1085,12 +1359,60 @@ public:
             if (rc) recordEax();
             return true;
         }
+        case 792: {  // sraw: by rB & 63; 32 and more fill with the sign
+            Xbyak::Label small, out;
+            g.mov(eax, R(s));
+            g.mov(ecx, R(b));
+            g.and_(ecx, 63);
+            g.cmp(ecx, 31);
+            g.jbe(small);
+            g.sar(eax, 31);
+            g.bt(eax, 0);  // CA = negative
+            caFromCf();
+            g.jmp(out);
+            g.L(small);
+            // CA = negative && any 1 bits shifted out
+            g.mov(edx, 1);
+            g.shl(edx, cl);
+            g.sub(edx, 1);
+            g.and_(edx, eax);
+            g.setnz(r10b);
+            g.test(eax, eax);
+            g.sets(r11b);
+            g.and_(r10b, r11b);
+            g.sar(eax, cl);
+            g.bt(r10d, 0);
+            caFromCf();
+            g.L(out);
+            g.mov(R(a), eax);
+            if (rc) recordEax();
+            return true;
+        }
         case 0: case 32:  // cmp, cmpl
+            soFirst();
             g.mov(eax, R(a));
             g.cmp(eax, R(b));
             crFromFlags(d >> 2, xo == 0);
             return true;
-        case 19: g.mov(eax, CR()); g.mov(R(d), eax); return true;  // mfcr
+        case 19: {  // mfcr: the fields' low nibbles packed, field 0 on top
+            g.mov(rax, g.qword[rbx + off.cr]);
+            g.bswap(rax);  // field 0 in the top byte
+            g.mov(rcx, rax);
+            g.shr(rcx, 4);
+            g.or_(rax, rcx);  // each even byte: its field and the next one's above it
+            g.mov(rcx, 0x00FF00FF00FF00FFull);
+            g.and_(rax, rcx);
+            g.mov(rcx, rax);
+            g.shr(rcx, 8);
+            g.or_(rax, rcx);
+            g.mov(rcx, 0x0000FFFF0000FFFFull);
+            g.and_(rax, rcx);
+            g.mov(rcx, rax);
+            g.shr(rcx, 16);
+            g.or_(eax, ecx);
+            g.mov(R(d), eax);
+            return true;
+        }
         case 83: g.mov(eax, g.dword[rbx + off.msr]); g.mov(R(d), eax); return true;  // mfmsr
         case 146:  // mtmsr: leaves the block so the next block's FP check sees the new value
             g.mov(eax, R(s));
@@ -1100,19 +1422,17 @@ public:
             return true;
         case 144: {  // mtcrf
             const u32 crm = (w >> 12) & 0xFF;
-            u32 m = 0;
-            for (u32 i = 0; i < 8; i++) {
-                if (crm & (0x80u >> i)) m |= 0xF0000000u >> (i * 4);
-            }
             g.mov(eax, R(s));
-            g.and_(eax, m);
-            g.mov(ecx, CR());
-            g.and_(ecx, ~m);
-            g.or_(eax, ecx);
-            g.mov(CR(), eax);
+            for (u32 i = 0; i < 8; i++) {
+                if (!(crm & (0x80u >> i))) continue;
+                g.mov(ecx, eax);
+                if (i < 7) g.shr(ecx, static_cast<int>(28 - i * 4));
+                g.and_(ecx, 0xF);
+                g.mov(CRF(i), cl);
+            }
             return true;
         }
-        case 86: case 54: case 278: case 246: case 470: case 854:  // dcbf, dcbst, dcbt, dcbtst, dcbi, eieio
+        case 86: case 54: case 278: case 246: case 470: case 854: case 598:  // dcbf, dcbst, dcbt, dcbtst, dcbi, eieio, sync
             return true;
         case 339: case 467: {  // mfspr/mtspr
             const u32 spr = ((w >> 16) & 31) | (((w >> 11) & 31) << 5);
@@ -1171,7 +1491,10 @@ public:
 }  // namespace
 
 // ------------------------------------------------------------------ Jit
-Jit::Jit(CpuContext& ctx, Interpreter& interp) : c(ctx), mInterp(interp), mEmit(std::make_unique<JitEmitter>()), mDirect(kDirectSize / 4, nullptr) { emitThunks(); }
+Jit::Jit(CpuContext& ctx, Interpreter& interp) : c(ctx), mInterp(interp), mEmit(std::make_unique<JitEmitter>()), mDirect(kDirectSize / 4, nullptr) {
+    if (const char* e = std::getenv("G2C_JIT_INLINE"); e && e[0] >= '0' && e[0] <= '2') mInline = e[0] - '0';
+    emitThunks();
+}
 
 Jit::~Jit() = default;
 
@@ -1266,6 +1589,7 @@ void Jit::unlink(Block& blk) {
 }
 
 void Jit::invalidateAll() {
+    mGeneration++;
     for (auto& blk : mBlocks) unlink(*blk);
     std::fill(mDirect.begin(), mDirect.end(), nullptr);
     mOther.clear();
@@ -1273,8 +1597,12 @@ void Jit::invalidateAll() {
 }
 
 void Jit::invalidateRange(u32 addr, u32 len) {
+    mGeneration++;
     for (auto& blk : mBlocks) {
-        if (blk && blk->start < addr + len && addr < blk->end) {
+        bool hit = blk && blk->start < addr + len && addr < blk->end;
+        if (blk && !hit)
+            for (const auto& [s, e] : blk->inlined) hit = hit || (s < addr + len && addr < e);
+        if (hit) {
             unlink(*blk);
             const u32 s = blk->start;
             if (s - kDirectBase < kDirectSize) mDirect[(s - kDirectBase) / 4] = nullptr;
@@ -1297,7 +1625,7 @@ void Jit::linkNewBlock(Block& blk) {
         mPendingLinks.erase(waiting);
     }
     for (const ExitSite& e : mNewExits) {
-        if (mInterp.isHooked(e.target)) continue;
+        if (!mInterp.hooksInJit() && mInterp.isHooked(e.target)) continue;
         if (Block* t = existing(e.target)) link(e.site, *t);
         else mPendingLinks[e.target].push_back(e.site);
     }
@@ -1329,21 +1657,38 @@ Jit::Block* Jit::lookup(u32 pc) {
     return blk;
 }
 
-Jit::Block* Jit::compileWords(u32 pc, const u32* words, u32 count) { return compile(pc, words, count); }
+Jit::Block* Jit::compileWords(u32 pc, const u32* words, u32 count) {
+    const int inl = mInline;
+    mInline = 0;  // the self-test compares single instructions: a call stays a call
+    Block* b = compile(pc, words, count);
+    mInline = inl;
+    return b;
+}
+
+u32 Jit::guestAt(const void* p) const {
+    const u8* a = static_cast<const u8*>(p);
+    const u8* top = mEmit->getCode();
+    if (a < top || a >= top + mEmit->getSize()) return 0;
+    auto it = std::upper_bound(mCodeMap.begin(), mCodeMap.end(), a, [](const u8* x, const std::pair<const u8*, u32>& e) { return x < e.first; });
+    return it == mCodeMap.begin() ? 1 : std::prev(it)->second;
+}
 
 Jit::Block* Jit::compile(u32 pc, const u32* words, u32 count) {
     JitEmitter& g = *mEmit;
-    if (g.getSize() + 64 * 1024 > JitEmitter::kCodeSize) {
+    if (g.getSize() + 256 * 1024 > JitEmitter::codeSize()) {  // (room for the biggest block, inlined calls included)
         // Out of code space: start over (no block is running while we compile).
+        std::fprintf(stderr, "[jit] code space full after %llu blocks: compiling again\n", static_cast<unsigned long long>(blocksCompiled));
         invalidateAll();
+        mEntered.clear();
         mBlocks.clear();
         mPendingLinks.clear();
+        mCodeMap.clear();
         emitThunks();
     }
     Offsets off{};
     auto base = reinterpret_cast<const u8*>(&c);
     off.gpr = reinterpret_cast<const u8*>(&c.gpr[0]) - base;
-    off.cr = reinterpret_cast<const u8*>(&c.cr) - base;
+    off.cr = reinterpret_cast<const u8*>(&c.crf[0]) - base;
     off.lr = reinterpret_cast<const u8*>(&c.lr) - base;
     off.ctr = reinterpret_cast<const u8*>(&c.ctr) - base;
     off.xer = reinterpret_cast<const u8*>(&c.xer) - base;
@@ -1370,6 +1715,7 @@ Jit::Block* Jit::compile(u32 pc, const u32* words, u32 count) {
     // Entry for linked jumps: stop when the dispatcher has work to do, or FP is unavailable.
     g.align(16);
     blk->linkEntry = g.getCurr();
+    mCodeMap.emplace_back(g.getCurr(), pc);
     g.test(rbp, rbp);
     g.jle(mExit0);
     if (blk->usesFp) {
@@ -1383,40 +1729,148 @@ Jit::Block* Jit::compile(u32 pc, const u32* words, u32 count) {
     bb.blockStart = pc;
     bb.exit0 = mExit0;
     bb.directTable = mDirect.data();
+    bb.gather = c.gatherFast;
     bb.exits = &sites;
-    std::vector<std::unique_ptr<Xbyak::Label>> fails;
+    // Failure stubs: an instruction did not complete; resume the interpreter at it (`before`:
+    // instructions of its segment before it, not yet counted).
+    struct Fail {
+        std::unique_ptr<Xbyak::Label> label;
+        u32 pc, before;
+    };
+    std::vector<Fail> fails;
+    const bool hooked = mInterp.hooksInJit() && mInterp.isHooked(pc);
+    if (hooked) bb.hookPrologue(pc);
+    // A call to a tiny leaf function (straight-line code ending in blr) is compiled in place: its
+    // body, then the code after the call as the block that would start there. The block is cut into
+    // segments (caller, callee, continuation, ...), each counted from its own start, and where the
+    // separate blocks would have checked on entry (the callee's and the continuation's linkEntry:
+    // the budget, FP), the same checks leave for the dispatcher at the same instruction, so timing
+    // and interrupts are exactly as before. Saved: the host call and return, the return-address
+    // push and the jumps between the blocks.
+    // Words of the block that would start at `a`, as lookup() gathers them.
+    auto gather = [this](u32 a, std::vector<u32>& out) {
+        out.clear();
+        for (; out.size() < kMaxBlock; a += 4) {
+            if ((a & 3) || !c.mem.isMapped(a, 4) || WiiMemory::isMmio(a) || (!out.empty() && mInterp.isHooked(a))) break;
+            out.push_back(c.mem.read32(a));
+            if (isTerminator(out.back())) break;
+        }
+    };
+    // A leaf it can take: up to 16 words, no hooks, every word before the blr a plain instruction
+    // that neither ends a block nor sets LR.
+    auto leaf = [this, &gather](u32 target, std::vector<u32>& body) {
+        if (mInterp.isHooked(target)) return false;
+        gather(target, body);
+        if (body.empty() || body.size() > 16 || body.back() != 0x4E800020u) return false;
+        for (std::size_t k = 0; k + 1 < body.size(); k++) {
+            const u32 w = body[k];
+            if (isTerminator(w) || (w >> 26) == 19) return false;
+            if ((w >> 26) == 31 && ((w >> 1) & 0x3FF) == 467 && (((w >> 16) & 31) | (((w >> 11) & 31) << 5)) == 8) return false;  // mtlr
+        }
+        return true;
+    };
+    std::vector<u32> seg(words, words + count), callee, cont;
+    u32 segStart = pc, inlines = 0;
     bool ended = false;
-    for (u32 i = 0; i < count && !ended; i++) {
-        const u32 w = words[i];
-        const u32 ipc = pc + i * 4;
-        fails.push_back(std::make_unique<Xbyak::Label>());
-        Xbyak::Label& fail = *fails.back();
+    // The check a block makes on entry, here: leave for the dispatcher at `at` (c.pc), as its
+    // linkEntry would.
+    auto entryCheck = [&](u32 at, const std::vector<u32>& ws) {
+        // The sub before it and its test overwrite the host flags: the next instruction must not
+        // branch on a compare's flags from before (an inlined callee's last word may be one).
+        bb.liveField = -1;
+        Xbyak::Label& out = bb.label();
+        g.test(rbp, rbp);
+        g.jle(out, Xbyak::CodeGenerator::T_NEAR);
+        bool fp = false;
+        for (const u32 w : ws) fp = fp || isFpWord(w);
+        if (fp) {
+            g.test(g.dword[rbx + off.msr], 0x2000);
+            g.jz(out, Xbyak::CodeGenerator::T_NEAR);
+        }
+        bb.cold.push_back([this, &g, &bb, &out, at] {
+            g.L(out);
+            g.mov(bb.PC(), at);
+            g.jmp(mExit0, Xbyak::CodeGenerator::T_NEAR);
+        });
+    };
+    auto emitOne = [&](u32 w, u32 ipc, u32 before) {
+        fails.push_back({std::make_unique<Xbyak::Label>(), ipc, before});
+        Xbyak::Label& fail = *fails.back().label;
         bool ends = false;
         if (bb.emit(w, ipc, fail, ends)) {
             nativeInsns++;
-            if (ends) ended = true;
-        } else {
-            fallbackInsns++;
-            bb.fallbackCall(w, ipc, fail);
-            if (isTerminator(w)) ended = true;  // the interpreter already set c.pc
+            return ends;
         }
-        if (ended) {
-            blk->count = i + 1;
-            blk->end = ipc + 4;
+        fallbackInsns++;
+        bb.fallbackCall(w, ipc, fail);
+        return isTerminator(w);  // the interpreter already set c.pc
+    };
+    u32 segCount = 0;
+    for (u32 i = 0; i < seg.size() && !ended; i++) {
+        const u32 w = seg[i];
+        const u32 ipc = segStart + i * 4;
+        if (mInline && inlines < (mInline == 1 ? 4u : 1u) && (w >> 26) == 18 && (w & 1) && !(hooked && ipc == pc)) {  // bl (not a hooked block's first)
+            s32 li = static_cast<s32>(w & 0x03FFFFFC);
+            if (li & 0x02000000) li -= 0x04000000;
+            const u32 target = (w & 2) ? static_cast<u32>(li) : ipc + static_cast<u32>(li);
+            if (target != ipc + 4 && !mInterp.isHooked(ipc + 4) && leaf(target, callee) && (gather(ipc + 4, cont), !cont.empty())) {
+                inlines++;
+                g.mov(bb.LR(), ipc + 4);
+                g.sub(rbp, static_cast<int>(i + 1));  // the caller's segment, the bl included
+                entryCheck(target, callee);
+                mCodeMap.emplace_back(g.getCurr(), target);
+                bb.blockStart = target;
+                for (u32 k = 0; k + 1 < callee.size(); k++) emitOne(callee[k], target + k * 4, k);
+                blk->inlined.push_back({target, target + static_cast<u32>(callee.size()) * 4});
+                if (mInline == 2) {  // on to the continuation's own block, as the callee's blr would
+                    bb.countTo(target + static_cast<u32>(callee.size() - 1) * 4);
+                    g.mov(bb.PC(), ipc + 4);
+                    bb.jumpStatic(ipc + 4);
+                    bb.exited = true;
+                    ended = true;
+                    segStart = pc, segCount = i + 1;
+                    break;
+                }
+                g.sub(rbp, static_cast<int>(callee.size()));  // the callee, its blr included
+                entryCheck(ipc + 4, cont);
+                mCodeMap.emplace_back(g.getCurr(), ipc + 4);
+                segStart = ipc + 4;
+                bb.blockStart = segStart;
+                seg = cont;
+                i = ~0u;  // the loop's i++ makes it 0
+                continue;
+            }
+        }
+        if (emitOne(w, ipc, i)) {
+            ended = true;
+            segCount = i + 1;
         }
     }
     if (!ended) {
-        bb.exitStatic(pc + blk->count * 4, pc + (blk->count - 1) * 4);
+        segCount = static_cast<u32>(seg.size());
+        bb.exitStatic(segStart + segCount * 4, segStart + (segCount - 1) * 4);
     } else if (!bb.exited) {
-        g.sub(rbp, static_cast<int>(blk->count));
+        g.sub(rbp, static_cast<int>(segCount));
         g.jmp(mExit0, Xbyak::CodeGenerator::T_NEAR);
     }
+    if (inlines) {
+        blk->inlined.push_back({pc, blk->end});  // (the caller's own words, already [start, end))
+        blk->end = segStart + segCount * 4;      // and the last segment's
+        blk->inlined.push_back({segStart, blk->end});
+    } else {
+        blk->count = segCount;
+        blk->end = pc + segCount * 4;
+    }
     for (auto& slow : bb.cold) slow();
-    // Failure stubs: instruction i did not complete; resume the interpreter at it.
-    for (u32 i = 0; i < fails.size(); i++) {
-        g.L(*fails[i]);
-        g.mov(bb.PC(), pc + i * 4);
-        if (i) g.sub(rbp, static_cast<int>(i));
+    for (std::size_t k = 0; k < fails.size(); k++) {
+        g.L(*fails[k].label);
+        if (k == 0 && hooked) {  // the hook has declined: the interpreter runs the function without it
+            g.mov(ARG0, reinterpret_cast<std::size_t>(&mInterp));
+            g.mov(ARG1d, pc);
+            bb.callAbs(reinterpret_cast<const void*>(&jitHookDeclined));
+        }
+        g.mov(bb.PC(), fails[k].pc);
+        if (fails[k].before) g.sub(rbp, static_cast<int>(fails[k].before));
         g.jmp(mExit1, Xbyak::CodeGenerator::T_NEAR);
     }
     mNewExits.clear();

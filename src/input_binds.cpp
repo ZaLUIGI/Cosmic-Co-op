@@ -30,17 +30,21 @@ const Default kDefaults[InputBinds::Count] = {
     {"home", "Home (HOME)", "Wii Remote HOME.", SDL_SCANCODE_H, SDL_GAMEPAD_BUTTON_GUIDE},
     {"one", "Button 1", "Wii Remote 1. In the pause menu it can switch Mario and Luigi (Gameplay options).", SDL_SCANCODE_1, InputBinds::kNoPad},
     {"two", "Button 2", "Wii Remote 2. Playing as Yoshi, it switches B between his tongue and Star Bits.", SDL_SCANCODE_2, InputBinds::kNoPad},
-    {"dpad_up", "Camera up (D-Pad)", "First-person view where the game allows it (Wii Remote D-Pad up).", SDL_SCANCODE_UP, SDL_GAMEPAD_BUTTON_DPAD_UP},
-    {"dpad_down", "Camera down (D-Pad)", "Wii Remote D-Pad down. Playing as Yoshi, it switches B between his tongue and Star Bits.", SDL_SCANCODE_DOWN, SDL_GAMEPAD_BUTTON_DPAD_DOWN},
+    {"dpad_up", "Camera up (D-Pad)", "Tilts the free camera up. With the free camera off: first-person view where the game allows it (Wii Remote D-Pad up).", SDL_SCANCODE_UP, SDL_GAMEPAD_BUTTON_DPAD_UP},
+    {"dpad_down", "Camera down (D-Pad)", "Tilts the free camera down (Wii Remote D-Pad down).", SDL_SCANCODE_DOWN, SDL_GAMEPAD_BUTTON_DPAD_DOWN},
     {"dpad_left", "Turn camera left (D-Pad)", "Turns the camera left where the game allows it (Wii Remote D-Pad left).", SDL_SCANCODE_LEFT,
      SDL_GAMEPAD_BUTTON_DPAD_LEFT},
     {"dpad_right", "Turn camera right (D-Pad)", "Turns the camera right where the game allows it (Wii Remote D-Pad right).", SDL_SCANCODE_RIGHT,
      SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+    {"center_pointer", "Center pointer", "Puts the pointer back in the middle of the picture: the gamepad's, or the mouse arrow when the mouse is the pointer.",
+     SDL_SCANCODE_R, SDL_GAMEPAD_BUTTON_RIGHT_STICK},
     {"fast_forward", "Fast-forward (hold)", "While held, the game runs as fast as your PC allows.", SDL_SCANCODE_GRAVE, InputBinds::kNoPad},
     {"fullscreen", "Switch display mode", "Cycles window, borderless and full screen.", SDL_SCANCODE_F11, InputBinds::kNoPad},
     {"debug_overlay", "Developer panel", "Shows or hides the developer panel (performance and debugging).", SDL_SCANCODE_F1, InputBinds::kNoPad},
     {"player_list", "Co-op player list (hold)", "Online co-op: while held, everyone in the session, where they are, and a warp to them.", SDL_SCANCODE_TAB,
      InputBinds::kNoPad},
+    {"chat", "Co-op chat", "Online co-op: opens the chat box (Enter sends, Esc closes). The keyboard goes to the box, not the game. In a session this key wins over Pause (+) if both are Enter; Esc still pauses.",
+     SDL_SCANCODE_RETURN, InputBinds::kNoPad},
 };
 
 }  // namespace
@@ -55,6 +59,14 @@ void InputBinds::reset() {
 void InputBinds::moveFastForwardOffTab() {
     if (key[FastForward] == SDL_SCANCODE_TAB) key[FastForward] = SDL_SCANCODE_GRAVE;
     if (key[PlayerList] == SDL_SCANCODE_GRAVE || key[PlayerList] == SDL_SCANCODE_UNKNOWN) key[PlayerList] = SDL_SCANCODE_TAB;
+}
+
+void InputBinds::dropClashes(int action) {
+    for (int i = 0; i < Count; i++) {
+        if (i == action) continue;
+        if (key[i] == key[action]) key[action] = SDL_SCANCODE_UNKNOWN;
+        if (pad[i] == pad[action]) pad[action] = kNoPad;
+    }
 }
 
 void InputBinds::setKey(int action, int scancode) {

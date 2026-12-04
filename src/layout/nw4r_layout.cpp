@@ -822,6 +822,8 @@ float Renderer::textWidth(const Layout& l, const Resources& res, const Pane& p, 
         }
         const Font* use = f;
         int g = f->glyph(ch);
+        if (g < 0 && res.fallback)
+            if (const Font* x = res.fallback(ch)) use = x, g = x->glyph(ch);
         if (g < 0 && fb) use = fb, g = fb->glyph(ch);
         const float sx = p.fontW / std::max(1, use->width);
         w += use->widthOf(g).chr * sx + p.charSpace;
@@ -860,6 +862,8 @@ void Renderer::drawText(const Layout& l, const Resources& res, const View& v, co
         for (char16_t ch : lines[li]) {
             const Font* use = f;
             int g = f->glyph(ch);
+            if (g < 0 && res.fallback)
+                if (const Font* x = res.fallback(ch)) use = x, g = x->glyph(ch);
             if (g < 0 && fb && fb != f) use = fb, g = fb->glyph(ch);
             const float gsx = p.fontW / std::max(1, use->width), gsy = p.fontH / std::max(1, use->height);
             const Font::Width wd = use->widthOf(g);

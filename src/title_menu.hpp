@@ -41,6 +41,7 @@ struct MenuInput {
 class TitleMenu {
 public:
     std::function<int(int)> hostQol;  // joined: the host's choice for an option, else -1; those show "(host)" and can't be changed
+    std::function<bool()> inSession;  // hosting or joined: the solo-only power-up switcher has no Gameplay row
     static constexpr int kItems = 5;  // Play Solo, Host Co-op, Join Co-op, Settings, Exit
 
     // Loads the game layouts the menu uses. False: the ImGui fallback is used.
@@ -149,6 +150,7 @@ private:
     std::vector<WarpEntry> mWarps;     // every galaxy on the disc, read when the page first opens
     int mWarpSel = 0, mWarpTop = 0, mWarpPick = 1;  // selected row, first visible row, mission
     int mGameplaySel = 0, mGameplayTop = 0;         // Settings > Gameplay: selected row, first visible row
+    std::vector<int> gameplayRows() const;           // Settings > Gameplay: the options with a row now, in order (Back follows them)
     int mCharacterSel = 0, mCharacterTop = 0;       // the character list: selected row, first visible row
     int mPickedCharacter = 0;                       // the character picked
     int mCoopTab = 0;                               // after MenuAction::OnlineCoop: 0 host, 1 join

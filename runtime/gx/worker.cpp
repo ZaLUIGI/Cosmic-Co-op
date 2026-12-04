@@ -100,6 +100,7 @@ void GxWorker::submit() {
 void GxWorker::drain() {
     submit();
     prof::Scope ps(prof::GxWait);
+    prof::Scope pw(prof::WaitSync);
     std::unique_lock<std::mutex> l(mLock);
     mDone.wait(l, [this] { return mQueue.empty() && !mBusy; });
 }
@@ -130,6 +131,7 @@ void GxWorker::bpWritten(const GxState& st, u32 reg) {
     if (reg == 0x52 && isXfbCopy(st.bp[0x52])) {
         submit();
         prof::Scope ps(prof::GxWait);
+        prof::Scope pf(prof::WaitFrames);
         std::unique_lock<std::mutex> l(mLock);
         mFramesQueued++;
         mDone.wait(l, [this] { return mFramesQueued < kMaxFramesQueued; });

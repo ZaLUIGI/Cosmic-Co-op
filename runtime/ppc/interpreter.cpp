@@ -44,7 +44,9 @@ bool isFpWord(u32 w) {
     return false;
 }
 
-Interpreter::Interpreter(CpuContext& ctx) : c(ctx), mHookFlag((kCodeEnd - kCodeBase) / 4, 0) {}
+Interpreter::Interpreter(CpuContext& ctx) : c(ctx), mHookFlag((kCodeEnd - kCodeBase) / 4, 0) {
+    if (const char* e = std::getenv("G2C_JIT_HOOKS"); e && std::string(e) == "0") mHooksInJit = false;
+}
 
 Interpreter::~Interpreter() = default;
 
@@ -86,6 +88,44 @@ bool Interpreter::execForJit(u32 w, u32 pc) {
     return true;
 }
 
+u32 Interpreter::hookForJit(u32 pc) {
+    auto it = mHookMap.find(pc);
+    if (it == mHookMap.end()) return 0;  // cleared since the block was made
+    // On the way to a hook the dispatcher brought time up to date and took an interrupt that had
+    // become due (one raised by compiled code's MMIO access, say): so does this, and the hook runs
+    // when the interrupted code comes back here.
+    const u64 before = mAccounted;
+    mAccounted = c.insns;
+    advanceTime(before);
+    if (c.pc != pc || mHalted) return 2;
+    if (mStatsOn) it->second.calls++;
+    const u64 gen = mJit->generation();
+    const bool replaced = it->second.fn(c);
+    mAccounted = c.insns;  // time a hook skips it accounts itself (the idle skip)
+    // An interrupt the hook raised or let through is due as soon as the dispatcher would take it.
+    const u64 tick = c.insns / kTbDivider;
+    const u64 until = (mExtIrq || c.dec < 0) ? (tick + 1) * kTbDivider : (tick + static_cast<u64>(c.dec) + 1) * kTbDivider;
+    c.linkUntil = std::min(c.linkUntil, until);
+    if (replaced) {
+        if (c.pc == pc) c.pc = c.lr;  // native replacement returned like blr
+        c.insns++;
+        return mHalted || mJit->generation() != gen ? 2 : 1;  // changed code: not back into it
+    }
+    // Declined: the block runs the function's code, unless the dispatcher has work right after its
+    // first instruction (an interrupt due there, the end of the run) or compiled code or hooks
+    // changed. Then that instruction runs here, as step() runs it after a declined hook, and the
+    // dispatcher goes on from the next.
+    if (!mHalted && mJit->generation() == gen && c.insns + 1 < c.linkUntil) return 0;
+    if (!mHalted && c.mem.isMapped(pc, 4) && execForJit(c.mem.read32(pc), pc)) {
+        c.insns++;
+        if (mStatsOn) mStats.steps++;
+        return 2;
+    }
+    hookDeclined(pc);  // halted, or the instruction did not complete: step() reports it, hook skipped
+    c.pc = pc;
+    return 2;
+}
+
 void Interpreter::advanceTime(u64 before) {
     const u64 ticks = c.insns / kTbDivider - before / kTbDivider;
     if (ticks) {
@@ -101,7 +141,7 @@ void Interpreter::setHook(u32 addr, HookFn fn) {
     if (!inCode(addr)) {
         return;
     }
-    mHookMap[addr] = std::move(fn);
+    mHookMap[addr].fn = std::move(fn);
     mHookFlag[(addr - kCodeBase) / 4] = 1;
     if (mJit) mJit->invalidateAll();
 }
@@ -145,7 +185,7 @@ Interpreter::Stop Interpreter::run(u64 maxInsns, u32 stopPc) {
         if (c.pc == stopPc) {
             return Stop::StopPc;
         }
-        if (mJit && !isHooked(c.pc)) {
+        if (mJit && c.pc != mHookDeclinedAt && (mHooksInJit || !isHooked(c.pc))) {
             Jit::Block* blk = mJit->lookup(c.pc);
             if (blk && (!blk->usesFp || (c.msr & 0x2000u))) {
                 mAccounted = c.insns;
@@ -155,7 +195,12 @@ Interpreter::Stop Interpreter::run(u64 maxInsns, u32 stopPc) {
                 u64 until = (mExtIrq || c.dec < 0) ? (tick + 1) * kTbDivider : (tick + static_cast<u64>(c.dec) + 1) * kTbDivider;
                 static const bool noLink = std::getenv("G2C_JIT_NOLINK") != nullptr;
                 c.linkUntil = noLink || stopPc != 0xFFFFFFFF ? 0 : std::min(until, end);
+                if (mStatsOn) mJit->noteEntry(blk);
                 const u32 r = mJit->enter(blk);
+                if (mStatsOn) {
+                    const ExitWhy why = r ? ExitInterp : c.insns >= c.linkUntil ? ExitTime : isHooked(c.pc) ? ExitHook : ExitOther;
+                    mStats.exits[why]++;
+                }
                 advanceTime(mAccounted);
                 if (r == 0) {
                     continue;
@@ -194,9 +239,12 @@ Interpreter::Stop Interpreter::run(u64 maxInsns, u32 stopPc) {
 
 bool Interpreter::step() {
     const u32 pc = c.pc;
-    if (inCode(pc) && mHookFlag[(pc - kCodeBase) / 4]) {
+    if (pc == mHookDeclinedAt) {
+        mHookDeclinedAt = kNoAddress;  // hookForJit has run it for this call
+    } else if (inCode(pc) && mHookFlag[(pc - kCodeBase) / 4]) {
         auto it = mHookMap.find(pc);
-        if (it != mHookMap.end() && it->second(c)) {
+        if (it != mHookMap.end() && mStatsOn) it->second.calls++;
+        if (it != mHookMap.end() && it->second.fn(c)) {
             if (c.pc == pc) {
                 c.pc = c.lr;  // native replacement returned like blr
             }                 // else: the hook redirected (tail call into guest code)
@@ -212,6 +260,7 @@ bool Interpreter::step() {
     }
     const u32 w = c.mem.read32(pc);
     c.pc = pc + 4;
+    if (mStatsOn) mStats.steps++;
     if (!exec(w)) {
         mBadPc = pc;
         mBadWord = w;
@@ -304,7 +353,7 @@ bool Interpreter::exec(u32 w) {
             }
             return true;
         }
-        case 0: c.setCrField(d >> 2, (c.cr >> (28 - (a >> 2) * 4)) & 0xF); return true;  // mcrf
+        case 0: c.setCrField(d >> 2, c.crField(a >> 2)); return true;  // mcrf
         case 257: c.setCrBit(d, c.crBit(a) & c.crBit(b)); return true;
         case 129: c.setCrBit(d, c.crBit(a) & !c.crBit(b)); return true;
         case 289: c.setCrBit(d, !(c.crBit(a) ^ c.crBit(b))); return true;
@@ -450,8 +499,8 @@ bool Interpreter::exec(u32 w) {
         case 824: R[a] = sraw(c, R[s], b); rec(R[a]); return true;
         case 0: c.cmpSigned(d >> 2, static_cast<s32>(R[a]), static_cast<s32>(R[b])); return true;
         case 32: c.cmpUnsigned(d >> 2, R[a], R[b]); return true;
-        case 19: R[d] = c.cr; return true;
-        case 144: { const u32 m = crmMask((w >> 12) & 0xFF); c.cr = (c.cr & ~m) | (R[s] & m); return true; }
+        case 19: R[d] = c.crValue(); return true;
+        case 144: { const u32 m = crmMask((w >> 12) & 0xFF); c.setCrValue((c.crValue() & ~m) | (R[s] & m)); return true; }
         case 83: R[d] = c.msr; return true;
         case 146: c.msr = R[s]; return true;
         case 595: R[d] = c.sr[a & 15]; return true;           // mfsr

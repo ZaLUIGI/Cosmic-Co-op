@@ -57,6 +57,15 @@ inline u64 bswap64(u64 v) {
 #endif
 }
 
+// The JIT's gather-pipe path: a store to 0xCC008000 appends its bytes (big-endian) at `cur` while
+// they fit before `end` (null while the path is off), and counts itself in `writes`. Mmio moves the
+// bytes into its GX FIFO, and the PI write pointer on, before anything else can see them.
+struct GatherPipeFast {
+    u8* cur = nullptr;
+    u8* end = nullptr;
+    u64 writes = 0;
+};
+
 // Hardware register window 0xCC000000-0xCDFFFFFF (Flipper/Hollywood MMIO, write-gather pipe).
 class MmioHandler {
 public:

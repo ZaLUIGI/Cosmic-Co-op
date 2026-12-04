@@ -18,7 +18,7 @@ struct CpuContext {
 
     u32 gpr[32] = {};
     PairedSingle fpr[32] = {};
-    u32 cr = 0;    // CR0 in bits 31..28 (big-endian bit 0 = MSB)
+    alignas(8) u8 crf[8] = {};  // CR by field (crf[0] = CR0), each LT GT EQ SO in bits 3..0; crValue()
     u32 lr = 0;
     u32 ctr = 0;
     u32 xer = 0;   // SO = bit 31, OV = bit 30, CA = bit 29
@@ -39,18 +39,25 @@ struct CpuContext {
     u64 linkUntil = 0;    // JIT: linked blocks return to the dispatcher once insns reaches this
     u64 jitRsp = 0;       // JIT: host stack pointer at entry (guest calls push above it; exits restore it)
     u64 jitStackLimit = 0;  // JIT: guest calls stop using the host stack below this
+    GatherPipeFast* gatherFast = nullptr;  // JIT: the gather pipe's fast path (set before compiling)
     WiiMemory& mem;
 
-    // --- CR helpers (field 0 is the most significant nibble) ---
-    u32 crBit(u32 bi) const { return (cr >> (31 - bi)) & 1; }
+    // --- CR helpers (as one register, field 0 is the most significant nibble; bit 0 its MSB) ---
+    u32 crValue() const {
+        u32 v = 0;
+        for (u32 f = 0; f < 8; f++) v |= static_cast<u32>(crf[f]) << (28 - f * 4);
+        return v;
+    }
+    void setCrValue(u32 v) {
+        for (u32 f = 0; f < 8; f++) crf[f] = static_cast<u8>((v >> (28 - f * 4)) & 0xF);
+    }
+    u32 crField(u32 field) const { return crf[field]; }
+    u32 crBit(u32 bi) const { return (crf[bi >> 2] >> (3 - (bi & 3))) & 1; }
     void setCrBit(u32 bi, u32 v) {
-        const u32 m = 1u << (31 - bi);
-        cr = v ? (cr | m) : (cr & ~m);
+        const u32 m = 8u >> (bi & 3);
+        crf[bi >> 2] = static_cast<u8>(v ? (crf[bi >> 2] | m) : (crf[bi >> 2] & ~m));
     }
-    void setCrField(u32 field, u32 nibble) {
-        const u32 sh = 28 - field * 4;
-        cr = (cr & ~(0xFu << sh)) | ((nibble & 0xF) << sh);
-    }
+    void setCrField(u32 field, u32 nibble) { crf[field] = static_cast<u8>(nibble & 0xF); }
     u32 so() const { return (xer >> 31) & 1; }
     u32 ca() const { return (xer >> 29) & 1; }
     void setCa(u32 v) { xer = v ? (xer | (1u << 29)) : (xer & ~(1u << 29)); }

@@ -82,6 +82,7 @@ enum WorldKind : u8 {
     kWorldCheckpoint = 26,   // restart id, zone (a checkpoint flag touched: everyone restarts there)
     kWorldLumaDone = 27,     // actor id (a hungry Luma that ate its fill and became a planet: done for everyone)
     kWorldFedSave = 28,      // fed record index, star bits (a Gourmet Luma fed: added to every player's save, whatever stage they're in)
+    kWorldBossHitBack = 29,  // boss id, message, its hit reaction's name (a static string), the boss's sensor's name (the lead to the hitter: their hit was taken)
 };
 
 // Spine (LiveActor +0x58; a state's NerveExecutor +0x04): its current and next nerve
@@ -320,6 +321,7 @@ struct CoopWorldState {
     int warpTo = -1, warpWait = 0;         // a warp to that player under way (waiting for their stage)
     float warpHeight = 120.0f;             // above them (dropon test: higher)
     std::deque<std::string> tests;         // G2C_WORLD_TEST (testing): "<kind>:<args>@<seconds>", in order
+    std::vector<u32> stars;                // (testing, nearstar) this stage's Power Stars
     u64 testAtVi = 0;
     // placed actors (step 2): those of the names in data/coop_sync_actors.txt, by address and id
     struct Tracked {
@@ -359,7 +361,7 @@ struct CoopWorldState {
     std::array<double, kCoopMaxPlayers> clockOff{};  // each player's frames -> this player's (kWorldPoses)
     std::array<bool, kCoopMaxPlayers> clockSet{};
     std::set<u32> deadIds;                      // this stage's defeated / taken (sent or applied)
-    std::array<u32, kCoopMaxPlayers> remoteStage{};  // each other player's stage, as last seen (the host: snapshots)
+    std::array<u32, kCoopMaxPlayers> remoteStage{};  // each other player's stage, as last seen (snapshots)
     // this stage's counters as everyone made them (sent or applied: what a late joiner is given)
     s32 coinSum = 0;
     s32 bitsSum = 0;  // star bits here, everyone's (for a player arriving)
@@ -421,8 +423,13 @@ struct CoopWorldState {
         u32 boss = 0, msg = 0;
         std::string sensor;
         float pos[3] = {};
+        u8 from = 0;
+        u32 reaction = 0;                      // (a hit sent back: the boss's hit reaction's name)
     };
     std::deque<Hit> hits;                      // the host: guests' hits to apply
+    std::vector<std::pair<u32, Hit>> replayed; // the lead: this frame's replayed hits, by the boss's sensor
+    std::deque<Hit> hitsBack;                  // the hitter: its hits the lead's boss took (their feedback)
+    u32 hitSender = 0;                         // the hitter: the sensor its last hit came from
     // hits=local, a guest: a hit being decided (inside the boss's receiveMessage, or a calls=
     // function), what it asks for, and the boss as it was before
     u32 hitBoss = 0;
@@ -457,6 +464,7 @@ void Machine::coopWorldSend(u8 kind, u32 a) {
     Bytes b;
     b.u8_(kind), b.u32_(mCoopWorld->stage), b.u32_(a);
     coopNet->sendWorld(b.b);
+    if (kind == kWorldStarKeptKind) coopNet->addLocalStar();  // (a star kept without a clear counts for the Race scoreboard too)
 }
 
 void Machine::coopNotice(const std::string& text) {
@@ -500,6 +508,17 @@ void Machine::installCoopWorld() {
         }
         std::stable_sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         for (auto& [s, t] : all) w->tests.push_back(std::move(t));
+        // (nearstar: the Power Stars made in this stage)
+        if (v.find("nearstar") != std::string::npos) {
+            hook("init__9PowerStarFRC12JMapInfoIter", [w](CpuContext& c) {
+                w->stars.push_back(c.gpr[3]);
+                return false;
+            });
+            hook("__ct__9GameSceneFv", [w](CpuContext&) {
+                w->stars.clear();
+                return false;
+            });
+        }
     }
     static const bool trace = std::getenv("G2C_COOP_LOG") != nullptr;
     {
@@ -637,7 +656,7 @@ void Machine::installCoopWorld() {
         w->stage = 0, w->galaxy.clear();
         w->switches.clear(), w->pending.clear();
         w->actors.clear(), w->actorById.clear(), w->entrySeen.clear(), w->byModel.clear(), w->hostHere = false, w->drivenSpines.clear();
-        w->bossStartSwitches.clear(), w->cloneSwitches.clear(), w->bosses.clear(), w->bossById.clear(), w->bossSpines.clear(), w->hits.clear(), w->followBoss = false, w->bossLead = 0xFF, w->leadClaim = 0xFF;
+        w->bossStartSwitches.clear(), w->cloneSwitches.clear(), w->bosses.clear(), w->bossById.clear(), w->bossSpines.clear(), w->hits.clear(), w->hitsBack.clear(), w->followBoss = false, w->bossLead = 0xFF, w->leadClaim = 0xFF;
         w->localHits.clear(), w->hitActors.clear(), w->spineIdx.clear(), w->hitDepth = 0, w->hitBoss = 0, w->hitReqs.clear();
         w->resetStage();
         return false;
@@ -792,8 +811,9 @@ void Machine::installCoopWorld() {
         return false;
     });
     // A followed boss is drawn where it's shown (its eased place toward the lead's), whatever its own
-    // AI did with it this frame
-    hook("calcAnim__9LiveActorFv", [this, w](CpuContext& c) {
+    // AI did with it this frame. (This and the others made with sessionHook only act in a session,
+    // and the game calls them often: they are put in when one starts.)
+    sessionHook("calcAnim__9LiveActorFv", [this, w](CpuContext& c) {
         if (!w->followBoss || w->bosses.empty()) return false;
         const auto it = w->bosses.find(c.gpr[3]);
         if (it == w->bosses.end() || !it->second.shownSet || it->second.target.size() < 24 || mMem->read8(c.gpr[3] + kActorDead)) return false;
@@ -824,7 +844,7 @@ void Machine::installCoopWorld() {
     });
     // A followed enemy's nerve is the driver's: its own AI's changes here wait (but for a while after
     // a hit of this player's on it)
-    hook("setNerve__5SpineFPC5Nerve", [this, w](CpuContext& c) {
+    sessionHook("setNerve__5SpineFPC5Nerve", [this, w](CpuContext& c) {
         if (w->drivenSpines.empty() || mCoopApplying) return false;
         const auto d = w->drivenSpines.find(c.gpr[3]);
         if (d == w->drivenSpines.end()) return false;
@@ -844,7 +864,7 @@ void Machine::installCoopWorld() {
     });
     // ... and the pose it follows put on its model: ModelManager::calcAnim, after its own
     // calcAndSetBaseMtx made the base matrix (rotation from the pose, its place moved with it)
-    hook("calcAnim__12ModelManagerFv", [this, w](CpuContext& c) {
+    sessionHook("calcAnim__12ModelManagerFv", [this, w](CpuContext& c) {
         if (w->byModel.empty()) return false;
         const auto m = w->byModel.find(c.gpr[3]);
         if (m == w->byModel.end()) return false;
@@ -995,7 +1015,7 @@ void Machine::installCoopWorld() {
         c.pc = c.lr;
         return true;
     });
-    hook("setNerve__5SpineFPC5Nerve", [this, w](CpuContext& c) {
+    sessionHook("setNerve__5SpineFPC5Nerve", [this, w](CpuContext& c) {
         if (!w->followBoss || mCoopApplying || !w->bossSpines.count(c.gpr[3])) return false;
         const auto si = w->spineIdx.find(c.gpr[3]);
         const auto bi = si != w->spineIdx.end() ? w->bosses.find(si->second.first) : w->bosses.end();
@@ -1120,9 +1140,34 @@ void Machine::installCoopWorld() {
             b.u32_(std::bit_cast<u32>(p));
         }
         w->testBehind = false;
+        w->hitSender = c.gpr[5];  // (its feedback is played from here if the lead's boss takes it)
         coopNet->sendWorld(b.b, w->bossLead, true);
         if (trace) log("[world] sent a hit on " + it->second.cfg->name + " (message " + std::to_string(c.gpr[4]) + ", " + sensor + ") to " + (w->bossLead == 0 ? std::string("the host") : "player " + std::to_string(w->bossLead)));
         c.gpr[3] = 0, c.pc = c.lr;
+        return true;
+    });
+    // A replayed hit's reaction (the boss's hit effect between the two sensors, its sound, rumble,
+    // camera shake and hit stop: its table's entry, picked by the boss's code) belongs to the player
+    // who hit. Played on the lead's game it showed at the lead's own character, for a hit made
+    // elsewhere; it goes back to the hitter, whose game plays it at theirs.
+    hook("fn_80034630", [this, w](CpuContext& c) {
+        if (!w->hitHi || !mCoopApplying || c.lr < w->hitLo || c.lr >= w->hitHi) return false;
+        const auto r = std::find_if(w->replayed.begin(), w->replayed.end(), [&](const auto& p) { return p.first == c.gpr[6] && p.second.boss == c.gpr[3]; });
+        const auto it = w->bosses.find(c.gpr[3]);
+        if (r == w->replayed.end() || it == w->bosses.end()) return false;
+        const CoopWorldState::Hit h = r->second;
+        w->replayed.erase(r);
+        Bytes b;
+        b.u8_(kWorldBossHitBack), b.u32_(w->stage), b.u32_(it->second.id), b.u32_(h.msg), b.u32_(c.gpr[4]);
+        b.u8_(static_cast<u8>(h.sensor.size()));
+        for (char ch : h.sensor) b.u8_(static_cast<u8>(ch));
+        coopNet->sendWorld(b.b, h.from, true);
+        if (trace) {
+            char m[32];
+            std::snprintf(m, sizeof m, " taken (reaction %08X)", c.gpr[4]);
+            log("[world] a hit on " + it->second.cfg->name + m + ": its feedback to player " + std::to_string(h.from));
+        }
+        c.pc = c.lr;
         return true;
     });
     hookAfter("receiveMessage__9LiveActorFUlP9HitSensorP9HitSensor", endHit, [w] { return w->hitDepth > 0; });
@@ -1278,13 +1323,13 @@ void Machine::installCoopWorld() {
         for (int i = 0; i < 3; i++) mMem->write32(at + i * 4, std::bit_cast<u32>(p[i]));
         return at;
     };
-    hook("getPlayerPos__2MRFv", [this, w, aimAt](CpuContext& c) {
+    sessionHook("getPlayerPos__2MRFv", [this, w, aimAt](CpuContext& c) {
         u32 at = w->hitHi && mCoopApplying && c.lr >= w->hitLo && c.lr < w->hitHi ? kHitPos : 0;
         if (!at && !(at = aimAt(c, 0))) return false;
         c.gpr[3] = at, c.pc = c.lr;
         return true;
     });
-    hook("getPlayerCenterPos__2MRFv", [aimAt](CpuContext& c) {
+    sessionHook("getPlayerCenterPos__2MRFv", [aimAt](CpuContext& c) {
         const u32 at = aimAt(c, 1);
         if (!at) return false;
         c.gpr[3] = at, c.pc = c.lr;
@@ -1292,19 +1337,19 @@ void Machine::installCoopWorld() {
     });
     // its other questions about the player, asked by the boss's code: the same teammate's gravity,
     // base matrix (which way it faces) and whether it's on the ground
-    hook("getPlayerGravity__2MRFv", [aimAt](CpuContext& c) {
+    sessionHook("getPlayerGravity__2MRFv", [aimAt](CpuContext& c) {
         const u32 at = aimAt(c, 2);
         if (!at) return false;
         c.gpr[3] = at, c.pc = c.lr;
         return true;
     });
-    hook("getPlayerBaseMtx__2MRFv", [aimAt](CpuContext& c) {
+    sessionHook("getPlayerBaseMtx__2MRFv", [aimAt](CpuContext& c) {
         const u32 at = aimAt(c, 3);
         if (!at) return false;
         c.gpr[3] = at, c.pc = c.lr;
         return true;
     });
-    hook("isOnGroundPlayer__2MRFv", [aimAt](CpuContext& c) {
+    sessionHook("isOnGroundPlayer__2MRFv", [aimAt](CpuContext& c) {
         const u32 v = aimAt(c, 4);
         if (!v) return false;
         c.gpr[3] = v - 1, c.pc = c.lr;
@@ -1326,7 +1371,7 @@ void Machine::installCoopWorld() {
         const int want = coopSpectate.load();
         int now = coopSpectating.load();
         const CoopRemote* r = want >= 0 && want < kCoopMaxPlayers && want != coopNet->localId() ? &coopNet->remotes()[want] : nullptr;
-        const bool can = r && r->info.present && !r->states.empty() && r->info.galaxy == w->galaxy && r->info.scenario == w->scenario && w->stage &&
+        const bool can = r && !coopPartyBlocks(want) && r->info.present && !r->states.empty() && r->info.galaxy == w->galaxy && r->info.scenario == w->scenario && w->stage &&
                          mMem->isMapped(obj, 0x94) && (now >= 0 || mMem->read32(holder + 4) == mMem->read32(holder + 12));
         if (can && now >= 0 && mMem->read32(holder + 4) != obj) {
             coopSpectate = -1;  // the game took the camera (a scene): watching ends
@@ -1341,7 +1386,7 @@ void Machine::installCoopWorld() {
             if (now != want) {
                 mMem->write8(obj + 0x8C, 1);  // no "move" from Mario to them (the follow camera would turn)
                 w->spectateStarted = true;
-                coopNotice("watching " + r->info.name + " (Tab to stop)");
+                coopNotice("watching " + r->info.name + (coopPartyWatching() ? " (Tab: the next player)" : " (Tab to stop)"));
             }
             mMem->write32(holder + 4, obj);
             coopSpectating = want;
@@ -1409,6 +1454,15 @@ void Machine::installCoopWorld() {
         hook(on ? "onSwitchBySwitchIdInfo__19StageSwitchFunctionFRC12SwitchIdInfo" : "offSwitchBySwitchIdInfo__19StageSwitchFunctionFRC12SwitchIdInfo",
              [this, w, on, send, switchKey](CpuContext& c) {
                  if (mCoopApplying || !coopNet->active() || !mMem->isMapped(c.gpr[3], 8)) return false;
+                 // In a Hide and Seek round no boss starts (its fight would show everyone where a hider is, and its
+                 // star would end the stage): a boss's SW_A stays off, whatever turns it on (its arena's SwitchArea,
+                 // or a chain of switches, as the Whomp King's)
+                 if (const u32 sw0 = mMem->read32(c.gpr[3]); on && coopPartySkipping() && mMem->isMapped(sw0, 4) && w->bossStartSwitches.count(static_cast<s32>(mMem->read32(sw0)))) {
+                     static u64 told = 0;
+                     if (mMmio.viFrames() > told + 600) told = mMmio.viFrames(), log("[party] a boss's switch held off (no bosses in a round)");
+                     c.pc = c.lr;
+                     return true;
+                 }
                  // a SwitchArea's switch is about where this player is (on while they stand in it):
                  // each player's own (shared, two players in different places would turn it back
                  // and forth). A spin area's (SpinSwitchArea: Flip-Swap) is shared.
@@ -1554,7 +1608,20 @@ void Machine::installCoopWorld() {
                 send(kWorldStarAppear, {c.gpr[4]}, "star " + std::to_string(static_cast<s32>(c.gpr[4])) + " appears");
             return false;
         });
-    hook("setClearedPowerStarNum__20GameSequenceFunctionFl", [send](CpuContext& c) {
+    // The Starship's star return scene (StarReturnDemoStarter) asks about the star just got every
+    // frame it flies (PowerStar::requestPointLightAtResultSequence: MR::isPowerStarGreen, then
+    // isPowerStarBronze, with GameSequenceFunction::getClearedStageName/getClearedPowerStarId). A
+    // guest's ship had that record wiped while its scene still flew (resetPlayResultInStage: name
+    // blank, star -1); the blank name found no galaxy and the game faulted on the bad ScenarioData
+    // (a player's crash report). With no star or no name the answer is now "no" (a plain star's look).
+    for (const char* fn : {"isPowerStarGreen__2MRFPCcl", "isPowerStarBronze__2MRFPCcl", "isGrandStar__13GameDataConstFPCcl"})
+        hook(fn, [this](CpuContext& c) {
+            if (static_cast<s32>(c.gpr[4]) >= 1 && mMem->isMapped(c.gpr[3], 1) && mMem->read8(c.gpr[3])) return false;
+            c.gpr[3] = 0;
+            return true;
+        });
+    hook("setClearedPowerStarNum__20GameSequenceFunctionFl", [this, w, send](CpuContext& c) {
+        if (!mCoopApplying && coopNet->active() && w->stage) coopNet->addLocalStar();  // (the Race scoreboard's count)
         send(kWorldStarGot, {c.gpr[3]}, "star " + std::to_string(static_cast<s32>(c.gpr[3])) + " taken");
         return false;
     });
@@ -1601,7 +1668,8 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
     static const u32 change = mSyms.addressOf("requestChangeStage__20GameSequenceFunctionFPCcllRC10JMapIdInfo");
     static const u32 starship = mSyms.addressOf("requestChangeStageMarioFaceShip__20GameSequenceFunctionFll");
     static const u32 setInStage = mSyms.addressOf("setInStage__18GameSequenceInGameFPCc");
-    static const u32 setPos = mSyms.addressOf("setPlayerPosAndWait__2MRFRCQ29JGeometry8TVec3<f>b");
+    static const u32 restartAt = mSyms.addressOf("setRestartMarioNo__2MRFRC10JMapIdInfo");
+    static const u32 setPos =mSyms.addressOf("setPlayerPosAndWait__2MRFRCQ29JGeometry8TVec3<f>b");
     static const u32 gravity = mSyms.addressOf("updateGravityVec__10MarioActorFbb");
     static const u32 chipGet = mSyms.addressOf("requestGet__8ChipBaseFP9HitSensorP9HitSensor");
     static const u32 strayGlad = mSyms.addressOf("startGlad__9StrayTicoFv");
@@ -1714,7 +1782,7 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
             }
             continue;
         }
-        if (a.kind == kWorldBossState || a.kind == kWorldBossMove || a.kind == kWorldBossHit || a.kind == kWorldBossLocal) {
+        if (a.kind == kWorldBossState || a.kind == kWorldBossMove || a.kind == kWorldBossHit || a.kind == kWorldBossLocal || a.kind == kWorldBossHitBack) {
             const auto bi = w->bossById.find(r.u32_());
             if (!r.ok || bi == w->bossById.end()) continue;
             if ((a.kind == kWorldBossState || a.kind == kWorldBossMove) && e.from != w->bossLead) continue;  // (only the lead's)
@@ -1770,9 +1838,19 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
                 h.kills = r.u32_();
                 if (r.ok) w->localHits.push_back(h);
                 while (w->localHits.size() > 256) w->localHits.pop_front();  // (a peer can't make it grow without end)
+            } else if (a.kind == kWorldBossHitBack) {
+                // this player's own hit, taken by the lead's boss: its feedback is played here
+                // (below). The reaction's name is a static string, at the same address on every
+                // copy; any other address from a peer is refused
+                CoopWorldState::Hit h;
+                h.boss = bi->second, h.msg = r.u32_(), h.reaction = r.u32_();
+                const u8 len = r.u8_();
+                for (u8 i = 0; i < len && r.ok; i++) h.sensor += static_cast<char>(r.u8_());
+                const bool inData = std::any_of(mDol.sections.begin(), mDol.sections.end(), [&](const DolSection& s) { return !s.isText && h.reaction >= s.address && h.reaction - s.address < s.size; });
+                if (r.ok && inData && e.from == w->bossLead && w->hitsBack.size() < 16) w->hitsBack.push_back(h);
             } else if (w->bossLead == coopNet->localId()) {
                 CoopWorldState::Hit h;
-                h.boss = bi->second, h.msg = r.u32_();
+                h.boss = bi->second, h.msg = r.u32_(), h.from = e.from;
                 const u8 len = r.u8_();
                 for (u8 i = 0; i < len && r.ok; i++) h.sensor += static_cast<char>(r.u8_());
                 for (float& p : h.pos) p = std::bit_cast<float>(r.u32_());
@@ -2022,7 +2100,7 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
                 if (flagTex) calls.push_back({flagTex, {obj, 1}});
                 if (setNerve) calls.push_back({setNerve, {obj, 0x807D4248}});
             }
-            coopNotice(name + " reached a checkpoint");
+            if (!coopPartyRound()) coopNotice(name + " reached a checkpoint");  // (it would give a hider away)
             std::snprintf(what, sizeof what, "checkpoint %d zone %d (%s)", a.a, a.b, name.c_str());
         } else if (a.kind == kWorldStarBits || a.kind == kWorldScore) {
             // star bits as they changed for the sender (their points come with them); points in tens
@@ -2335,7 +2413,7 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
 
     // Bosses: the host's, when the host is in this stage too.
     w->mario = actor;
-    w->hitLo = w->hitHi = 0;
+    w->hitLo = w->hitHi = 0, w->replayed.clear();
     static const u32 setNerveActor = mSyms.addressOf("setNerve__9LiveActorFPC5Nerve");
     static const u32 showModel = mSyms.addressOf("showModel__2MRFP9LiveActor"), hideModel = mSyms.addressOf("hideModel__2MRFP9LiveActor");
     static const u32 setNerveState = mSyms.addressOf("setNerve__13NerveExecutorFPC5Nerve");
@@ -2730,19 +2808,48 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
             for (int i = 0; i < 3; i++) mMem->write32(kHitPos + i * 4, std::bit_cast<u32>(h.pos[i]));
             w->hitLo = it->second.cfg->codeLo, w->hitHi = it->second.cfg->codeHi;
             calls.push_back({receiveMsg, {h.boss, h.msg, by, to}});
+            w->replayed.push_back({to, h});
             applying = true;
             if (trace) log("[world] applied a hit on " + it->second.cfg->name + " (message " + std::to_string(h.msg) + ", " + h.sensor + ")");
         }
+    // the hitter: its hits the lead's boss took, felt here as in a game alone: the boss's reaction
+    // between this player's sensor and the boss's, and a spin's own (MarioActor::sendPunch's: the
+    // spin hit sound, the hit mark, the short stop and hop)
+    static const u32 hitReaction = mSyms.addressOf("fn_80034630"), reactionPunch = mSyms.addressOf("reactionPunch__10MarioActorFP9HitSensor"),
+                     spinHitSound = mSyms.addressOf("startSpinHitSound__2MRFPC9LiveActor");
+    while (!w->hitsBack.empty() && hitReaction && calls.size() < 44) {
+        const CoopWorldState::Hit h = w->hitsBack.front();
+        w->hitsBack.pop_front();
+        const auto it = w->bosses.find(h.boss);
+        const u32 to = it != w->bosses.end() ? sensorOf(h.boss, h.sensor) : 0;
+        if (!to || !w->hitSender || !mMem->isMapped(w->hitSender + 0x24, 4)) continue;
+        calls.push_back({hitReaction, {h.boss, h.reaction, w->hitSender, to}});
+        if (h.msg == 1 && mMem->read32(w->hitSender + 0x24) == actor && reactionPunch && spinHitSound)  // (Mario's own spin: its sensor's host, +0x24)
+            calls.push_back({reactionPunch, {actor, to}}), calls.push_back({spinHitSound, {actor}});
+        applying = true;
+        if (trace) {
+            char m[32];
+            std::snprintf(m, sizeof m, " taken (reaction %08X)", h.reaction);
+            log("[world] this player's hit on " + it->second.cfg->name + m + ": its feedback here");
+        }
+    }
 
-    // the host: a player arriving in this stage gets what has happened in it (switches, defeated)
-    if (coopNet->hosting()) {
-        for (int i = 1; i < kCoopMaxPlayers; i++) {
+    // a player arriving in this stage gets what has happened in it (switches, defeated, ...) from the
+    // one already here with the lowest id (the host when it's here; not only the host: a host coming
+    // into a stage a guest has played in got none, and its comet counter started at 0)
+    {
+        const u8 me = coopNet->localId();
+        const auto before = w->remoteStage;
+        for (int i = 0; i < kCoopMaxPlayers; i++) {
+            if (i == me) continue;
             const CoopPlayerInfo& p = remotes[i].info;
             const u32 at = p.present && !p.galaxy.empty() && p.galaxy != "FileSelect" ? stageKey(p.galaxy, p.scenario) : 0;
             if (at == w->remoteStage[i]) continue;
             w->remoteStage[i] = at;
             if (trace) log("[world] " + p.name + " now in " + p.galaxy + " #" + std::to_string(p.scenario) + (at == stage ? " (here)" : ""));
-            if (!at || at != stage || (w->switches.empty() && w->deadIds.empty() && !w->coinSum && !w->bitsSum && !w->purpleSum && w->starsAppeared.empty() && w->rescued.empty() && w->cagesBroken.empty() && w->chestsOpened.empty() && w->lumaDone.empty() && std::none_of(w->actors.begin(), w->actors.end(), [](const auto& e) { return e.second.kind == kKindPanel && e.second.side == 1; }))) continue;
+            bool keeper = true;
+            for (int j = 0; j < me; j++) keeper = keeper && !(j != i && before[j] == stage && remotes[j].info.present);
+            if (!at || at != stage || !keeper || (w->switches.empty() && w->deadIds.empty() && !w->coinSum && !w->bitsSum && !w->purpleSum && w->starsAppeared.empty() && w->rescued.empty() && w->cagesBroken.empty() && w->chestsOpened.empty() && w->lumaDone.empty() && std::none_of(w->actors.begin(), w->actors.end(), [](const auto& e) { return e.second.kind == kKindPanel && e.second.side == 1; }))) continue;
             Bytes b;
             b.u8_(kWorldSnapshot);
             b.u32_(stage);
@@ -2801,11 +2908,19 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
     if (w->followWait > 0) w->followWait--;
     auto goTo = [&](const std::string& g, s32 n) {
         if (g == "MarioFaceShipGalaxy" && starship) {
-            calls.push_back({starship, {0, static_cast<u32>(n)}});
+            // the Starship as this player's own save has it: the game's plain visit (-1) picks its
+            // scenario from the story (1 before it turns into the face ship, 2 after; 3 and 4 are the
+            // after-Bowser and Grand Star return scenes). Another player's number would load their
+            // ship, or play their scene
+            calls.push_back({starship, {0, 0xFFFFFFFFu}});
         } else if (change) {
             for (std::size_t i = 0; i <= g.size() && i < 47; i++) mMem->write8(kStageName + static_cast<u32>(i), i < g.size() ? static_cast<u8>(g[i]) : 0);
             mMem->write32(kStageIdInfo, 0), mMem->write32(kStageIdInfo + 4, 0);
             calls.push_back({change, {kStageName, static_cast<u32>(n), static_cast<u32>(n), kStageIdInfo}});
+            // the restart point too, the start it's entered at: the game sets it as a galaxy is entered
+            // (the star select's PlayResultInStageHolder::reset), and a checkpoint from the last stage
+            // isn't in this one (a death here started the stage at it: the game faulted placing Mario)
+            if (restartAt) calls.push_back({restartAt, {kStageIdInfo}});
             // as the game's own stage changes set the sequence up (setInStage): without it, the
             // game believes Mario is on the Starship (machine.cpp, installDebugWarp)
             if (setInStage && r13) {
@@ -2819,6 +2934,8 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
         w->followWait = 600;
         applying = true;
     };
+    // Hide and Seek: a round's stage, the seekers' freeze, catches (coop_party.cpp)
+    coopPartyChain(actor, galaxy, scenario, calls, goTo);
     // (nobody is pulled to the host's stage: everyone goes where they like, as far as the save's
     // progress allows; a guest joining in Shared Campaign starts in the host's stage, machine.cpp,
     // and the Tab list warps to anyone)
@@ -2827,12 +2944,19 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
     if (static const char* e = std::getenv("G2C_WARP_TO"); e) {
         static bool done = false;
         const char* at = std::strchr(e, '@');
-        if (!done && at && mMmio.viFrames() >= static_cast<u64>(std::atof(at + 1) * 60.0)) done = true, coopWarpTo = std::atoi(e);
+        // (testing: not through coopWarpTo, which a seeker's warp to a hider doesn't pass)
+        if (!done && at && mMmio.viFrames() >= static_cast<u64>(std::atof(at + 1) * 60.0)) done = true, w->warpTo = std::atoi(e), w->warpWait = 1200;
     }
-    if (const int to = coopWarpTo.exchange(-1); to >= 0) w->warpTo = to, w->warpWait = 1200;
+    if (const int to = coopWarpTo.exchange(-1); to >= 0 && !coopPartyBlocks(to)) w->warpTo = to, w->warpWait = 1200;
     if (w->warpTo >= 0 && stage) {
         const CoopRemote& r = remotes[w->warpTo < kCoopMaxPlayers ? w->warpTo : 0];
         if (!r.info.present || w->warpTo == coopNet->localId() || --w->warpWait <= 0) {
+            w->warpTo = -1;
+        } else if (r.info.galaxy == galaxy && r.info.scenario != scenario && galaxy == "MarioFaceShipGalaxy") {
+            // both on the Starship, at different points in the story (each player's ship is their own
+            // save's): this one stays on its own, not next to them (their ship is another shape)
+            coopNotice(r.info.name + "'s Starship is at another point in the story: you stay on yours");
+            log("[world] warp: " + r.info.name + "'s Starship is scenario " + std::to_string(r.info.scenario) + ", this one " + std::to_string(scenario) + ": not done");
             w->warpTo = -1;
         } else if (r.info.galaxy != galaxy || r.info.scenario != scenario) {
             if (!w->followWait && !r.info.galaxy.empty()) coopNotice("going to " + r.info.name + "'s stage"), goTo(r.info.galaxy, r.info.scenario);
@@ -2855,7 +2979,7 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
                 if (w->warpHeight > 120.0f && setPosAir) calls.push_back({setPosAir, {kWarpPos}});
                 else calls.push_back({setPos, {kWarpPos, 1}});
                 calls.push_back({gravity, {actor, 1, 1}});
-                coopNotice("warped to " + r.info.name);
+                if (!coopPartyRound()) coopNotice("warped to " + r.info.name);
                 w->warpTo = -1, w->warpHeight = 120.0f;
                 applying = true;
             }
@@ -2968,10 +3092,21 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
                 } else {
                     log("[world] test: flippanel found none");
                 }
+            } else if (std::sscanf(t.c_str(), "restart:%d:%d", &a, &b) == 2) {
+                // "restart:<id>:<zone>": the restart point a checkpoint flag sets (MR::setRestartMarioNo)
+                static const u32 setRestart = mSyms.addressOf("setRestartMarioNo__2MRFRC10JMapIdInfo");
+                mMem->write32(kRestartIdInfo, static_cast<u32>(a)), mMem->write32(kRestartIdInfo + 4, static_cast<u32>(b));
+                if (setRestart) calls.push_back({setRestart, {kRestartIdInfo}});
             } else if (t.rfind("worldmap", 0) == 0) {
                 // "worldmap": this player to the current world's map (as from the Starship's helm)
                 static const u32 worldMap = mSyms.addressOf("requestChangeStageWorldMap__20GameSequenceFunctionFv");
                 if (worldMap) calls.push_back({worldMap}), applying = true;
+            } else if (std::sscanf(t.c_str(), "resetresult:%d", &a) == 1) {
+                // "resetresult:<frames>": on the Starship, that many frames in, the star just got forgotten
+                // (resetPlayResultInStage) while its return scene may still fly (a guest's crash)
+                static const u32 resetResult = mSyms.addressOf("resetPlayResultInStage__20GameSequenceFunctionFv");
+                if (galaxy != "MarioFaceShipGalaxy" || mMmio.viFrames() < w->stageSince + static_cast<u64>(a)) retry = true;
+                else if (resetResult) calls.push_back({resetResult}), applying = true, log("[world] test: star result reset");
             } else if (std::sscanf(t.c_str(), "switch:%d:%d", &a, &b) == 2 && onSwitch) {
                 const u32 s = kSwitchSlots + (kSwitchSlotCount - 1) * 16;
                 mMem->write32(s, static_cast<u32>(b)), mMem->write32(s + 4, static_cast<u32>(a));
@@ -3139,6 +3274,35 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
                     calls.push_back({setPos, {kWarpPos, 1}});
                     calls.push_back({gravity, {actor, 1, 1}});
                 }
+            } else if (t.rfind("nearstar:", 0) == 0 && setPos && gravity) {
+                // "nearstar:<above>:<aside>": this player that far above the nearest Power Star in the
+                // stage (one alive: out, not waiting to appear) and that far to its side (along this
+                // player's ground)
+                float above = 0, aside = 0;
+                std::sscanf(t.c_str(), "nearstar:%f:%f", &above, &aside);
+                u32 pick = 0;
+                float best = 1e30f;
+                for (const u32 o : w->stars) {
+                    if (!mMem->isMapped(o + kActorDead, 1) || mMem->read8(o + kActorDead)) continue;
+                    float d = 0;
+                    for (u32 i = 0; i < 3; i++) d += std::pow(mMem->read_f32(o + kActorPos + i * 4) - mMem->read_f32(actor + kActorPos + i * 4), 2.0f);
+                    if (d < best) best = d, pick = o;
+                }
+                if (pick) {
+                    float up[3], side[3];
+                    for (u32 i = 0; i < 3; i++) up[i] = -mMem->read_f32(actor + 0x44 + i * 4);  // (this player's gravity, +0x44)
+                    // aside: across up, from the z axis (the x axis when up is along z)
+                    const float ax[3] = {0, 0, std::fabs(up[2]) > 0.9f ? 0.0f : 1.0f};
+                    const float bx[3] = {std::fabs(up[2]) > 0.9f ? 1.0f : 0.0f, 0, 0};
+                    side[0] = up[1] * (ax[2] + bx[2]) - up[2] * (ax[1] + bx[1]), side[1] = up[2] * (ax[0] + bx[0]) - up[0] * (ax[2] + bx[2]),
+                    side[2] = up[0] * (ax[1] + bx[1]) - up[1] * (ax[0] + bx[0]);
+                    const float sl = std::sqrt(side[0] * side[0] + side[1] * side[1] + side[2] * side[2]);
+                    for (u32 i = 0; i < 3; i++)
+                        mMem->write32(kWarpPos + i * 4, std::bit_cast<u32>(mMem->read_f32(pick + kActorPos + i * 4) + up[i] * above + (sl > 1e-3f ? side[i] / sl : 0.0f) * aside));
+                    calls.push_back({setPos, {kWarpPos, 1}});
+                    calls.push_back({gravity, {actor, 1, 1}});
+                }
+                log("[world] test: " + t.substr(0, at) + (pick ? " (one of " + std::to_string(w->stars.size()) + ")" : " found none"));
             } else if (t.rfind("setnerve:", 0) == 0) {
                 // "setnerve:<name>:<nerve hex>": the nearest living actor of that name set to that nerve
                 // (a star bit crystal's Break, 807D44DC: what a player's touch does)
@@ -3233,6 +3397,9 @@ bool Machine::coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario,
                 const bool dead = !part && mMem->isMapped(target + kActorDead, 1) && mMem->read8(target + kActorDead);
                 if (to && by && !dead) calls.push_back({receiveMsg, {target, msg, by, to}});
                 else log("[world] test: " + t.substr(0, at) + " skipped (" + (!target ? "no target" : dead ? "target dead" : !to ? "no sensor " + sensor : "no sensor of ours") + ")");
+            } else if (std::sscanf(t.c_str(), "hs:claim:%d", &a) == 1) {
+                // "hs:claim:<id>": this player claims a Hide and Seek catch with that player (coop_party.cpp)
+                coopPartyClaim(a);
             } else if (std::sscanf(t.c_str(), "spectate:%d", &a) == 1) {
                 coopSpectate = a;  // -1 stops
             } else if (std::sscanf(t.c_str(), "dropon:%d", &a) == 1) {

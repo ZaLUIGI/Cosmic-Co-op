@@ -12,6 +12,7 @@
 #include <functional>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -50,15 +51,20 @@ public:
     void raise(u32 bits) { mPiCause |= bits; }
 
     // Bytes written through the write-gather pipe (the GX command FIFO) and their parser.
-    std::vector<u8>& gxFifo() { return mFifo; }
-    bool gxPending() const { return !mFifo.empty(); }  // GX bytes not parsed yet
+    std::vector<u8>& gxFifo() {
+        flushGather();
+        return mFifo;
+    }
+    bool gxPending() const { return !mFifo.empty() || (mGp.cur && mGp.cur != mGpBuf.get()); }  // GX bytes not parsed yet
+    // The JIT's stores to the gather pipe write here directly (CpuContext::gatherFast).
+    GatherPipeFast& gatherFast() { return mGp; }
     GxFifo& gx() { return mGx; }
     // Runs the command processor over everything written so far (called between slices). With the
     // GX thread on, the bytes are handed to it instead and parsed while the guest runs on.
     void processGx();
     // GX thread: parsing (vertex decode included) leaves the guest thread. The guest waits for it
     // only where it can see GX progress: PE_INTRCTRL, PE_TOKEN and CP_SR reads, syncGx() calls (idle
-    // loop, EFB access), and when two batches are already waiting.
+    // loop, EFB access), and when the batches waiting hold mGxAhead bytes or more (and are two or more).
     void startGxThread();
     void stopGxThread();
     void syncGx() const;  // returns once everything handed over has been parsed
@@ -91,6 +97,9 @@ public:
 
     // Per-region access counters for the launcher's diagnostics panel.
     std::map<std::string, u64> regionAccesses() const;
+    u64 gatherWrites() const;                     // writes to the gather pipe so far
+    u64 gxBytes() const { return mGxBytes; }      // GX bytes handed to the parser so far
+    u64 gxBatches() const { return mGxBatchCount; }  // handovers (or synchronous parses) so far
 
 private:
     u32 readReg(u32 addr, u32 size);
@@ -98,6 +107,12 @@ private:
     void note(u32 addr, bool write, u32 value);
     void ipcControl(u32 value);
     void writeGatherPipe(u32 value, u32 size);
+    // The fast path's bytes into mFifo, and the PI write pointer moved on by them, as if each had
+    // come through writeGatherPipe. Called before any other access can see the FIFO or the registers.
+    void flushGather();
+    // The fast path is on only while the bytes go to the GP's FIFO and the PI write pointer sits
+    // inside a sane FIFO, so moving it on for many writes at once matches moving it per write.
+    void updateGatherFast();
     void postIpcReplies();
     void updateIpcIrq();
     struct PendingReply {
@@ -123,8 +138,12 @@ private:
     u32& mCpFifoBase = mRegs[0xCC000020];
     static constexpr int kRegionCount = 13;
     u64 mRegionCount[kRegionCount] = {};
+    u64 mGxBytes = 0, mGxBatchCount = 0;
     std::set<u32> mSeen;        // addresses already logged
     std::vector<u8> mFifo;
+    static constexpr std::size_t kGpCapacity = 256 * 1024;
+    std::unique_ptr<u8[]> mGpBuf;
+    GatherPipeFast mGp;
     GxFifo mGx;
     bool mGxWired = false;
     // Pixel engine: interrupt control (enables bits 0-1, w1c status bits 2-3) and token. Set by the
@@ -149,6 +168,10 @@ private:
     mutable std::condition_variable mGxDone;  // a batch finished
     std::condition_variable mGxWake;          // a batch arrived, or stop
     std::deque<std::vector<u8>> mGxBatches;
+    std::size_t mGxQueued = 0;            // bytes in mGxBatches
+    // How far the guest may get ahead of the parser: about one frame's GX bytes, so a burst of draws
+    // does not stop the guest. G2C_GX_AHEAD=<KB> (0: two batches, as before).
+    std::size_t mGxAhead = 256 * 1024;
     std::vector<std::vector<u8>> mGxSpare;
     bool mGxBusy = false, mGxStop = false;
 

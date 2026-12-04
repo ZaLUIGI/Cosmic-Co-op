@@ -377,6 +377,8 @@ struct CoopState {
     bool roomMade = false;    // this stage loaded with that room (in a session)
     bool late = false;        // the running jobs are mid-stage ones
     bool lateStart = false;   // mid-stage jobs waiting to start
+    bool soloWhere = false;   // the running chain asks only this stage and mission (no session: Discord's status)
+    u64 soloWhereVi = 0;
     u32 allocAt = 0;          // the running job's block allocation: its call's index
     u32 heapGddr = 0;         // the stage's MEM2 heap (MR::getSceneHeapGDDR3), asked as it loads
     u32 fileCache = 0;        // the stage's file cache (MR::getFileCacheHeap), asked as it loads
@@ -1228,6 +1230,14 @@ void Machine::installCoop() {
             if (st->frame.step(c, behavior)) return true;
             mCoopApplying = false;
             const std::vector<u32>& r = st->frame.results;
+            if (st->soloWhere) {
+                st->soloWhere = false;
+                if (r.size() == 2) {
+                    const std::string g = r[0] && mMem->isMapped(r[0], 1) ? guest_string(*mMem, r[0], kCoopGalaxyLen - 1) : std::string();
+                    coopNet->setLocalInfo(static_cast<u8>(qolValue(Qol::Character)), g, static_cast<s32>(r[1]), 0, toadColourOf(*this), yoshiColourOf(*this), static_cast<u8>(qolValue(Qol::Character)));
+                }
+                return false;
+            }
             if (r.size() >= 5) {
                 st->luigi = r[4] != 0;
                 st->galaxy = r[0] && mMem->isMapped(r[0], 1) ? guest_string(*mMem, r[0], kCoopGalaxyLen - 1) : std::string();
@@ -1237,6 +1247,8 @@ void Machine::installCoop() {
                 for (std::size_t k = 0; k < st->asked.size() && 5 + k < r.size(); k++) {
                     const Puppet& p = st->puppets[st->asked[k]];
                     if (!r[5 + k] || !p.block || !p.bound) continue;  // behind the camera
+                    if (coopPartyBlocks(p.player)) continue;  // a seeker's screen has no hider's tag (Hide and Seek)
+                    if (coopPartyRound() && !coopPartyRole(p.player)) continue;  // (nor anyone's of a player only watching)
                     const float x = mMem->read_f32(p.block + kBlockScreen), y = mMem->read_f32(p.block + kBlockScreen + 4);
                     if (!std::isfinite(x) || !std::isfinite(y)) continue;
                     CoopTag t;
@@ -1246,6 +1258,7 @@ void Machine::installCoop() {
                     t.x = x / (w * 0.5f) - 1.0f, t.y = y / (h * 0.5f) - 1.0f;
                     t.distance = p.distance;
                     t.bubble = p.bubble;
+                    t.role = static_cast<u8>(coopPartyRole(p.player));
                     t.depth = -(mCoopView[8] * p.head[0] + mCoopView[9] * p.head[1] + mCoopView[10] * p.head[2] + mCoopView[11]);
                     tags.push_back(std::move(t));
                 }
@@ -1328,6 +1341,18 @@ void Machine::installCoop() {
         mCoopBehaviorVi = mMmio.viFrames();
         mCoopInStage = true;
         if (!coopNet->active()) {
+            // a seeker frozen for Hide and Seek when the session ended (the host quit, a disconnect): free again
+            static const u32 onCtl = mSyms.addressOf("onPlayerControl__2MRFb");
+            if (onCtl && coopPartyUnfreeze()) {
+                st->frame.start({{onCtl, {1}}});
+                return st->frame.step(c, behavior);
+            }
+            // this stage and mission, once a second (CoopNet::localWhere: Discord's status, solo too)
+            if (mMmio.viFrames() >= st->soloWhereVi + 60) {
+                st->soloWhereVi = mMmio.viFrames(), st->soloWhere = true;
+                st->frame.start({{stageName}, {scenarioNo}});
+                return st->frame.step(c, behavior);
+            }
             for (Puppet& p : st->puppets)
                 if (p.block && p.shown) writeM34(*mMem, p.block + kBlockMtx, hiddenMtx()), p.shown = false;
             std::lock_guard<std::mutex> g(mCoopTagLock);
@@ -1478,6 +1503,7 @@ void Machine::installCoop() {
         for (u8 id = 0; id < kCoopMaxPlayers; id++) {
             const CoopRemote& r = remotes[id];
             if (id == coopNet->localId() || !isHere(r)) continue;
+            if (coopPartyRound() && !coopPartyRole(id)) continue;  // (Hide and Seek: joined mid-round, only watching: unseen)
             PlayerState s;
             if (!coopNet->sample(id, s)) continue;
             // Their puppet: the one they have, unless a free one shows them better (they changed
@@ -1513,11 +1539,16 @@ void Machine::installCoop() {
             if (p.spare && !waiting) st->standIns |= 1u << id;
             // their power-up's look on a costume of their own (a copy only puppets use)
             for (PuppetPart& part : p.parts) {
-                // Mario's and Luigi's Fire suit on their body (its puppets' own copy)
-                if (part.model && !part.file.empty() && (part.archive == "Mario" || part.archive == "Luigi") && part.look != s.powerUpId) {
-                    const bool wasFire = part.look == 2, fire = s.powerUpId == 2;
-                    part.look = s.powerUpId;
-                    if (wasFire != fire) paintMarioFire(part.model, fire);
+                // Mario's and Luigi's suits on their body (its slot's copy): Fire's, Flying's black, and Ice
+                // as clear ice in the ice tint (without Ice Mario's own model, which a teammate may not have)
+                if (part.model && !part.file.empty() && (part.archive == "Mario" || part.archive == "Luigi")) {
+                    clearIceModel(part.model, s.powerUpId == 3);
+                    if (part.look != s.powerUpId) {
+                        part.look = s.powerUpId;
+                        const Character body = part.archive == "Luigi" ? Character::Luigi : Character::Mario;
+                        paintCostumeLook(part.model, static_cast<int>(body), s.powerUpId == 3 ? 3 : 0, 0);  // (else as they came)
+                        if (s.powerUpId == 2 || s.powerUpId == 7) paintMarioSuit(part.model, s.powerUpId == 2 ? 2 : 1);
+                    }
                 }
                 // a Boo body in their character's Boo look (their slot's copy; the Boo enemy's copy is
                 // shared, and this player's own princess Boo has painted it already)
@@ -1540,6 +1571,7 @@ void Machine::installCoop() {
                 // (as Boo a costume shows only its Boo accessory, Toad's mushroom or the Chimp's glasses: in
                 // its own colours, not the Boo's ghost tint, as this player's own)
                 const int mode = s.powerUpId == 6 && booAccessoryOf(static_cast<Character>(r.info.characterId)) ? 0 : s.powerUpId;
+                clearIceModel(part.model, mode == 3);  // Ice: clear ice, as this player's own
                 if (part.look == mode) continue;
                 part.look = mode;
                 const int n = paintCostumeLook(part.model, r.info.characterId, mode, r.info.toadColour);
@@ -2076,6 +2108,12 @@ void Machine::installCoop() {
 
 void Machine::coopFrame() {
     coopNet->poll();
+    if (!mSessionHooksOn && coopNet->active()) {  // a session started: the hooks that wait for one (sessionHook)
+        mSessionHooksOn = true;
+        for (auto& [name, fn] : mSessionHooks) hook(name, std::move(fn));
+        mSessionHooks.clear();
+    }
+    coopPartyTick();
     {   // hosting: my choices, for the players who follow them (qol.v, not qolValue: my own)
         std::array<int, kQolCount> mine;
         for (int i = 0; i < kQolCount; i++) mine[i] = qol.v[i].load(std::memory_order_relaxed);

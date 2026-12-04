@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 namespace g2c {
 
@@ -46,10 +47,13 @@ int regionOf(u32 a) {
 std::map<std::string, u64> Mmio::regionAccesses() const {
     std::map<std::string, u64> out;
     for (int i = 0; i < kRegionCount; i++) {
-        if (mRegionCount[i]) out[kRegionNames[i]] = mRegionCount[i];
+        const u64 n = mRegionCount[i] + (i == kWGP ? mGp.writes : 0);
+        if (n) out[kRegionNames[i]] = n;
     }
     return out;
 }
+
+u64 Mmio::gatherWrites() const { return mRegionCount[kWGP] + mGp.writes; }
 
 void Mmio::note(u32 addr, bool write, u32 value) {
     const int region = regionOf(addr);
@@ -66,7 +70,41 @@ void Mmio::note(u32 addr, bool write, u32 value) {
 // 0xCC00300C, end 0xCC003010, write pointer 0xCC003014, bit 29 = wrapped). When that FIFO is the
 // one the GP reads (CP FIFO base 0xCC000020/22), they are commands; otherwise the game is
 // recording a display list (GXBeginDisplayList) and they land in guest memory.
+void Mmio::flushGather() {
+    if (!mGpBuf || mGp.cur == mGpBuf.get()) return;
+    const u32 n = static_cast<u32>(mGp.cur - mGpBuf.get());
+    mFifo.insert(mFifo.end(), mGpBuf.get(), mGp.cur);
+    mGp.cur = mGpBuf.get();
+    if (mGp.end) mGp.end = mGpBuf.get() + kGpCapacity;
+    // The write pointer as writeGatherPipe moves it, n bytes at once: updateGatherFast only turns the
+    // path on with it inside [base, end) of a FIFO of at least 64 bytes (or with no end), where one
+    // write of up to 8 bytes wraps at most once, so wrapping the sum is the same.
+    const u32 piBase = mPiFifoBase & 0x1FFFFFE0u;
+    const u32 piEnd = mPiFifoEnd & 0x1FFFFFE0u;
+    if (piBase || piEnd) {
+        u32 wptr = (mPiFifoWptr & 0x1FFFFFFFu) + n;
+        u32 wrapped = mPiFifoWptr & 0x20000000u;
+        while (piEnd && wptr >= piEnd) wptr = piBase + (wptr - piEnd), wrapped = 0x20000000u;
+        mPiFifoWptr = wrapped | wptr;
+    }
+}
+
+void Mmio::updateGatherFast() {
+    if (!mGpBuf) {
+        mGpBuf = std::make_unique<u8[]>(kGpCapacity);
+        mGp.cur = mGpBuf.get();
+    }
+    const u32 piBase = mPiFifoBase & 0x1FFFFFE0u;
+    const u32 piEnd = mPiFifoEnd & 0x1FFFFFE0u;
+    const u32 wptr = mPiFifoWptr & 0x1FFFFFFFu;
+    const u32 cpBase = (((mCpFifoBase & 0xFFFF) << 16) | (mCpFifoBase >> 16)) & 0x1FFFFFE0u;
+    const bool toGp = cpBase == 0 || piBase == 0 || cpBase == piBase;
+    const bool ptrOk = piEnd == 0 || (piEnd > piBase && piEnd - piBase >= 64 && wptr >= piBase && wptr < piEnd);
+    mGp.end = toGp && ptrOk ? mGpBuf.get() + kGpCapacity : nullptr;
+}
+
 void Mmio::writeGatherPipe(u32 value, u32 size) {
+    flushGather();  // the fast path's bytes first, in order
     mRegionCount[kWGP]++;
     const u32 piBase = mPiFifoBase & 0x1FFFFFE0u;
     const u32 piEnd = mPiFifoEnd & 0x1FFFFFE0u;
@@ -99,9 +137,11 @@ void Mmio::writeGatherPipe(u32 value, u32 size) {
         }
     }
     mPiFifoWptr = wrapped | wptr;
+    updateGatherFast();
 }
 
 u32 Mmio::mmioRead(u32 addr, u32 size) {
+    flushGather();
     if ((addr & 0xFF000000u) == 0xC8000000u) {
         return efbPeek ? efbPeek((addr >> 2) & 0x3FF, (addr >> 12) & 0x3FF, (addr >> 22) & 1) : 0u;
     }
@@ -111,16 +151,18 @@ u32 Mmio::mmioRead(u32 addr, u32 size) {
 }
 
 void Mmio::mmioWrite(u32 addr, u32 value, u32 size) {
-    if ((addr & 0xFF000000u) == 0xC8000000u) {
-        if (efbPoke) efbPoke((addr >> 2) & 0x3FF, (addr >> 12) & 0x3FF, (addr >> 22) & 1, value);
-        return;
-    }
     if ((addr & 0xFFFFF000u) == 0xCC008000u) {
         writeGatherPipe(value, size);
         return;
     }
+    flushGather();
+    if ((addr & 0xFF000000u) == 0xC8000000u) {
+        if (efbPoke) efbPoke((addr >> 2) & 0x3FF, (addr >> 12) & 0x3FF, (addr >> 22) & 1, value);
+        return;
+    }
     note(addr, true, value);
     writeReg(addr, value, size);
+    if (mGpBuf) updateGatherFast();  // the PI or CP FIFO may have moved
 }
 
 namespace {
@@ -182,6 +224,8 @@ void Mmio::processGx() {
             }
         };
     }
+    flushGather();
+    if (!mFifo.empty()) mGxBytes += mFifo.size(), mGxBatchCount++;
     if (!mGxAsync) {
         mGx.consume(mFifo);
         return;
@@ -190,8 +234,10 @@ void Mmio::processGx() {
     std::vector<u8> next;
     {
         prof::Scope ps(prof::GxWait);
+        prof::Scope pc(prof::WaitSliceCap);
         std::unique_lock<std::mutex> l(mGxLock);
-        mGxDone.wait(l, [this] { return mGxBatches.size() < 2; });  // the guest stays at most two slices ahead
+        mGxDone.wait(l, [this] { return mGxBatches.size() < 2 || mGxQueued < mGxAhead; });
+        mGxQueued += mFifo.size();
         mGxBatches.push_back(std::move(mFifo));
         if (!mGxSpare.empty()) {
             next = std::move(mGxSpare.back());
@@ -212,6 +258,7 @@ void Mmio::gxThreadMain() {
             if (mGxBatches.empty()) return;  // stopping, and everything handed over is parsed
             batch = std::move(mGxBatches.front());
             mGxBatches.pop_front();
+            mGxQueued -= batch.size();
             mGxBusy = true;
         }
         mGx.consume(batch);
@@ -226,6 +273,7 @@ void Mmio::gxThreadMain() {
 
 void Mmio::startGxThread() {
     if (mGxThread.joinable()) return;
+    if (const char* e = std::getenv("G2C_GX_AHEAD")) mGxAhead = static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) * 1024;
     processGx();  // wires the parser's callbacks and parses anything already written, on this thread
     mGxAsync = true;
     mGxThread = std::thread([this] { gxThreadMain(); });
@@ -245,6 +293,7 @@ void Mmio::stopGxThread() {
 void Mmio::syncGx() const {
     if (!mGxAsync) return;
     prof::Scope ps(prof::GxWait);
+    prof::Scope pw(prof::WaitSync);
     std::unique_lock<std::mutex> l(mGxLock);
     mGxDone.wait(l, [this] { return mGxBatches.empty() && !mGxBusy; });
 }

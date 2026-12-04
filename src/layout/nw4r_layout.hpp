@@ -164,6 +164,8 @@ struct Font {
 struct Resources {
     std::function<const Image*(const std::string&)> texture;
     std::function<const Font*(const std::string&)> font;
+    // a font for a character the pane's font lacks, tried before MessageFont26 (none: straight to it)
+    std::function<const Font*(char16_t)> fallback;
 };
 
 // Screen placement: layout point (x, y) (origin at the centre, y up) -> pixel (cx + x*scale, cy - y*scale).

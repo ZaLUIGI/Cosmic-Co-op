@@ -37,6 +37,9 @@ public:
     // One frame. begin() waits for a swapchain image (vsync) and returns false when there is none
     // (minimised window); otherwise draw, then end().
     bool begin(float r, float g, float b);
+    // Waits for the compositor's next frame. G2C_TEST_WINDOW_HZ=<rate> (testing): for a timer at that
+    // rate instead, as on a display of that refresh rate (frame pacing tests off every screen).
+    static void waitForFrame();
     int width() const { return static_cast<int>(mW); }
     int height() const { return static_cast<int>(mH); }
     // A GPU texture (the game's picture) drawn opaque into `dst`, filtered linearly.

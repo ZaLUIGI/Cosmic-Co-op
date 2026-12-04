@@ -30,6 +30,8 @@ namespace {
 // Free low memory (the port's other scratch records sit at 0x80002000-0x800022FF).
 constexpr u32 kMusicParams = 0x80002800;  // a JASSoundParams (0x14 bytes)
 constexpr u32 kSeParams = 0x80002840;     // a JASSoundParams (0x14 bytes)
+// the free camera's map check (TVec3f each, to 0x800027A4): the line's start, its length and way, the hit
+constexpr u32 kCamRayFrom = 0x80002780, kCamRayMove = 0x8000278C, kCamRayHit = 0x80002798;
 }  // namespace
 
 void Machine::installQol() {
@@ -143,14 +145,15 @@ void Machine::installQol() {
         auto fromSkip = [starter, opening](u32 lr) {
             return (lr >= starter.first && lr < starter.second) || (lr >= opening.first && lr < opening.second);
         };
+        // In a Hide and Seek round the intro skips by itself (the hide time would go on it)
         need("isAlreadyVisitedCurrentStageAndScenario__2MRFv", [this, fromSkip](CpuContext& c) {
-            if (qolValue(Qol::SkipIntros) == 0 || !fromSkip(c.lr)) return false;
+            if ((qolValue(Qol::SkipIntros) == 0 && !coopPartySkipping()) || !fromSkip(c.lr)) return false;
             c.gpr[3] = 1;
             return true;
         });
         need("testSystemPadTriggerDecide__2MRFv", [this, fromSkip](CpuContext& c) {
             constexpr u32 kButtonPlus = 0x10;
-            if (qolValue(Qol::SkipIntros) == 0 || !fromSkip(c.lr) || !(mPrevButtons & kButtonPlus)) return false;
+            if (!fromSkip(c.lr) || (!coopPartySkipping() && (qolValue(Qol::SkipIntros) == 0 || !(mPrevButtons & kButtonPlus)))) return false;
             c.gpr[3] = 1;
             return true;
         });
@@ -198,7 +201,7 @@ void Machine::installQol() {
                 }
                 if (!talkChain->running) {
                     constexpr u32 kButtonPlus = 0x10;
-                    if (qolValue(Qol::SkipCutscenes) == 0 || !(mPrevButtons & kButtonPlus)) return false;  // only asked while + is held
+                    if (!coopPartySkipping() && (qolValue(Qol::SkipCutscenes) == 0 || !(mPrevButtons & kButtonPlus))) return false;  // only asked while + is held (or in a round)
                     talkChain->start({{inRush}});
                 }
                 if (talkChain->step(c, talkSelf)) return true;
@@ -332,6 +335,7 @@ void Machine::installQol() {
     // Cameras that don't turn (fixed, 2D) and the follow camera's wall checks are unchanged.
     // Only the follow and tower cameras turn at all (Starship Mario's, for one); most stages
     // use cameras placed by the level designers, which ignore the D-pad either way.
+    // This is what the D-Pad does with the free camera (below) off.
     {
         auto range = [this](const char* name) {
             const u32 a = mSyms.addressOf(name);
@@ -350,7 +354,7 @@ void Machine::installQol() {
             float angle = 0;                    // the camera's current angle around the target
         };
         auto turn = std::make_shared<Turn>();
-        auto on = [this] { return qolValue(Qol::FreeCamera) != 0; };
+        auto on = [this] { return qolValue(Qol::FreeCamera) == 0; };
         constexpr u64 kHoldFrames = 12;
         constexpr double kStep = 0.035;
         // Only the turn itself repeats: CameraDirector::controlCameraSE asks the same trigger tests
@@ -402,6 +406,387 @@ void Machine::installQol() {
             const double direction = c.fpr[1].ps0 > turn->angle ? 1.0 : -1.0;  // the game passed angle +- 45 degrees
             c.fpr[1].ps0 = turn->angle + direction * kStep;
             return false;
+        });
+    }
+
+    // Free camera (on by default): the D-Pad (left / right turn, up / down tilt: no first-person view on
+    // up then) and the mouse (middle button held) turn the camera all the way around the player and up
+    // and down, and it stays where it is left.
+    //
+    // Why the game's camera can't be turned: CameraManGame picks a camera for the area Mario is in
+    // (a parallel, tower, planet or follow camera, with angles set by the level designers) and runs
+    // it every frame. Only the follow and tower cameras listen to the D-Pad, 45 degrees a press
+    // (CameraFollow::startRound); the others don't turn, and even the follow camera pulls itself
+    // back behind Mario and inside its pitch range (constrainAngleX / constrainAngleY), and a new
+    // camera area starts over from the designer's angle.
+    //
+    // So the turn is made after the game's camera: CameraDirector::createViewMtx builds the view from
+    // the director's pose (director +0x20, a CameraPoseParam: watch point +0xC, up +0x18, eye
+    // +0x24), and the hook below puts the eye and the watch point around the player first. All that
+    // comes after uses it: the view interpolator (smooth camera switches, the eye pushed out of
+    // walls), Mario's controls (relative to the view) and the drawing. The game's cameras never see
+    // the turn, so they can't undo it.
+    //
+    // The player's direction is kept in the world, carried along when the player's gravity turns
+    // (walking around a planet), and a line from the player to the eye is checked against the map,
+    // so the eye stays in front of walls and the ground. The game's own camera is used until the player first turns it, in
+    // 2D sections (Mario in a PlaneModeCube or PlaneCircularModeCube: check2DMode sets Mario +0x10
+    // 0x100 / +0x14 0x400; or the 2D slide camera), and while another camera man than the game's
+    // (scenes, talks, first person) or a scene-like game camera (death, black hole, rails,
+    // animations) has it. Entering 2D eases back to the game's camera; a new stage starts with it.
+    // C eases back to the game's own camera, as entering 2D does (turning picks it up again). The pivot is the player (the camera target's position:
+    // CameraTargetPlayer +0x14 its MarioActor, +0x63C; or the spectate target), at the height of
+    // the game's watch point.
+    {
+        using V = std::array<double, 3>;
+        struct M {
+            static V add(V a, V b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
+            static V sub(V a, V b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
+            static V mul(V a, double s) { return {a[0] * s, a[1] * s, a[2] * s}; }
+            static double dot(V a, V b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+            static V cross(V a, V b) { return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; }
+            static double len(V a) { return std::sqrt(dot(a, a)); }
+            static V unit(V a) {
+                const double l = len(a);
+                return l > 1e-9 ? mul(a, 1.0 / l) : V{0, 0, 0};
+            }
+            // v turned by `angle` around the unit axis k
+            static V rot(V v, V k, double angle) {
+                const double c = std::cos(angle), s = std::sin(angle);
+                return add(add(mul(v, c), mul(cross(k, v), s)), mul(k, dot(k, v) * (1 - c)));
+            }
+            // a direction split into its height above the plane of `up` (radians) and its unit part in that plane
+            static bool split(V d, V up, double& elev, V& flat) {
+                const double h = std::clamp(dot(d, up), -1.0, 1.0);
+                elev = std::asin(h);
+                flat = unit(sub(d, mul(up, h)));
+                return len(flat) > 0.5;
+            }
+            static V join(double elev, V flat, V up) { return add(mul(flat, std::cos(elev)), mul(up, std::sin(elev))); }
+        };
+        struct FreeCam {
+            u32 director = 0;           // the scene's CameraDirector: a new one is a new stage (start over)
+            bool engaged = false;       // the player turned the camera: their direction is used
+            bool leaving = false;       // easing back to the game's camera (a 2D section)
+            double weight = 0;          // 0..1: how much of the player's pivot and distance is used
+            V dir{0, 0, 1};             // the eye's direction from the pivot (unit, world)
+            V up{0, 1, 0};              // the up vector `dir` was last carried with
+            double yawVel = 0, pitchVel = 0;  // the stick's turn, smoothed (radians a frame)
+            u32 mario = 0;              // check2DMode's Mario (this stage's)
+            bool flat = false;          // Mario is in a 2D section
+            bool prevC = false;
+            bool live = false;          // turns are taken now
+            u64 logVi = 0;
+            double turned = 0;          // radians turned around the player since the stage began (test log)
+            // the map check: from the player to the eye (MR::getFirstPolyOnLineToMap, run as a
+            // GuestChain carried by createViewMtx itself, before it builds the view)
+            GuestChain ray;
+            u32 rayPose = 0;
+            V rayFrom{}, rayDir{}, rayWatch{};
+            double rayFull = 0;         // the eye's distance from rayFrom
+            double pull = 1e9;          // how far out the eye may be now (in at once, back out slowly)
+        };
+        auto fc = std::make_shared<FreeCam>();
+        auto on = [this] { return qolValue(Qol::FreeCamera) != 0; };
+        static const bool trace = std::getenv("G2C_FREECAM_LOG") != nullptr;
+        // Vtables of the game cameras (CameraManGame +0x58) the free camera leaves alone.
+        constexpr u32 kVtCameraSlide = 0x8067E098;  // CAM_TYPE_2D_SLIDE: 2D, eases back to the game's camera
+        static constexpr u32 kSceneCameras[] = {
+            0x8067BF40,  // CameraAnim
+            0x8067C010,  // CameraBlackHole
+            0x8067C308,  // CameraDead
+            0x8067DE60,  // CameraRailDemo
+            0x8067E168,  // CameraSpiral (spiral demo)
+            0x8067E1D0,  // CameraSubjective
+            0x8067E238,  // CameraTalk
+        };
+
+        need("check2DMode__5MarioFv", [fc](CpuContext& c) {
+            fc->mario = c.gpr[3];
+            return false;
+        });
+        needAfter(
+            "check2DMode__5MarioFv",
+            [this, fc](CpuContext&) {
+                if (!mMem->isMapped(fc->mario + 0x10, 8)) return;
+                fc->flat = (mMem->read32(fc->mario + 0x10) & 0x100) != 0 || (mMem->read32(fc->mario + 0x14) & 0x400) != 0;
+            },
+            on);
+
+        // While the free camera has the turn, the game's own turns (the D-Pad's 45-degree steps,
+        // its "can't turn" sound) don't happen: the D-Pad turns the free camera instead. C is the
+        // game's own (its camera's reset), and hands the view back to it (createViewMtx below).
+        for (const char* fn : {"testCameraPadTriggerRoundLeft__15CameraLocalUtilFv", "testCameraPadTriggerRoundRight__15CameraLocalUtilFv"}) {
+            need(fn, [on, fc](CpuContext& c) {
+                if (!on() || !fc->live) return false;
+                c.gpr[3] = 0;
+                return true;
+            });
+        }
+        // D-Pad up tilts it too: no first-person view then (MarioFpView's start check)
+        need("testFpViewStartTrigger__2MRFv", [on, fc](CpuContext& c) {
+            if (!on() || !fc->live) return false;
+            c.gpr[3] = 0;
+            return true;
+        });
+        // ... and D-Pad down tilts it, without the game's "can't" beep (CameraDirector::controlCameraSE asks
+        // MR::testCorePadTriggerDown for it, at +0x2FC; other D-Pad down checks, Yoshi's for one, still see it)
+        const u32 seDown = mSyms.addressOf("controlCameraSE__14CameraDirectorFv") + 0x300;
+        need("testCorePadTriggerDown__2MRFl", [on, fc, seDown](CpuContext& c) {
+            if (!on() || !fc->live || c.lr != seDown) return false;
+            c.gpr[3] = 0;
+            return true;
+        });
+
+        // The map check skips the surfaces the game's own camera passes through: the filter
+        // (MR::isCameraCodeThrough) of the view interpolator's binder (director +0x44, its +0x94).
+        const u32 viewSelf = mSyms.addressOf("createViewMtx__14CameraDirectorFv");
+        const u32 rayFn = mSyms.addressOf(
+            "getFirstPolyOnLineToMap__2MRFPQ29JGeometry8TVec3<f>P8TriangleRCQ29JGeometry8TVec3<f>RCQ29JGeometry8TVec3<f>"
+            "PC24CollisionPartsFilterBasePC18TriangleFilterBase");
+        need("createViewMtx__14CameraDirectorFv", [this, on, fc, viewSelf, rayFn](CpuContext& c) {
+            const u32 director = c.gpr[3];
+            auto rd = [this](u32 a) { return static_cast<double>(std::bit_cast<float>(mMem->read32(a))); };
+            auto wr = [this](u32 a, double v) { mMem->write32(a, std::bit_cast<u32>(static_cast<float>(v))); };
+            auto readV = [&](u32 a) { return V{rd(a), rd(a + 4), rd(a + 8)}; };
+            auto writeV = [&](u32 a, V v) { wr(a, v[0]), wr(a + 4, v[1]), wr(a + 8, v[2]); };
+            if (fc->ray.running) {
+                // back from the map check (this frame's eye is already in the pose)
+                if (fc->ray.step(c, viewSelf)) return true;
+                double limit = fc->rayFull;
+                if (!fc->ray.results.empty() && (fc->ray.results[0] & 0xFF)) {
+                    // the eye comes in front of the hit, but not right onto the player
+                    limit = std::clamp(M::len(M::sub(readV(kCamRayHit), fc->rayFrom)) - 60.0, 80.0, fc->rayFull);
+                }
+                fc->pull = limit < fc->pull ? limit : fc->pull + (limit - fc->pull) * 0.08;
+                if (fc->pull < fc->rayFull) {
+                    // pulled in: the eye comes along the line, and the watch point down to the
+                    // player as much (close up, a watch point above him would leave him out of view)
+                    const double t = 1.0 - fc->pull / fc->rayFull;
+                    writeV(fc->rayPose + 0x24, M::add(fc->rayFrom, M::mul(fc->rayDir, fc->pull)));
+                    writeV(fc->rayPose + 0xC, M::add(fc->rayWatch, M::mul(M::sub(fc->rayFrom, fc->rayWatch), t)));
+                }
+                return false;
+            }
+            // the turn input, taken every frame so none piles up while unused
+            const double mouseX = pad.camMouseX.exchange(0), mouseY = pad.camMouseY.exchange(0);
+            const double stickX = std::clamp<double>(pad.camX.load(), -1, 1), stickY = std::clamp<double>(pad.camY.load(), -1, 1);
+            fc->live = false;
+            struct Publish {  // freeCamLive gets this frame's answer once, on the way out
+                std::atomic<bool>& out;
+                const bool& live;
+                ~Publish() { out.store(live, std::memory_order_relaxed); }
+            } publish{freeCamLive, fc->live};
+            if (!on()) {
+                fc->engaged = fc->leaving = false, fc->weight = 0;
+                return false;
+            }
+            if (!mMem->isMapped(director, 0x60)) return false;
+            if (director != fc->director) {
+                const u32 mario = fc->mario;
+                *fc = FreeCam{};
+                fc->director = director, fc->mario = mario;
+            }
+            // the camera man in charge (director +0x18: {elements, capacity, count}), the game's (+0x50)
+            const u32 stack = mMem->read32(director + 0x18), pose = mMem->read32(director + 0x20), game = mMem->read32(director + 0x50);
+            if (!mMem->isMapped(stack, 12) || !mMem->isMapped(pose, 0x58)) return false;
+            const u32 count = mMem->read32(stack + 8), elements = mMem->read32(stack);
+            if (count == 0 || count > 8 || !mMem->isMapped(elements + (count - 1) * 4, 4)) return false;
+            const u32 man = mMem->read32(elements + (count - 1) * 4);
+            bool scene = man != game, flat = fc->flat;
+            u32 vt = 0;
+            if (!scene && mMem->isMapped(game + 0x58, 4)) {
+                const u32 cam = mMem->read32(game + 0x58);
+                vt = mMem->isMapped(cam, 4) ? mMem->read32(cam) : 0;
+                if (vt == kVtCameraSlide) flat = true;
+                for (u32 s : kSceneCameras) scene |= vt == s;
+            }
+            if (scene) return false;  // left as it is, the player's direction kept for after
+            const u32 buttons = mPrevButtons;
+            const bool cDown = (buttons & 0x4000) != 0, cPressed = cDown && !fc->prevC;
+            fc->prevC = cDown;
+
+            const V W = readV(pose + 0xC), Ug = M::unit(readV(pose + 0x18)), E = readV(pose + 0x24);
+            const V G = M::sub(E, W);
+            const double gameDist = M::len(G);
+            if (M::len(Ug) < 0.5 || gameDist < 1.0) return false;
+            const V g = M::mul(G, 1.0 / gameDist);  // the game's eye direction
+            // the camera's target (director +0x3C: {vt, current +4, actor +8, player +12})
+            const u32 holder = mMem->read32(director + 0x3C);
+            const u32 target = mMem->isMapped(holder, 16) ? mMem->read32(holder + 4) : 0;
+            const bool onPlayer = target && target == mMem->read32(holder + 12);
+
+            // The turn this frame, in radians: + yaw looks right, + pitch looks up. The stick's speed
+            // grows with the square of its tilt past a small dead zone, up to about 190 degrees a
+            // second across and 120 up and down, and is smoothed over a few frames.
+            auto curve = [](double v) {
+                const double a = std::fabs(v);
+                if (a < 0.12) return 0.0;
+                const double t = std::min(1.0, (a - 0.12) / 0.88);
+                return std::copysign(t * (0.35 + 0.65 * t), v);
+            };
+            double wantYaw = curve(stickX) * 3.3 / 60.0, wantPitch = curve(stickY) * 2.1 / 60.0;
+            if (buttons & 0x1) wantYaw -= 2.4 / 60.0;  // D-Pad left / right
+            if (buttons & 0x2) wantYaw += 2.4 / 60.0;
+            if (buttons & 0x8) wantPitch += 1.6 / 60.0;  // D-Pad up / down (up looks up)
+            if (buttons & 0x4) wantPitch -= 1.6 / 60.0;
+            fc->yawVel += (wantYaw - fc->yawVel) * 0.35;
+            fc->pitchVel += (wantPitch - fc->pitchVel) * 0.35;
+            if (std::fabs(fc->yawVel) < 1e-5) fc->yawVel = 0;
+            if (std::fabs(fc->pitchVel) < 1e-5) fc->pitchVel = 0;
+            const double yaw = fc->yawVel + mouseX, pitch = fc->pitchVel + mouseY;
+            const bool turning = yaw != 0 || pitch != 0;
+
+            if (flat) {
+                if (fc->engaged && !fc->leaving) {
+                    fc->leaving = true;
+                    log("[freecam] 2D section: back to the game's camera");
+                }
+            } else {
+                fc->live = true;
+                if (turning && (!fc->engaged || fc->leaving)) {
+                    if (!fc->engaged) fc->dir = g, fc->up = Ug;
+                    fc->engaged = true, fc->leaving = false;
+                    log("[freecam] turned by the player");
+                }
+            }
+            if (!fc->engaged) {
+                fc->weight = 0, fc->pull = 1e9;
+                if (trace && mMmio.viFrames() >= fc->logVi + 60) {
+                    fc->logVi = mMmio.viFrames();
+                    char b[160];
+                    std::snprintf(b, sizeof b, "[freecam] game camera vt %08X%s", static_cast<unsigned>(vt), flat ? " (2D)" : "");
+                    log(b);
+                }
+                return false;
+            }
+
+            // Up is against the player's gravity (CameraTargetPlayer +0x3C), not the game camera's
+            // up, which some cameras tilt (swimming: turned around, the view would roll over). It
+            // eases there, so a change of gravity turns the view smoothly, and the player's direction
+            // is carried along with it (walking around a planet).
+            V want = Ug;
+            if (onPlayer && mMem->isMapped(target + 0x3C, 12)) {
+                const V gravity = readV(target + 0x3C);
+                if (M::len(gravity) > 0.5) want = M::unit(M::mul(gravity, -1.0));
+            }
+            {
+                V axis = M::cross(fc->up, want);
+                double s = M::len(axis);
+                const double angle = std::atan2(s, M::dot(fc->up, want)), step = std::min(angle, 0.02 + angle * 0.15);
+                if (s < 1e-7 && angle > 1.0) {  // turned right over: around the side
+                    axis = M::cross(fc->up, fc->dir), s = M::len(axis);
+                    if (s < 1e-7) axis = M::cross(fc->up, std::fabs(fc->up[0]) < 0.9 ? V{1, 0, 0} : V{0, 0, 1}), s = M::len(axis);
+                }
+                if (s > 1e-7 && step > 0) {
+                    const V k = M::mul(axis, 1.0 / s);
+                    fc->up = M::unit(M::rot(fc->up, k, step));
+                    fc->dir = M::unit(M::rot(fc->dir, k, step));
+                }
+            }
+            const V U = fc->up;
+            double elev = 0;
+            V flatDir;
+            if (!M::split(fc->dir, U, elev, flatDir)) {
+                // straight above or below: the game's side (or any) for the horizontal part
+                if (!M::split(g, U, elev, flatDir)) flatDir = M::unit(M::cross(U, std::fabs(U[0]) < 0.9 ? V{1, 0, 0} : V{0, 0, 1}));
+                elev = std::asin(std::clamp(M::dot(fc->dir, U), -1.0, 1.0));
+            }
+            if (fc->leaving) {
+                // ease toward the game's eye direction, then hand it back
+                const V axis = M::cross(fc->dir, g);
+                const double s = M::len(axis), angle = std::atan2(s, M::dot(fc->dir, g));
+                const double step = std::min(angle, 0.03 + angle * 0.12);
+                if (s > 1e-7) fc->dir = M::unit(M::rot(fc->dir, M::mul(axis, 1.0 / s), step));
+                fc->weight = std::max(0.0, fc->weight - 0.06);
+                if (angle - step < 0.004 && fc->weight <= 0) {
+                    fc->engaged = fc->leaving = false;
+                    return false;
+                }
+            } else {
+                fc->weight = std::min(1.0, fc->weight + 0.06);
+                if (cPressed && wantYaw == 0 && wantPitch == 0 && mouseX == 0 && mouseY == 0) {
+                    // C (not while steering; a turn still gliding to a stop is dropped): back to the
+                    // game's own camera (its default view here), eased like a 2D section's
+                    fc->yawVel = fc->pitchVel = 0;
+                    fc->leaving = true;
+                    log("[freecam] C: back to the game's camera");
+                }
+                // yaw: looking right turns the eye clockwise seen from above (negative around up)
+                flatDir = M::unit(M::rot(flatDir, U, -yaw));
+                fc->turned += std::fabs(yaw);
+                // pitch: looking up lowers the eye (and past kTiltFrom tilts the view, below); kept
+                // between 30 degrees below and 75 above the player (a game angle outside that is
+                // left alone until turned back inside)
+                constexpr double kLow = -30.0 * 3.14159265358979 / 180.0, kHigh = 75.0 * 3.14159265358979 / 180.0;
+                double e2 = elev - pitch;
+                if (e2 > kHigh && e2 > elev) e2 = std::max(elev, kHigh);
+                if (e2 < kLow && e2 < elev) e2 = std::min(elev, kLow);
+                fc->dir = M::unit(M::join(e2, flatDir, U));
+            }
+
+            // the pivot: the player, at the height of the game's watch point (kept near the player)
+            V pivot = W, rayFrom = W;
+            {
+                u32 at = 0;
+                if (onPlayer && mMem->isMapped(target + 0x14, 4)) {
+                    const u32 actor = mMem->read32(target + 0x14);
+                    if (mMem->isMapped(actor + 0x63C, 12)) at = actor + 0x63C;
+                } else if (target == director + 0x184) {
+                    at = target + 0x44;  // watching a teammate (coop_world.cpp's spectate target)
+                }
+                if (at) {
+                    const V P = readV(at);
+                    pivot = M::add(P, M::mul(U, std::clamp(M::dot(M::sub(W, P), U), -50.0, 350.0)));
+                    rayFrom = M::add(P, M::mul(U, 100.0));  // about the player's middle
+                }
+            }
+            const double dist = std::clamp(gameDist, 500.0, 2400.0);
+            const double w = fc->weight * fc->weight * (3 - 2 * fc->weight);  // smoothstep
+            V watch = M::add(W, M::mul(M::sub(pivot, W), w));
+            const double d = gameDist + (dist - gameDist) * w;
+            // Looking up past kTiltFrom (the eye a little below the player), the eye stays at that
+            // height and the view tilts up instead, the watch point rising as if the eye had gone
+            // on down: the sky comes into view, the player at the bottom, the eye out of the ground.
+            constexpr double kTiltFrom = -12.0 * 3.14159265358979 / 180.0;
+            V eyeDir = fc->dir;
+            double rise = 0;
+            {
+                double e = 0;
+                V level;
+                if (M::split(fc->dir, U, e, level) && e < kTiltFrom) {
+                    eyeDir = M::unit(M::join(kTiltFrom, level, U));
+                    rise = d * (std::cos(kTiltFrom) * std::tan(-e) + std::sin(kTiltFrom)) * w;
+                }
+            }
+            const V eye = M::add(watch, M::mul(eyeDir, d));
+            watch = M::add(watch, M::mul(U, rise));
+            writeV(pose + 0xC, watch);
+            writeV(pose + 0x24, eye);
+            const V upOut = M::unit(M::add(Ug, M::mul(M::sub(U, Ug), w)));
+            writeV(pose + 0x18, M::len(upOut) > 0.5 ? upOut : U);
+            if (trace && mMmio.viFrames() >= fc->logVi + 60) {
+                fc->logVi = mMmio.viFrames();
+                char b[200];
+                std::snprintf(b, sizeof b, "[freecam] vt %08X elev %.0f turned %.0f deg, dist %.0f (game %.0f) pull %.0f%s", static_cast<unsigned>(vt),
+                              std::asin(std::clamp(M::dot(fc->dir, U), -1.0, 1.0)) * 57.2958, fc->turned * 57.2958, d, gameDist,
+                              std::min(fc->pull, 99999.0), fc->leaving ? " leaving" : "");
+                log(b);
+            }
+            // Walls and the ground: the line from the player to the eye is checked against the map
+            // first (the game's own check, after this, only nudges the eye out of a surface it
+            // touches, so turned under the ground or behind a wall the view would be inside them).
+            const V toEye = M::sub(eye, rayFrom);
+            const double full = M::len(toEye);
+            const u32 interp = mMem->read32(director + 0x44);
+            const u32 binder = mMem->isMapped(interp + 0x94, 4) ? mMem->read32(interp + 0x94) : 0;
+            const u32 filter = mMem->isMapped(binder, 4) ? mMem->read32(binder) : 0;
+            if (!viewSelf || !rayFn || full < 1.0 || !mMem->isMapped(filter, 4)) return false;
+            fc->rayPose = pose, fc->rayFrom = rayFrom, fc->rayDir = M::mul(toEye, 1.0 / full), fc->rayFull = full, fc->rayWatch = watch;
+            writeV(kCamRayFrom, rayFrom);
+            writeV(kCamRayMove, toEye);
+            fc->ray.start({{rayFn, {kCamRayHit, 0, kCamRayFrom, kCamRayMove, 0, filter}}});
+            return fc->ray.step(c, viewSelf);
         });
     }
 
@@ -1653,7 +2038,9 @@ void Machine::cutsceneFastForward(u32& buttons) {
     else if (!mPlusSinceVi) mPlusSinceVi = vi;
     const bool longHold = mPlusSinceVi && vi >= mPlusSinceVi + kHoldFrames;
     const bool paused = vi <= pauseMenuVi.load(std::memory_order_relaxed) + 2;
-    if (qolValue(Qol::SkipCutscenes) != 0 && (buttons & kButtonPlus) && (longHold || mCutsceneTurbo.load(std::memory_order_relaxed)) && !paused) {
+    // In a Hide and Seek round, cutscenes and talk that hold the player run fast by themselves, + held or not
+    const bool party = coopPartySkipping();
+    if (((qolValue(Qol::SkipCutscenes) != 0 && (buttons & kButtonPlus) && (longHold || mCutsceneTurbo.load(std::memory_order_relaxed))) || party) && !paused) {
         const bool demo = mDemoDirector && vi <= mDemoDirVi + 2 && mMem->isMapped(mDemoDirector + 0x12, 1) &&
                           mMem->read8(mDemoDirector + 0x12) != 0;
         const bool talk = vi <= mTalkVi + 2;

@@ -26,7 +26,7 @@ enum class Qol : int {
     SkipCutscenes,// A or Start skips a cutscene the game lets you skip once seen (boss intros), even the first time;
                   // holding Start fast-forwards the others and talks
     AimAssist,    // gamepad pointer without gyro: off, light, strong
-    FreeCamera,   // holding D-pad left/right turns the camera smoothly
+    FreeCamera,   // the D-Pad and the mouse (middle button) turn the camera freely (off: the game's camera)
     PauseRestart, // in a stage's pause menu, - (Minus) asks to restart the stage
     PauseSwitch,  // in a stage's pause menu, 1 asks to switch between Mario and Luigi
     ButtonPrompts,// button icons in text: auto (last device used), wii, xbox, playstation, switch, keyboard
@@ -43,6 +43,7 @@ enum class Qol : int {
     GreenRadar,   // a chime that quickens near a Green Star you don't have yet
     Odyssey,      // a Power Star (not a Grand Star) is kept and saved, and play goes on in the stage
     AudioEffects, // the sound DSP's echo lines, per-voice filters and oscillator voices
+    PowerUps,     // Wii Remote 1 and 2 switch power-ups during play (off by default; last: kMsgQol sends these in order)
     Count
 };
 constexpr int kQolCount = static_cast<int>(Qol::Count);
@@ -69,7 +70,7 @@ inline constexpr std::array<QolInfo, kQolCount> kQolTable = {{
     {"skip_intros", "Skip galaxy intros", {"off", "on"}, {"Off", "On"}, 2, 1},  // on by default
     {"skip_cutscenes", "Skip cutscenes", {"off", "on"}, {"Off", "On"}, 2, 1},  // on by default
     {"aim_assist", "Pointer aim assist", {"off", "light", "strong"}, {"Off", "Light", "Strong"}, 3, 1},  // light by default
-    {"free_camera", "Smooth camera turning", {"off", "on"}, {"Off", "On"}, 2, 1},  // on by default
+    {"free_camera", "Free camera", {"off", "on"}, {"Off", "On"}, 2, 1},  // on by default
     {"pause_restart", "Pause: - restarts stage", {"off", "on"}, {"Off", "On"}, 2, 1},  // on by default
     {"pause_switch", "Pause: 1 swaps Luigi", {"off", "on"}, {"Off", "On"}, 2, 1},  // always on
     {"button_prompts", "Button icons", {"auto", "wii", "xbox", "playstation", "switch", "keyboard"},
@@ -86,10 +87,11 @@ inline constexpr std::array<QolInfo, kQolCount> kQolTable = {{
     {"comet_mode", "Comet mode", {"off", "daredevil", "speedy", "both"}, {"Off", "Daredevil", "Speedy", "Daredevil + Speedy"}, 4, 0},
     {"comet_time", "Speedy time", {"60", "90", "120", "180", "240", "300", "420", "600"},
      {"1:00", "1:30", "2:00", "3:00", "4:00", "5:00", "7:00", "10:00"}, 8, 4},
-    {"bank_limit", "Star Bit bank limit", {"65535", "9999"}, {"65,535", "9,999"}, 2, 0},  // raised by default (asked for)
+    {"bank_limit", "Star Bit bank limit", {"65535", "9999"}, {"65,535", "9,999"}, 2, 0},  // always 65,535 (asked for)
     {"green_radar", "Green Star radar", {"off", "on"}, {"Off", "On"}, 2, 0},
     {"odyssey", "Odyssey mode", {"off", "on"}, {"Off", "On"}, 2, 0},
     {"audio_effects", "Audio effects", {"on", "off"}, {"On", "Off"}, 2, 0},
+    {"powerup_switcher", "Power-up switcher", {"off", "on"}, {"Off", "On"}, 2, 0},
 }};
 
 // The Settings > Gameplay page's explanation line for each option, in table order.
@@ -104,7 +106,7 @@ inline constexpr std::array<const char*, kQolCount> kQolHelp = {{
     "A or Start skips a galaxy's opening fly-in, even on your first visit.",
     "A or Start skips boss intros, even the first time. Holding Start fast-forwards other cutscenes and talks.",
     "Gently pulls the pointer toward nearby targets while you aim with the gamepad stick.",
-    "Holding the D-Pad left or right turns the camera smoothly instead of in steps.",
+    "The D-Pad, or the mouse with its middle button held, turns the camera all the way around and up and down, and it stays there. C puts it back to the game's own camera. 2D sections keep the game's camera. D-Pad up tilts it instead of the first-person view.",
     "In a stage's pause menu, - (Minus) asks to restart the stage.",
     "In the pause menu, on the World Map or on the Starship, button 1 asks to switch Mario and Luigi.",
     "Which controller's button pictures the game shows. Auto follows the device you used last.",
@@ -121,6 +123,7 @@ inline constexpr std::array<const char*, kQolCount> kQolHelp = {{
     "A soft chime plays near a Green Star you don't have yet, faster as you get closer.",
     "Grabbing a Power Star saves it and lets you keep exploring the stage; leave from the pause menu. Grand Stars end the stage as usual.",
     "The game's echo (reverb), muffling filters (underwater, distance) and synthesized tones. Off plays every sound dry, as before.",
+    "Press 2 (or 1) during play to switch to the next (or previous) power-up: Normal, Fire, Ice (only with its files added as a mod), Bee, Spring, Boo, Cloud, Rock, Flying and Rainbow Star. Applies when a stage starts. Solo play only: it's off while you host or join co-op.",
 }};
 
 inline const QolInfo& qolInfo(Qol q) { return kQolTable[static_cast<int>(q)]; }
@@ -128,27 +131,38 @@ inline const QolInfo& qolInfo(Qol q) { return kQolTable[static_cast<int>(q)]; }
 // Options that are always on now (asked for): they have no row on the Gameplay page, and the
 // settings file can't turn them off (LauncherSettings::load puts them back to the table's default,
 // which is their "on").
-inline constexpr std::array<Qol, 8> kQolAlwaysOn = {{Qol::FastText, Qol::BackupOnSave, Qol::FreeCamera, Qol::PauseRestart, Qol::PauseSwitch,
+inline constexpr std::array<Qol, 8> kQolAlwaysOn = {{Qol::FastText, Qol::BackupOnSave, Qol::PauseRestart, Qol::PauseSwitch, Qol::BankLimit,
                                                      Qol::FastBank, Qol::KeepMedals, Qol::QuickPause}};
 constexpr bool qolAlwaysOn(int i) {
     for (Qol q : kQolAlwaysOn)
         if (static_cast<int>(q) == i) return true;
     return false;
 }
+// The power-up switcher is in test builds only (CMake G2C_POWERUP_SWITCHER), not official releases.
+#ifdef G2C_POWERUP_SWITCHER
+inline constexpr bool kPowerUpSwitcher = true;
+#else
+inline constexpr bool kPowerUpSwitcher = false;
+#endif
+constexpr bool qolHidden(int i) { return qolAlwaysOn(i) || (!kPowerUpSwitcher && i == static_cast<int>(Qol::PowerUps)); }
 // The options the Gameplay page shows, in table order.
-inline constexpr int kQolShownCount = kQolCount - static_cast<int>(kQolAlwaysOn.size());
+inline constexpr int kQolShownCount = [] {
+    int n = 0;
+    for (int i = 0; i < kQolCount; i++) n += qolHidden(i) ? 0 : 1;
+    return n;
+}();
 inline constexpr std::array<int, kQolShownCount> kQolShown = [] {
     std::array<int, kQolShownCount> out{};
     int n = 0;
     for (int i = 0; i < kQolCount; i++)
-        if (!qolAlwaysOn(i)) out[n++] = i;
+        if (!qolHidden(i)) out[n++] = i;
     return out;
 }();
 
 // Online co-op: the options the host decides for everyone (stage rules, pace, what reaches the
 // shared save). The others stay each player's own.
-inline constexpr std::array<Qol, 9> kQolHost = {{Qol::CosmicGuide, Qol::SkipIntros, Qol::SkipCutscenes, Qol::KeepMedals, Qol::NonStopGreen,
-                                                 Qol::CometMode, Qol::CometTime, Qol::BankLimit, Qol::Odyssey}};
+inline constexpr std::array<Qol, 10> kQolHost = {{Qol::CosmicGuide, Qol::SkipIntros, Qol::SkipCutscenes, Qol::KeepMedals, Qol::NonStopGreen,
+                                                  Qol::CometMode, Qol::CometTime, Qol::BankLimit, Qol::Odyssey, Qol::PowerUps}};
 constexpr bool qolHostDecides(int i) {
     for (Qol q : kQolHost)
         if (static_cast<int>(q) == i) return true;

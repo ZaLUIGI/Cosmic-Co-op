@@ -16,6 +16,7 @@
 #   WORLD_TEST_A/B="stargot:1@80" (G2C_WORLD_TEST; "hurt[:fire|electric|freeze]@t": an enemy's hit), WARP_TO_A/B="0@70" (G2C_WARP_TO), G2C_SHOW_PLAYERS=1 (the Tab list)
 #   STILL=1 (nobody moves), MOVES_B_EXTRA=",45:lx=1,45.9:lx=0" (more input for B; MOVES_A_EXTRA for A), SHOTS_ALL=t1,t2,...
 #   (the same moments on both copies: B's times are shifted by JOIN_DELAY)
+#   DISCORD_REAL=1 (the copies show on this PC's real Discord; by default only G2C_DISCORD_PIPE stand-ins do)
 #   QOL_A=yoshi_color=blue QOL_B=toad_color=purple (more settings for A / B, as G2C_QOL takes them)
 #   G2C_EXE=<path> (another build of Galaxy2Coop.exe: one in a second folder while bin/ is in use)
 #   ROOM=1 (host with a room code through tools/coop_relay, B joins with it), FORCE_RELAY=1 (B only through the relay)
@@ -24,8 +25,14 @@
 #   RELAY_PORT=27017 (with ROOM=1: the relay on another port than 27016), HOST_PORT=27215 (the host on another port than 27015)
 #   RELAY_LIST=127.0.0.1:27099,127.0.0.1:27017 (with ROOM=1: the games get this room-server list, tried in order; default the one relay),
 #   RELAY_LATE_PORT=27017 (a second relay, started once the host has its code: so a joiner whose list starts elsewhere falls through to it)
+#   KEYS_A="a66:return,a68:w" / KEYS_B (G2C_INPUT_SCRIPT with a main-menu-independent clock: "a<s>:<key>" s seconds after start, "^w" a release),
+#   ENV_A="G2C_CHAT_TEST=71:hello" / ENV_B (text typed into the chat box at that second, as text input events)
+#   STARS=race (the host's Stars setting Race; default shared)
 #   FREE_ROAM=1 (the host's mode Free Roam: B starts on its own, follows no one; default Shared Campaign)
-#   CHAR_C=peach (a third copy, C, joins like B, 2 s after it; QOL_C, WORLD_TEST_C, MOVES_C=",t:axis=v,...",
+#   PARTY="hideseek:TropicalResortGalaxy:1;hide=8;seek=40;seeker=0" (G2C_PARTY on A: a Hide and Seek party that starts its first
+#   round by itself, `start=<s>` (default 15 s) once B is here; seeker=<id> picks the first seeker; WARP_TO_A="1@70" puts a seeker A
+#   on hider B; WORLD_TEST_B="hs:claim:0@70" has B claim a catch with player 0; the [party] lines are in the summary)
+#   CHAR_C=peach (a third copy, C, joins like B, 2 s after it or JOIN_DELAY_C=<s>; QOL_C,WORLD_TEST_C, WARP_TO_C, MOVES_C=",t:axis=v,...",
 #   ENV_C="G2C_PICK=2900:rosalina G2C_AUTO_YES=1": more environment for C only)
 #   JOIN_DELAY=60 tools/coop_loopback_test.sh ...   (B joins once A is in the Starship: A shows B
 #                                                  with a spare puppet; B runs and jumps, A takes
@@ -50,6 +57,10 @@ WHO="a b"
 for who in $WHO; do
     mkdir -p "$W/$who"
     [ -f "$W/$who/settings.ini" ] || echo "window_mode=windowed" > "$W/$who/settings.ini"
+    # test copies stay off the real Discord status (the owner's): G2C_DISCORD_PIPE stand-ins in its ENV_, or DISCORD_REAL=1, keep it on
+    envw="ENV_${who^^}"; envw="${!envw:-}"
+    sed -i '/^discord_status=/d' "$W/$who/settings.ini"
+    case "$envw" in *G2C_DISCORD_PIPE*) ;; *) [ -n "${DISCORD_REAL:-}" ] || echo "discord_status=0" >> "$W/$who/settings.ini" ;; esac
     if [ -n "$CLASSIC" ] && [ ! -d "$W/$who/nand" ]; then
         mkdir -p "$W/$who/nand"
         cp -r "$REPO/bin/saves/profile1/." "$W/$who/nand/"
@@ -61,9 +72,13 @@ for who in $WHO; do
     # the host's mode: Shared Campaign (B follows A's stage), or Free Roam with FREE_ROAM=1
     sed -i '/^coop_mode=/d' "$W/$who/settings.ini"
     echo "coop_mode=$([ -n "${FREE_ROAM:-}" ] && echo free_roam || echo shared_campaign)" >> "$W/$who/settings.ini"
+    # the host's Stars setting: shared (default) or STARS=race (the Race scoreboard)
+    sed -i '/^coop_stars=/d' "$W/$who/settings.ini"
+    echo "coop_stars=${STARS:-shared}" >> "$W/$who/settings.ini"
 done
 export SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1
 export G2C_NO_UPNP=1  # tests never touch the real router
+[ -z "${SOUND:-}" ] && export G2C_MUTE=1  # copies are silent (SOUND=1 to hear them)
 # A's save profile; B's saves folder starts empty (its listing is compared at the end)
 PROFILE_A="${PROFILE_A:-}"
 if [ -z "$CLASSIC" ] && [ -z "$PROFILE_A" ]; then
@@ -93,9 +108,11 @@ launch() {  # who, character, window x, vpad, args...
     local extra warp
     local wtest wto
     if [ "$who" = a ]; then extra="${QOL_A:-}" warp="${WARP_A:-${WARP:-Starship}}" wtest="${WORLD_TEST_A:-}" wto="${WARP_TO_A:-}"
-    elif [ "$who" = c ]; then extra="${QOL_C:-}" warp="" wtest="${WORLD_TEST_C:-}" wto=""
+    elif [ "$who" = c ]; then extra="${QOL_C:-}" warp="" wtest="${WORLD_TEST_C:-}" wto="${WARP_TO_C:-}"
     else extra="${QOL_B:-}" warp="${WARP_B:-}" wtest="${WORLD_TEST_B:-}" wto="${WARP_TO_B:-}"; fi
     [ -n "$CLASSIC" ] && [ "$who" = b ] && warp="${WARP_B:-${WARP:-Starship}}"
+    [ "$who" = a ] && [ -n "${KEYS_A:-}" ] && KEYS="$KEYS_A"
+    [ "$who" = b ] && [ -n "${KEYS_B:-}" ] && KEYS="$KEYS_B"
     local saves=(G2C_SAVES_DIR="$(cygpath -w "$W/$who/saves")")
     [ -n "$CLASSIC" ] && saves=(G2C_NAND="$(cygpath -w "$W/$who/nand")")
     local envx=()
@@ -110,6 +127,7 @@ launch() {  # who, character, window x, vpad, args...
         G2C_WINDOW_SIZE=${WIN_SIZE:-900x506} G2C_WINDOW_POS=$x,60 G2C_IGNORE_MOUSE=1 G2C_COOP_LOG=1 G2C_GUI_STATS=1 G2C_NO_CRASH_BOX=${G2C_NO_CRASH_BOX:-1} \
         "$EXE" "$@" > "$W/$who/out$RUN.log" 2>&1 &)
 }
+[ -n "${PARTY:-}" ] && ENV_A="${ENV_A:-} G2C_PARTY=$PARTY"
 JOIN_DELAY="${JOIN_DELAY:-2}"
 if [ "$JOIN_DELAY" -gt 10 ]; then
     # mid-stage: B moves; A's screenshots while B does (B's 40..60 s, on A's clock)
@@ -167,10 +185,12 @@ if [ -n "${ROOM:-}" ]; then
     [ "${PUBLIC:-}" = 1 ] && JOIN_ARGS=(--join-public --relay "$RELAY_LIST")
     [ -n "${FORCE_RELAY:-}" ] && JOIN_ARGS+=(--force-relay)
 fi
+# NO_JOIN_B=1: B starts at the main menu without joining (it joins some other way: a Discord join, testing)
+[ -n "${NO_JOIN_B:-}" ] && JOIN_ARGS=()
 # the joining player never sees a file select (it starts in the host's save by itself)
 SHOTS="$SHOTS_B" KEYS="" launch b "$CHAR_B" 930 "0:attach$MOVES_B" "${JOIN_ARGS[@]}" --name "$NAME_B"
 if [ -n "$CHAR_C" ]; then
-    sleep 2
+    sleep "${JOIN_DELAY_C:-2}"  # (JOIN_DELAY_C=<s>: C joins that much after B, mid-round say)
     SHOTS_C="$(echo "$SHOTS_B" | tr ',' '\n' | awk '{printf "%s%.3f", (NR > 1 ? "," : ""), $1 - 2}')"
     SHOTS="$SHOTS_C" KEYS="" launch c "$CHAR_C" 470 "0:attach${MOVES_C:-}" "${JOIN_ARGS[@]}" --name "$NAME_C"
 fi
@@ -182,7 +202,7 @@ powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name LIK
 sleep 2
 for who in $WHO; do
     echo "== $who"
-    grep -hE "\[coop\] (making|puppet|spare|sending|sent|the host's save|joining the public|room code|room server|room [A-Z0-9]{6}:|no longer|Hosting|Joined|.* shown by)|\[autofile\]|\[profiles\] the game boots|\[cover\]" "$W/$who/game$RUN.log" "$W/$who/out$RUN.log"
+    grep -hE "\[coop\] (making|puppet|spare|sending|sent|the host's save|joining the public|room code|room server|room [A-Z0-9]{6}:|no longer|Hosting|Joined|.* shown by)|\[party\]|\[autofile\]|\[profiles\] the game boots|\[cover\]" "$W/$who/game$RUN.log" "$W/$who/out$RUN.log"
     grep -hE "\[coop\]   (player|tag)" "$W/$who/game$RUN.log" | tail -2
     grep -E "^\[gui\] [0-9.]+ VI" "$W/$who/out$RUN.log" | tail -1
     ls "$W/$who/shots$RUN"

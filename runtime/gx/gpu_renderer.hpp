@@ -14,6 +14,7 @@
 
 #include <SDL3/SDL_gpu.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -99,6 +100,7 @@ public:
     }
 
     u64 flushes = 0;
+    u64 submits = 0;  // command buffers submitted (flushes and peek snapshots)
     u64 readbacks = 0;
     u64 gpuCopies = 0;
     u64 uploadBytes = 0;
@@ -112,6 +114,19 @@ public:
     u64 cpuXfWhy[6] = {};
     u64 cpuXfZeroMtx = 0;  // of [3]: the vertex's position matrix all zero
     u64 uploadVertexBytes = 0, uploadIndexBytes = 0, uploadXfBytes = 0, uploadTextureBytes = 0;  // parts of it
+    u64 texHashes = 0, texHashBytes = 0;  // textures hashed (cache and EFB-copy checks) and their bytes
+    // Monitor mode (stats): frames recorded and replayed, pictures replayed (of them interpolated), draws
+    // replayed, and render-thread ticks (prof::now) spent [0] recording a frame's flushes, in its replays
+    // [1] matching its draws with the frame before, [5] uploading its vertices, and for the pictures
+    // [6] setting each pass up, [2] interpolating, [3] the near/far check, [4] drawing.
+    u64 replayFrames = 0, replayPictures = 0, replayBetween = 0, replayDraws = 0, replayTicks[7] = {};
+    // What the window showed (presentDue runs once a window frame, on the window thread): window
+    // frames, those that showed a new picture, pictures replaced before any window frame showed them,
+    // and how many window frames each picture stayed up (1, 2, 3, 4, 5 or more).
+    u64 screenFrames = 0, screenNew = 0, screenSkipped = 0, screenHeld[5] = {};
+    // The time between pictures (ms): when the render thread finished them, and when they were due on
+    // screen (its display time; the same in 60 mode, where a picture is due when it is done).
+    std::vector<float> takeArrivals(std::vector<float>* due = nullptr);
     std::string specStats() const;  // specialised TEV shaders: in use, compiled, from disk, failed
 
 private:
@@ -190,6 +205,9 @@ private:
     // recorded as its flushes ("passes") and, once it is complete, replayed on the GPU with
     // matrices interpolated from the previous frame, ending with an exact replay of the frame
     // itself, so the EFB and the last picture are the real ones. Costs one frame of latency.
+    // Recording draws nothing unless the EFB is read before the frame ends (drawRecorded); the
+    // replays upload a frame's vertices and indices once (uploadFrame), then each picture sends only
+    // its XF data.
     struct ReplayPass {
         std::vector<Draw> draws;
         std::vector<Vertex> verts;
@@ -200,9 +218,13 @@ private:
         bool hasJob = false;
         CopyJob job{};
         std::vector<u32> cpuPathMats;  // matrices of draws that went through the CPU clipping path
+        std::vector<u64> keys;         // drawKey of each GPU-XF draw (0 for the others), made once
+        bool drawn = false;            // drawn while recorded: the EFB was read before the frame ended
+        u32 vboAt = 0, rawAt = 0, iboAt = 0;  // where uploadFrame put its vertices and indices (bytes)
     };
     struct XfMatch {
         u32 curRow, prevPass, prevRow, nPos, nTex;
+        u32 draw, prevDraw;  // the pair of draws (index in each pass)
     };
     struct QueuedFrame {
         u64 at = 0;
@@ -210,10 +232,25 @@ private:
         std::vector<u32> px;
     };
     void capturePass(const CopyJob* job);
+    void drawRecorded();  // draws this frame's passes recorded so far and not drawn yet
+    bool uploadFrame();   // the recorded frame's vertices and indices into mReplayVbo / mReplayIbo
     static u64 drawKey(const Draw& d, const std::vector<u8, NoInitAllocator<u8>>& raw);
+    // table: drawKey -> (pass, draw) of the previous frame's GPU-XF draws.
     void matchPass(const std::unordered_map<u64, std::vector<std::pair<u32, u32>>>& table, std::unordered_map<u64, std::vector<char>>& used, const ReplayPass& cur, std::vector<XfMatch>& out) const;
     void replayFrame();
     void updatePictures();
+    u64 displayBase();  // this guest frame's place on the steady 60 Hz display schedule
+    // The window's frame clock, from presentDue's calls (one a window frame, just after the wait for
+    // the compositor): when they come (smoothed) and how often (the median of the last 31 gaps).
+    // period 0: unknown (no window frames lately, or not between 3 and 34 ms apart).
+    void windowClock(u64& phase, u64& period) const;
+    static u64 nextWindowMid(u64 at, u64 phase, u64 period);
+    u64 snapToWindow(u64 at);
+    std::atomic<u64> mWinPhaseNs{0}, mWinPeriodNs{0};
+    u64 mWinPhase = 0, mWinLast = 0;   // window thread
+    u64 mLastSlot = 0;                 // render thread: the middle of the window frame last given a picture
+    std::array<u64, 31> mWinGaps{};
+    u32 mWinGapCount = 0;
     u32 mFrameMultiple = 1;
     u32 mPictures = 0, mPictureHold = 0;         // pictures per guest frame right now (adapts to load)
     u32 mPictureDropHold = 0;                    // frames before another picture may be dropped
@@ -224,6 +261,12 @@ private:
     double mBusyAvg = 0.0;
     bool mReplaying = false, mHoldXfb = false;
     std::vector<ReplayPass> mCurFrame, mPrevFrame;
+    std::vector<ReplayPass> mSparePasses;        // older frames' passes, kept for their vectors' room
+    const ReplayPass* mResident = nullptr;       // flush() draws this pass (a replay) from the buffers below
+    SDL_GPUBuffer* mReplayVbo = nullptr;
+    SDL_GPUBuffer* mReplayIbo = nullptr;
+    SDL_GPUTransferBuffer* mReplayUp = nullptr;
+    u32 mReplayVboSize = 0, mReplayIboSize = 0, mReplayUpSize = 0;
     std::vector<SDL_GPUTexture*> mFrameRelease;  // replaced textures still used by the recording
     std::vector<u8> mRowSeen;
     std::vector<u32> mCpuPathMats;
@@ -248,6 +291,9 @@ private:
     std::vector<Picture> mPics;                  // frameLock
     std::deque<std::pair<u64, int>> mPicQueue;   // (display time, picture), frameLock
     int mPicCurrent = -1;                        // frameLock
+    u32 mPicHeld = 0;                            // window frames the current picture has been up
+    u64 mLastArrival = 0, mLastDue = 0;          // frameLock: the last picture's times (screen stats)
+    std::vector<float> mArrivals, mDues;         // frameLock
     u32 mPicNext = 0;
     int acquirePicture(u32 w, u32 h);            // render thread
     SDL_GPUShader* mVs = nullptr;     // unused (kept for the destructor)
@@ -413,11 +459,44 @@ private:
     bool mSnapHasColor = false, mSnapPendingColor = false;
     u32 mSnapW = 0, mSnapH = 0, mSnapSeqIssued = 0, mSnapSeqPending = 0, mSnapSeqDone = 0, mSnapWaitedSeq = 0;
     bool mTokenSnapshot = false;  // this frame's peek snapshot was taken at a draw-sync token
-    SDL_GPUTransferBuffer* mSnapDown = nullptr;
+    // Two readback buffers used in turn. The finished one stays mapped (mSnapMapped) and peeks read
+    // their pixels straight from it: copying all 1.3 MB of it out cost the guest thread 6-7% of its
+    // time. The next readback goes into the other one. (Keeping it mapped is safe: SDL's Vulkan
+    // defragmentation, which could move a buffer, is off in our SDL build; see CMakeLists.txt.)
+    SDL_GPUTransferBuffer* mSnapDown[2] = {};
+    int mSnapPendBuf = 0;           // the buffer the readback in flight writes
+    int mSnapMappedBuf = -1;        // the finished one, mapped at mSnapMapped (-1: none)
+    const u8* mSnapMapped = nullptr;
+    std::size_t mSnapDepthAt = 0;   // where depth starts in it (colour comes first)
+    void unmapSnapshotLocked();
     SDL_GPUFence* mSnapFence = nullptr;
+    // G2C_GPU_BATCH=1 (trial, off by default): one command buffer a picture; flushes record into it
+    // and only those that need the GPU's result (a picture, a readback) submit it. Each flush cycles
+    // the upload buffers inside a command buffer not yet submitted, so SDL makes a new copy of each
+    // every flush and keeps them all: 16 GB in Yoshi Star Galaxy. By default every flush submits its
+    // own, as in 0.9.5. takeCmd(): the pending one, or a new one; submitPending(): it, now.
+    SDL_GPUCommandBuffer* mPendingCmd = nullptr;
+    u32 mPendingFlushes = 0;  // flushes recorded into it (submitted after 32 without a picture)
+    SDL_GPUCommandBuffer* takeCmd();
+    void submitPending();
+    // Command buffers submitted with no wait for their result (pictures, flushes), oldest first, by
+    // their fences, with the bytes of buffers their flushes hold. Each flush maps mUp and uploads to
+    // mVbo, mIbo, mXfBuf and mRawVbo with SDL's cycling: while an earlier flush that used one is not
+    // done on the GPU (submitted, or still in mPendingCmd), SDL makes a whole new copy, kept until the
+    // GPU finishes. Nothing held the render thread back when the GPU fell behind (other game copies on
+    // it, a GPU reset): copies grew past 15 GB, Windows ran out of commit and SDL's next uniform buffer
+    // failed to allocate (it writes through the NULL: "writing 0x38"). submit() waits for the oldest
+    // while more than mInFlightMax command buffers or mHeldMax bytes are out, and mPendingCmd is
+    // submitted once it holds a quarter of mHeldMax. G2C_GPU_IN_FLIGHT=<n>, G2C_GPU_HELD_MB=<n>
+    // (tests; 0: no limit, as before).
+    void submit(SDL_GPUCommandBuffer* cmd);
+    std::deque<std::pair<SDL_GPUFence*, std::size_t>> mInFlight;
+    std::size_t mPendingBytes = 0;  // held by the command buffer being recorded (counted at full size)
+    std::size_t mInFlightBytes = 0, mInFlightMax = 6, mHeldMax = std::size_t(1) << 30;
+    std::size_t mInFlightPeak = 0, mHeldPeak = 0;  // (the most seen, logged)
     std::mutex mSnapLock;
-    std::vector<u32> mSnapColor;
-    std::vector<f32> mSnapDepth;
+    std::vector<u32> mSnapColor;  // the snapshot in EFB units when it had to be scaled on the CPU
+    std::vector<f32> mSnapDepth;  // (no unscale pipeline); otherwise it is read from mSnapMapped
     bool mSnapValid = false;
     std::atomic<int> mPeekFrames{0};  // frames to keep taking snapshots after the last peek
     std::vector<GxClipVert> mClip;

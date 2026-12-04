@@ -22,6 +22,7 @@ bool LauncherSettings::load(const fs::path& path) {
     if (!in) return false;
     std::string line;
     int defaultsVersion = 0;
+    bool sawCenter = false;  // the file has the Center pointer bind (written since it came)
     while (std::getline(in, line)) {
         const auto eq = line.find('=');
         if (eq == std::string::npos) continue;
@@ -37,7 +38,10 @@ bool LauncherSettings::load(const fs::path& path) {
         else if (k == "skip_ride_tutorials") skipRideTutorials = b;
         else if (k == "save_profile") saveProfile = std::clamp(std::atoi(v.c_str()), 1, 99);
         else if (k == "aspect_ratio") aspectRatio = aspectRatioValue(v) > 0 ? v : "auto";
-        else if (k == "resolution") resolution = resolutionValue(v) > 0 ? v : "auto";
+        else if (k == "resolution") {
+            resolution = v == "1x" ? "480p" : v == "2x" ? "1080p" : v == "3x" ? "1440p" : v == "4x" ? "4k" : v;  // (older settings' multiples)
+            if (resolutionValue(resolution) <= 0) resolution = "auto";
+        }
         else if (k == "gyro_sensitivity") gyroSensitivity = std::clamp(static_cast<float>(std::atof(v.c_str())), 0.05f, 20.0f);
         else if (k == "gyro_deadzone") gyroDeadzone = std::clamp(static_cast<float>(std::atof(v.c_str())), 0.0f, 1.0f);
         else if (k == "remember_menu") rememberMenu = b;
@@ -51,10 +55,16 @@ bool LauncherSettings::load(const fs::path& path) {
         else if (k == "room_server_here") roomServerHere = v == "1" || v == "on";
         else if (k == "coop_direct_ip") coopDirectIp = v == "1" || v == "on";
         else if (k == "coop_public") coopPublic = b;
+        else if (k == "discord_status") discordStatus = b;
         else if (k == "coop_port") coopPort = std::clamp(std::atoi(v.c_str()), 1, 65535);
         else if (k == "coop_max_players") coopMaxPlayers = std::clamp(std::atoi(v.c_str()), 2, 16);
         else if (k == "coop_stars") coopSharedStars = v != "race";
         else if (k == "coop_interaction") coopInteraction = v == "off" ? 0 : v == "pvp" ? 2 : 1;
+        else if (k == "coop_party") coopParty = b;
+        else if (k == "party_hide") partyHideSecs = std::clamp(std::atoi(v.c_str()), kPartyHideMin, kPartyHideMax);
+        else if (k == "party_next") partyNext = std::clamp(std::atoi(v.c_str()), 0, 2);
+        else if (k == "party_seek") partySeekSecs = std::clamp(std::atoi(v.c_str()) * 60, kPartySeekMin, kPartySeekMax);  // (minutes, before)
+        else if (k == "party_seek_secs") partySeekSecs = std::clamp(std::atoi(v.c_str()), kPartySeekMin, kPartySeekMax);
         else if (k == "last_profile") lastProfile = v.substr(0, 63);
         else if (k == "classic_file_select") classicFileSelect = b;
         else if (k == "defaults_version") defaultsVersion = std::atoi(v.c_str());
@@ -68,6 +78,8 @@ bool LauncherSettings::load(const fs::path& path) {
             for (int i = 0; i < InputBinds::Count; i++) {
                 if (k == std::string("key_") + InputBinds::actionId(i)) binds.key[i] = std::atoi(v.c_str());
                 else if (k == std::string("pad_") + InputBinds::actionId(i)) binds.pad[i] = std::atoi(v.c_str());
+                else continue;
+                if (i == InputBinds::CenterPointer) sawCenter = true;
             }
         }
     }
@@ -79,6 +91,7 @@ bool LauncherSettings::load(const fs::path& path) {
     for (int q = 0; q < kQolCount; q++)
         if (qolAlwaysOn(q)) qol[q] = kQolTable[q].def;
     if (defaultsVersion < 3) binds.moveFastForwardOffTab();  // Tab is the co-op player list now
+    if (!sawCenter) binds.dropClashes(InputBinds::CenterPointer);  // (a key or button already in use stays the other's)
     if (defaultsVersion < 2) {
         rememberMenu = true;
         for (Qol q : {Qol::FastText, Qol::BackupOnSave, Qol::LowHpBeep, Qol::SkipIntros, Qol::SkipCutscenes, Qol::AimAssist, Qol::FreeCamera,
@@ -118,10 +131,15 @@ bool LauncherSettings::save(const fs::path& path) const {
     out << "room_server_here=" << (roomServerHere ? "on" : "off") << "\n";
     out << "coop_direct_ip=" << (coopDirectIp ? 1 : 0) << "\n";
     out << "coop_public=" << (coopPublic ? 1 : 0) << "\n";
+    out << "discord_status=" << (discordStatus ? 1 : 0) << "\n";
     out << "coop_port=" << coopPort << "\n";
     out << "coop_max_players=" << coopMaxPlayers << "\n";
     out << "coop_stars=" << (coopSharedStars ? "shared" : "race") << "\n";
     out << "coop_interaction=" << (coopInteraction == 0 ? "off" : coopInteraction == 2 ? "pvp" : "coop") << "\n";
+    out << "coop_party=" << (coopParty ? 1 : 0) << "\n";
+    out << "party_hide=" << partyHideSecs << "\n";
+    out << "party_seek_secs=" << partySeekSecs << "\n";
+    out << "party_next=" << partyNext << "\n";
     out << "last_profile=" << lastProfile << "\n";
     out << "classic_file_select=" << (classicFileSelect ? 1 : 0) << "\n";
     out << "defaults_version=" << kDefaultsVersion << "\n";
@@ -156,17 +174,24 @@ std::string nextAspectRatio(const std::string& setting) {
     return "auto";
 }
 
+const char* const kResolutions[] = {"auto", "480p", "720p", "1080p", "1440p", "4k"};
+
 float resolutionValue(const std::string& setting) {
-    if (setting == "1x" || setting == "2x" || setting == "3x" || setting == "4x") return static_cast<float>(setting[0] - '0');
-    return 0.0f;
+    if (setting == "480p") return 1.0f;  // the Wii's own
+    const float lines = setting == "720p" ? 720.0f : setting == "1080p" ? 1080.0f : setting == "1440p" ? 1440.0f : setting == "4k" ? 2160.0f : 0.0f;
+    return lines / 456.0f;
 }
 
 std::string nextResolution(const std::string& setting) {
-    return setting == "auto" ? "1x" : setting == "1x" ? "2x" : setting == "2x" ? "3x" : setting == "3x" ? "4x" : "auto";
+    const int n = static_cast<int>(sizeof(kResolutions) / sizeof(kResolutions[0]));
+    for (int i = 0; i < n; i++) {
+        if (setting == kResolutions[i]) return kResolutions[(i + 1) % n];
+    }
+    return "auto";
 }
 
 std::string resolutionLabel(const std::string& setting) {
-    return "Resolution: " + (setting == "auto" ? std::string("Match window") : setting == "1x" ? std::string("Native (Wii)") : setting);
+    return "Resolution: " + (setting == "auto" ? std::string("Match window") : setting == "480p" ? std::string("480p (Wii)") : setting == "4k" ? std::string("4K") : setting);
 }
 
 std::string aspectRatioLabel(const std::string& setting) { return "Aspect ratio: " + (setting == "auto" ? std::string("Fill window") : setting); }

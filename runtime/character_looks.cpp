@@ -33,6 +33,8 @@ namespace {
 // --- J3D in guest memory (SMG2 offsets; JSystem headers in the decomp) ---
 constexpr u32 kActorModelManager = 0x54;  // LiveActor::mModelManager
 constexpr u32 kMmXanime = 0x18, kMmModel = 0x1C;  // ModelManager: XanimePlayer* (its J3DModel* first), J3DModel*
+constexpr u32 kMmBrk = 0x04, kBrkFrame = 0x0C + 0x10;  // ModelManager: BrkPlayer*; its J3DFrameCtrl (+0xC)'s frame
+constexpr float kBooFadeHide = 4.0f;  // a Boo's crown or accessory hidden past this fade frame (half of 8) as it vanishes
 constexpr u32 kModelData = 0x04, kModelBaseMtx = 0x24, kModelMtxBuffer = 0x84;  // J3DModel
 constexpr u32 kMtxBufScaleFlags = 0x04, kMtxBufAnmMtx = 0x0C;                    // J3DMtxBuffer
 constexpr u32 kPlayerMode = 0x6F8;     // MarioActor: u16 player mode (2 Fire, 4 Bee, 5 Spring, 6 Boo, 12 Cloud, 13 Rock)
@@ -181,7 +183,7 @@ float maxTilt(Character c) {
 
 // Power-ups on a costume: Mario's suit isn't drawn (his model is hidden), so the costume's own
 // textures take the power-up's colours, by brightness from a dark to a light colour (MarioActor
-// player mode: 2 Fire, 3 Ice, 4 Bee, 6 Boo, 12 Cloud, 13 Rock). Skin keeps its colour except as Rock
+// player mode: 2 Fire, 3 Ice, 4 Bee, 6 Boo, 7 Flying, 12 Cloud, 13 Rock). Skin keeps its colour except as Rock
 // and Boo, which cover the whole body; textures named for skin, eyes, hair or metal (the material
 // names tools/model2arc.py gives them) always keep theirs. Spring (5) isn't a colour: the costume
 // wears the Spring model's coil.
@@ -197,16 +199,21 @@ const Tint* tintOf(int mode) {
     static const Tint boo{{150, 140, 200}, {255, 255, 255}, 0.85f, true};
     static const Tint cloud{{105, 165, 235}, {255, 255, 255}, 0.75f, false};
     static const Tint rock{{78, 70, 62}, {196, 186, 172}, 0.94f, true};
+    static const Tint flying{{16, 16, 20}, {84, 84, 92}, 0.85f, false};
     switch (mode) {
     case 2: return &fire;
     case 3: return &ice;
     case 4: return &bee;
     case 6: return &boo;
+    case 7: return &flying;
     case 12: return &cloud;
     case 13: return &rock;
     default: return nullptr;
     }
 }
+// Flying on the Chimp: his fur (its own texture) black, his clothes their own colours
+constexpr const char* kChimpFur = "ScoreAttackManFur";
+const Tint kFurBlack{{14, 13, 16}, {64, 62, 68}, 1.0f, true};
 u32 tintPixel(u32 px, const Tint& t) {
     const float r = chR(px) / 255.0f, g = chG(px) / 255.0f, b = chB(px) / 255.0f;
     const float mx = std::max({r, g, b}), mn = std::min({r, g, b}), d = mx - mn;
@@ -314,6 +321,17 @@ const Swaps* swapsOf(Character c, int mode) {
         put(Character::Rosalina, 13, {{&rosalinaCyan, kStone}, {&rosalinaTeal, kStone}});
         put(Character::Chimp, 13, {{&chimpBlue, kStone}, {&chimpPurple, kStone}, {&chimpYellow, kStone}});
         put(Character::Toad, 13, {{&toadWhite, kStone}});  // (his cap a stone helmet; spots and vest the register's stone grey)
+        // Flying: as Flying Mario's black suit (his cap and overalls; his shirt keeps its red), the
+        // clothes black and the character's own colour kept on the top
+        static constexpr u8 kFlyBlack[3] = {34, 32, 38};
+        put(Character::Wario, 7, {{&warioPurple, kFlyBlack}, {&warioGreen, kFlyBlack}});
+        put(Character::Waluigi, 7, {{&waluigiNavy, kFlyBlack}, {&waluigiOrange, kFlyBlack}});
+        put(Character::Daisy, 7, {{&daisyYellow, kFlyBlack}});
+        put(Character::Peach, 7, {{&peachPink, kFlyBlack}});
+        put(Character::Rosalina, 7, {{&rosalinaTeal, kFlyBlack}, {&rosalinaCyan, kFlyBlack}});
+        put(Character::Toad, 7, {{&toadWhite, kFlyBlack}});
+        put(Character::PrincessLuigi, 7, {{&peachPink, kFlyBlack}, {&luigiGreen, kFlyBlack}});
+        put(Character::Chimp, 7, {});  // (his fur, kChimpFur)
         return t;
     }();
     const auto it = table.find({static_cast<int>(c), mode});
@@ -774,6 +792,8 @@ struct Looks : Rig {
     // Mario's Boo's joint matrices as last posed.
     u32 ladyBoo = 0, ladyBooModel = 0;
     int ladyBooCall = -1;
+    bool ladyFaded = false;  // (logged when it starts and stops fading, and how far)
+    float ladyFadeMax = 0;
     Skeleton ladySk, booSk;
     std::vector<M34> booNow;
     // Rock Mario's stone helmet on a costume on Mario's skeleton layout: his Rock model (the source, the
@@ -796,6 +816,7 @@ struct Looks : Rig {
     M34 marioBase{};            // the source's base matrix when its joint matrices were last made
     bool marioBaseValid = false;
     int tintMode = 0;           // the power-up whose tint the costume wears (MarioActor player mode), 0 none
+    u32 iceModel = 0;           // Ice: the costume model made clear ice (clearIceModel), 0 none
     u32 coilData = 0;           // the Spring model's data, all but its coil hidden (the costume wears it)
     u32 coilModel = 0;          // the Spring model
     u32 lastStatus = 0;         // testing (G2C_CHAR_PROBE): Mario's status last seen
@@ -1031,6 +1052,8 @@ int Machine::paintCostumeLook(u32 model, int character, int playerMode, int toad
                     const int k = std::clamp(toadColour, 0, 4);
                     cmprRepaint(out.data(), w, h, [k, h](u32, u32 y, u32 px) { return toadFirePixel(px, y, h, k, kToadC0[k]); });
                 }
+            } else if (ch == Character::Chimp && playerMode == 7) {
+                if (name == kChimpFur) cmprRepaint(out.data(), w, h, [](u32, u32, u32 px) { return tintPixel(px, kFurBlack); });
             } else if (rainbow) {
                 cmprRepaint(out.data(), w, h, [w, h](u32 x, u32 y, u32 px) { return rainbowPixel(px, 0.0f, x, y, w, h); });
             } else if (swaps) {
@@ -1109,7 +1132,7 @@ int Machine::paintRockHelmet(u32 model, bool helmet) {
     });
 }
 
-int Machine::paintMarioFire(u32 model, bool fire) {
+int Machine::paintMarioSuit(u32 model, int suit) {
     if (!model || !mMem->isMapped(model + kModelData, 4)) return 0;
     const u32 data = mMem->read32(model + kModelData);
     if (!mMem->isMapped(data + kDataTextureName, 4)) return 0;
@@ -1130,7 +1153,7 @@ int Machine::paintMarioFire(u32 model, bool fire) {
     }
     int changed = 0;
     for (const char* base : {"MarioBody", "MarioCap"}) {
-        const auto to = byName.find(std::string(base) + ".0"), from = byName.find(std::string(base) + ".2");
+        const auto to = byName.find(std::string(base) + ".0"), from = byName.find(std::string(base) + "." + std::to_string(suit ? suit : 2));
         if (to == byName.end() || from == byName.end() || to->second.second != from->second.second) continue;
         const u32 addr = to->second.first, bytes = to->second.second;
         if (!mMem->isMapped(addr, bytes) || !mMem->isMapped(from->second.first, bytes)) continue;
@@ -1139,7 +1162,7 @@ int Machine::paintMarioFire(u32 model, bool fire) {
         auto it = mPuppetTex.find(addr);
         if (it == mPuppetTex.end() || (now != it->second.second && now != it->second.first)) it = mPuppetTex.insert_or_assign(addr, std::make_pair(now, now)).first;
         std::vector<u8> out = it->second.first;
-        if (fire)
+        if (suit)
             for (u32 k = 0; k < bytes; k++) out[k] = mMem->read8(from->second.first + k);
         if (out != now) {
             for (u32 k = 0; k < bytes; k++) mMem->write8(addr + k, out[k]);
@@ -1148,6 +1171,70 @@ int Machine::paintMarioFire(u32 model, bool fire) {
         it->second.second = std::move(out);
     }
     return changed;
+}
+
+// Clear ice: the model data's materials' display lists (J3DMaterial +0x48: two buffers at +0 and +4,
+// their size +8) blend (BP 0x41: source alpha over the rest) with every TEV stage's konst alpha 5/8
+// (BP 0xF6-0xFD; their alpha is KONST x KONST, about 0.4), and the DrawBuffer made for that model data
+// (+0x00) draws them all in the translucent pass (+0x20: how many draw opaque). Off: every byte back.
+// (Every model made from that data is clear: a costume's, or a puppet's slot copy.)
+bool Machine::clearIceModel(u32 model, bool on) {
+    auto putBack = [this](const ClearIce& c) {
+        for (auto it = c.bytes.rbegin(); it != c.bytes.rend(); ++it) mMem->write8(it->first, it->second);
+        mMem->write32(c.buffer + 0x20, c.opaque);
+    };
+    if (!model) {
+        for (const auto& [data, c] : mClearIce) putBack(c);
+        mClearIce.clear();
+        return true;
+    }
+    const u32 data = mMem->isMapped(model + kModelData, 4) ? mMem->read32(model + kModelData) : 0;
+    const auto was = mClearIce.find(data);
+    if (!on) {
+        if (was != mClearIce.end()) putBack(was->second), mClearIce.erase(was);
+        return true;
+    }
+    if (was != mClearIce.end()) return true;
+    const auto buf = mDrawBuffers.find(data);
+    if (!data || buf == mDrawBuffers.end() || !mMem->isMapped(data + kDataMaterialTable + 0xC, 4)) return false;
+    ClearIce c;
+    const u32 n = mMem->read16(data + kDataMaterialTable + 4), mats = mMem->read32(data + kDataMaterialTable + 8);
+    for (u32 i = 0; i < n && i < 64 && mMem->isMapped(mats + i * 4, 4); i++) {
+        const u32 mat = mMem->read32(mats + i * 4);
+        const u32 dlo = mat && mMem->isMapped(mat + 0x48, 4) ? mMem->read32(mat + 0x48) : 0;
+        if (!dlo || !mMem->isMapped(dlo, 0xC)) continue;
+        const u32 size = mMem->read32(dlo + 8);
+        for (u32 b = 0; b < 2; b++) {
+            const u32 dl = mMem->read32(dlo + b * 4);
+            if (!dl || size > 0x4000 || !mMem->isMapped(dl, size)) continue;
+            for (u32 at = dl; at + 5 <= dl + size;) {
+                const u8 op = mMem->read8(at);
+                if (op == 0x61) {  // BP: register, 24-bit value
+                    const u8 reg = mMem->read8(at + 1);
+                    u32 v = mMem->read8(at + 2) << 16 | mMem->read8(at + 3) << 8 | mMem->read8(at + 4);
+                    const u32 before = v;
+                    if (reg == 0x41) v = (v & 0x1C) | 1 | 5 << 5 | 4 << 8;  // blend on: dst 1 - src alpha, src src alpha
+                    else if (reg >= 0xF6 && reg <= 0xFD) v = (v & ~(0x1Fu << 9 | 0x1Fu << 19)) | 3u << 9 | 3u << 19;  // konst alpha 5/8
+                    for (u32 k = 0; k < 3 && v != before; k++) {
+                        c.bytes.push_back({at + 2 + k, mMem->read8(at + 2 + k)});
+                        mMem->write8(at + 2 + k, static_cast<u8>(v >> (16 - 8 * k)));
+                    }
+                    at += 5;
+                } else if (op == 0x00) at += 1;                // NOP
+                else if (op == 0x08) at += 6;                  // CP
+                else if (op == 0x10) at += 5 + 4 * ((mMem->read8(at + 1) << 8 | mMem->read8(at + 2)) + 1);  // XF
+                else if ((op & 0xE7) == 0x20) at += 5;         // indexed XF
+                else break;                                    // (a material's list has nothing else)
+            }
+        }
+    }
+    c.buffer = buf->second, c.opaque = mMem->read32(buf->second + 0x20);
+    mMem->write32(buf->second + 0x20, 0);
+    char m[96];
+    std::snprintf(m, sizeof m, "[chars] model data %08X as clear ice: %zu display-list bytes", data, c.bytes.size());
+    log(m);
+    mClearIce.emplace(data, std::move(c));
+    return true;
 }
 
 void Machine::installCharacterLooks() {
@@ -1317,6 +1404,9 @@ void Machine::installCharacterLooks() {
                     const int k = qolValue(Qol::ToadColor);
                     cmprRepaint(d.data(), w, h, [k, h](u32, u32 y, u32 px) { return toadFirePixel(px, y, h, k); });
                 }
+            }
+            else if (st->character == Character::Chimp && mode == 7) {
+                if (name == kChimpFur) cmprRepaint(d.data(), w, h, [](u32, u32, u32 px) { return tintPixel(px, kFurBlack); });
             }
             else if (swaps && !keepsOwnColour(name)) (hasStone(*swaps) ? cmprRepaint : cmprRepaintEnds)(d.data(), w, h, [swaps, w, h](u32 x, u32 y, u32 px) { return swapPixel(px, x, y, w, h, *swaps); });
             else if (tint && !keepsOwnColour(name)) cmprRepaint(d.data(), w, h, [tint](u32, u32, u32 px) { return tintPixel(px, *tint); });
@@ -2113,7 +2203,7 @@ void Machine::installCharacterLooks() {
         }
     };
 
-    hook("__ct__9GameSceneFv", [st](CpuContext&) {  // a new scene: the old model is gone
+    hook("__ct__9GameSceneFv", [this, st](CpuContext&) {  // a new scene: the old model is gone
         st->mario = Skeleton{};
         st->source = 0, st->marioBaseValid = false;
         st->coilData = 0, st->coilOthers.clear();
@@ -2122,8 +2212,12 @@ void Machine::installCharacterLooks() {
         st->crown = st->crownModel = 0, st->crownCall = -1;
         st->ladyBoo = st->ladyBooModel = 0, st->ladyBooCall = -1, st->booNow.clear();
         st->booCapValid = false, st->accessoryHidden.clear(), st->starBrk = false;
+        st->iceModel = 0, mDrawBuffers.clear(), mClearIce.clear();
         return false;
     });
+    hookAfter("__ct__10DrawBufferFP8J3DModel", [this](CpuContext& c) { mDrawBuffers[mMem->read32(c.gpr[3])] = c.gpr[3]; });
+    // (the model data may be kept in the stage's file cache for the next scene: back to solid first)
+    hook("__dt__9GameSceneFv", [this](CpuContext&) { clearIceModel(0, false); return false; });
 
     // Every frame, right after J3D has computed the joint matrices (world space, in the model's
     // J3DMtxBuffer) and before the skin is built from them.
@@ -2523,7 +2617,20 @@ void Machine::installCharacterLooks() {
         if (st->rockMarioValid) st->rockRel = mul(inverse(st->rockMarioCap), mul(cap, adj)), st->rockRelValid = true;
         (void)sanm;
     };
-    hookAfter("calcAnmMtx__8J3DModelFv", [this, st, probe, poseCostume, paintCostume, modelOf, fpView, hideAll, accessoryShapes, poseAccessory, readSkeleton, setTextures, rockHelmet](CpuContext&) {
+    // Vanishing as a Boo (a spin): Mario's Boo fades by its colour animation's frame (MarioTeresa, 0
+    // solid up to 8 faint). brkOf: an actor's BrkPlayer (its frame at +kBrkFrame), 0 when none.
+    auto brkOf = [this](u32 actor) -> u32 {
+        const u32 mm = actor && mMem->isMapped(actor + kActorModelManager, 4) ? mMem->read32(actor + kActorModelManager) : 0;
+        const u32 brk = mm && mMem->isMapped(mm + kMmBrk, 4) ? mMem->read32(mm + kMmBrk) : 0;
+        return brk && mMem->isMapped(brk + kBrkFrame, 4) ? brk : 0;
+    };
+    auto booFade = [this, st, brkOf]() -> float {
+        if (!st->actor || !mMem->isMapped(st->actor + kPlayerMode, 2) || mMem->read16(st->actor + kPlayerMode) != 6) return 0.0f;
+        const u32 holder = mMem->isMapped(st->actor + kTeresaHolder, 4) ? mMem->read32(st->actor + kTeresaHolder) : 0;
+        const u32 brk = brkOf(holder && mMem->isMapped(holder, 4) ? mMem->read32(holder) : 0);
+        return brk ? std::clamp(mMem->read_f32(brk + kBrkFrame), 0.0f, 9.0f) : 0.0f;
+    };
+    hookAfter("calcAnmMtx__8J3DModelFv", [this, st, probe, poseCostume, paintCostume, modelOf, fpView, hideAll, accessoryShapes, poseAccessory, readSkeleton, setTextures, rockHelmet, brkOf, booFade](CpuContext&) {
         const u32 model = st->calcModel;
         // The Boo (hasBooLook): its cap and moustache hidden for some characters (each joint's turn
         // and size taken away, so its skin shrinks to the joint), and the crown placed on its cap joint.
@@ -2602,6 +2709,17 @@ void Machine::installCharacterLooks() {
                 const int n = st->ladySk.count;
                 if (!anm || n <= 0 || !mMem->isMapped(anm, n * 0x30u)) return;
                 const int mode = mMem->isMapped(st->actor + kPlayerMode, 2) ? mMem->read16(st->actor + kPlayerMode) : 0;
+                // vanishing: Mario's Boo's fade on hers, the same frame of its Erase (0 solid, 9 gone)
+                if (const u32 ladyBrk = brkOf(st->ladyBoo)) {
+                    const float fade = booFade();
+                    mMem->write32(ladyBrk + kBrkFrame, std::bit_cast<u32>(fade));
+                    st->ladyFadeMax = std::max(st->ladyFadeMax, fade);
+                    if ((fade > 0) != st->ladyFaded) {
+                        st->ladyFaded = fade > 0;
+                        log(fade > 0 ? std::string("[chars] the princess's Boo fading") : "[chars] the princess's Boo solid again (faded to frame " + std::to_string(st->ladyFadeMax) + ")");
+                        if (fade <= 0) st->ladyFadeMax = 0;
+                    }
+                }
                 auto idx = [](const Skeleton& sk, const std::string& nm) {
                     const auto it = std::find(sk.names.begin(), sk.names.end(), nm);
                     return it == sk.names.end() ? -1 : static_cast<int>(it - sk.names.begin());
@@ -2629,8 +2747,8 @@ void Machine::installCharacterLooks() {
         if (model && st->crown) {
             if (!st->crownModel) st->crownModel = modelOf(st->crown);
             if (model == st->crownModel) {
-                // shown only as a Boo
-                const int mode = mMem->isMapped(st->actor + kPlayerMode, 2) ? mMem->read16(st->actor + kPlayerMode) : 0;
+                // shown only as a Boo, and not past half its fade when it vanishes (no colour animation of its own)
+                const int mode = mMem->isMapped(st->actor + kPlayerMode, 2) && booFade() <= kBooFadeHide ? mMem->read16(st->actor + kPlayerMode) : 0;
                 const u32 buf = mMem->read32(model + kModelMtxBuffer);
                 const u32 anm = mMem->isMapped(buf + kMtxBufAnmMtx, 4) ? mMem->read32(buf + kMtxBufAnmMtx) : 0;
                 const u32 data = mMem->read32(model + kModelData);
@@ -2701,7 +2819,7 @@ void Machine::installCharacterLooks() {
             accessoryShapes(acc);
             if (acc) {
                 if (st->tintMode != 0) st->tintMode = 0, paintCostume(0, true);  // the accessory in its own colours
-                if (*fpView || !st->booCapValid || !poseAccessory(model, *acc)) hideAll(model);
+                if (*fpView || !st->booCapValid || booFade() > kBooFadeHide || !poseAccessory(model, *acc)) hideAll(model);  // (vanished: as the crown)
                 return;
             }
             // (as Boo, +0x76B hides Mario's body for the game's Boo model; a costume without a Boo look
@@ -2739,6 +2857,11 @@ void Machine::installCharacterLooks() {
             int tintKey = tintOf(mode) && !(mode == 2 && st->fireActive) ? mode : 0;
             if (mode == 1) tintKey = st->starBrk ? 0 : kRainbowKey + static_cast<int>((mMmio.viFrames() / 10) % 12);
             if ((mode == 6 && booAccessoryOf(st->character)) || ownPowerBody(st->character, mode)) tintKey = 0;  // its own colours / not drawn
+            // Ice: the costume clear ice (another model, as Peach's fire outfit, back as it came)
+            if (const u32 ice = mode == 3 ? st->costumeModel : 0; ice != st->iceModel) {
+                if (st->iceModel) clearIceModel(st->iceModel, false);
+                st->iceModel = ice && clearIceModel(ice, true) ? ice : 0;
+            }
             if (tintKey != st->tintMode) {
                 const bool cycle = tintKey >= kRainbowKey && st->tintMode >= kRainbowKey;
                 st->tintMode = tintKey;

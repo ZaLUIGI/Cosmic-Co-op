@@ -31,8 +31,8 @@ constexpr int kSettingsFirst = 3;
 int settingsRows() { return 13 - kSettingsFirst - (devTools() ? 0 : 1); }
 int settingsItem(int row) { return row + kSettingsFirst + (!devTools() && row + kSettingsFirst >= 11 ? 1 : 0); }
 
-// Settings > Gameplay rows: the options in runtime/qol.hpp that aren't always on (kQolShown), then Back.
-constexpr int kGameplayTotal = kQolShownCount + 1;
+// Settings > Gameplay rows: the options in runtime/qol.hpp that aren't always on (kQolShown), less those
+// a co-op session takes away (TitleMenu::gameplayRows), then Back.
 constexpr int kCharacterCount = kQolTable[static_cast<int>(Qol::Character)].count;
 const char* const kCharacterHelp[kCharacterCount] = {
     "Mario, as the game has him.",
@@ -44,7 +44,7 @@ const char* const kCharacterHelp[kCharacterCount] = {
     "Peach, Mario's moves on Peach's body. Hold A after a jump to float, as in Super Mario 3D World.",
     "Rosalina, Mario's moves on Rosalina's body. Spins again at once, as in Super Mario 3D World.",
     "The Chimp, Mario's moves on the Chimp's body. Mario's speed and jumps, high voice.",
-    "Yoshi, in every stage: flutter jump, tongue, pipes and Launch Stars. Z + A: backflip. D-Pad down or 2: tongue / Star Bits. Left / Right: colour.",
+    "Yoshi, in every stage: flutter jump, tongue, pipes and Launch Stars. Z + A: backflip. 2: tongue / Star Bits. Left / Right: colour.",
     "Daisy, with your model from mods/ObjectData/PlayerDaisy.arc. Plays as Peach: hold A after a jump to float.",
     "", "", "", "",  // a mod's character (modCharacterHelp)
 };
@@ -53,21 +53,15 @@ std::string modCharacterHelp(int c) {
     const std::filesystem::path dir = customCharacterFolder(c);
     return std::string(characterInfo(c).name) + ", from the mod \"" + dir.filename().string() + "\" (" + (characterInfo(c).luigiBase ? "Luigi's" : "Mario's") + " moves).";
 }
-// The host's choice for the option while joined, or -1 (the player's own).
-int hostChoice(const std::function<int(int)>& hostQol, int q) { return hostQol ? hostQol(q) : -1; }
-std::string gameplayLabel(const LauncherSettings& s, const std::function<int(int)>& hostQol, int row) {
-    if (row >= kQolShownCount) return "Back";
-    const int q = kQolShown[row];
-    const int h = hostChoice(hostQol, q);
-    return std::string(kQolTable[q].label) + ":  " + kQolTable[q].names[h >= 0 ? h : s.qol[q]] + (h >= 0 ? "  (host)" : "");
+// A Gameplay row's text: option `q` and its choice, or Back (q < 0).
+std::string gameplayLabel(const LauncherSettings& s, int q) {
+    if (q < 0) return "Back";
+    return std::string(kQolTable[q].label) + ":  " + kQolTable[q].names[s.qol[q]];
 }
-// Steps the choice of the option on Gameplay row `row` (wrapping) and returns true.
-bool stepQol(LauncherSettings& s, const std::function<int(int)>& hostQol, int row, int dir) {
-    const int q = kQolShown[row];
-    if (hostChoice(hostQol, q) >= 0) return false;
+// Steps the choice of option `q` (wrapping).
+void stepQol(LauncherSettings& s, int q, int dir) {
     const int n = kQolTable[q].count;
     s.qol[q] = (s.qol[q] + dir + n) % n;
-    return true;
 }
 
 std::string gpuBackendLabel(const std::string& b) { return std::string("Graphics API: ") + (b == "vulkan" ? "Vulkan" : b == "direct3d12" ? "Direct3D 12" : "Auto"); }
@@ -205,12 +199,15 @@ MenuAction TitleMenu::frameImGui(const MenuInput& in, LauncherSettings& settings
         const char* title = "Gameplay";
         const ImVec2 ts = font->CalcTextSizeA(22 * s, 1e9f, 0, title);
         dl->AddText(font, 22 * s, ImVec2((p0.x + p1.x - ts.x) * 0.5f, p0.y + 12 * s), rgba(255, 255, 255, 255), title);
-        if (in.up) mGameplaySel = (mGameplaySel + kGameplayTotal - 1) % kGameplayTotal;
-        if (in.down) mGameplaySel = (mGameplaySel + 1) % kGameplayTotal;
+        const std::vector<int> opts = gameplayRows();
+        const int options = static_cast<int>(opts.size()), total = options + 1;
+        mGameplaySel = std::min(mGameplaySel, total - 1);
+        if (in.up) mGameplaySel = (mGameplaySel + total - 1) % total;
+        if (in.down) mGameplaySel = (mGameplaySel + 1) % total;
         mGameplayTop = std::clamp(mGameplayTop, mGameplaySel - kVisible + 1, mGameplaySel);
         bool clicked = false;
         ImButton rows[kVisible];
-        for (int i = 0; i < kVisible && mGameplayTop + i < kGameplayTotal; i++) {
+        for (int i = 0; i < kVisible && mGameplayTop + i < total; i++) {
             const float y = p0.y + 46 * s + i * (rh + rg);
             rows[i] = {ImVec2(p0.x + 30 * s, y), ImVec2(p1.x - 30 * s, y + rh)};
             if (in.mouseValid && in.mouseX >= rows[i].p0.x && in.mouseX <= rows[i].p1.x && in.mouseY >= rows[i].p0.y && in.mouseY <= rows[i].p1.y) {
@@ -218,15 +215,15 @@ MenuAction TitleMenu::frameImGui(const MenuInput& in, LauncherSettings& settings
                 clicked = in.mouseClicked;
             }
         }
-        for (int i = 0; i < kVisible && mGameplayTop + i < kGameplayTotal; i++)
-            drawButton(dl, rows[i], gameplayLabel(settings, hostQol, mGameplayTop + i).c_str(), mGameplayTop + i == mGameplaySel, s, mAnimTicks);
+        for (int i = 0; i < kVisible && mGameplayTop + i < total; i++)
+            drawButton(dl, rows[i], gameplayLabel(settings, mGameplayTop + i < options ? opts[mGameplayTop + i] : -1).c_str(), mGameplayTop + i == mGameplaySel, s, mAnimTicks);
         if (in.back) {
             mPage = Page::Settings;
             return action;
         }
-        if (mGameplaySel < kQolShownCount) {
-            if (in.left && stepQol(settings, hostQol, mGameplaySel, -1)) return MenuAction::SettingsChanged;
-            if ((in.right || in.confirm || clicked) && stepQol(settings, hostQol, mGameplaySel, 1)) return MenuAction::SettingsChanged;
+        if (mGameplaySel < options) {
+            if (in.left) return stepQol(settings, opts[mGameplaySel], -1), MenuAction::SettingsChanged;
+            if (in.right || in.confirm || clicked) return stepQol(settings, opts[mGameplaySel], 1), MenuAction::SettingsChanged;
         } else if (in.confirm || clicked) {
             mPage = Page::Settings;
         }
@@ -525,7 +522,11 @@ void TitleMenu::updateHelp(const LauncherSettings& settings) {
             : mOverlay && settingsItem(mSettingsSel) == 12 ? "Back to the pause menu."
                                               : kSettingsHelp[std::clamp(settingsItem(mSettingsSel), 0, 12)];
         break;
-    case Page::Gameplay: h = mGameplaySel < kQolShownCount ? kQolHelp[kQolShown[mGameplaySel]] : "Back to Settings."; break;
+    case Page::Gameplay: {
+        const std::vector<int> opts = gameplayRows();
+        h = mGameplaySel < static_cast<int>(opts.size()) ? kQolHelp[opts[mGameplaySel]] : "Back to Settings.";
+        break;
+    }
     case Page::Characters:
         h = mCharacterSel >= static_cast<int>(mCharRows.size()) ? "Back to the pause menu."
             : (isCustomCharacter(mCharRows[mCharacterSel]) ? modCharacterHelp(mCharRows[mCharacterSel]) : std::string(kCharacterHelp[mCharRows[mCharacterSel]])) +
@@ -780,30 +781,41 @@ MenuAction TitleMenu::updateWarp(const MenuInput& in, LauncherSettings& settings
     return MenuAction::None;
 }
 
+// In a co-op session the solo-only power-up switcher has no row; joined, neither have the options the
+// host decides for everyone (Odyssey mode, comets, cutscenes...: the host's choice applies).
+std::vector<int> TitleMenu::gameplayRows() const {
+    const bool session = inSession && inSession();
+    std::vector<int> rows;
+    for (int q : kQolShown)
+        if (!(session && q == static_cast<int>(Qol::PowerUps)) && !(hostQol && hostQol(q) >= 0)) rows.push_back(q);
+    return rows;
+}
+
 void TitleMenu::gameplayLabels(const LauncherSettings& settings) {
     if (!mLr) return;
+    const std::vector<int> opts = gameplayRows();
+    const int options = static_cast<int>(opts.size());
     for (int i = 0; i < kControlRows; i++) {
         const int row = mGameplayTop + i;
         Button& b = mControls[i];
-        if (row >= kGameplayTotal) setRow(b, "");
-        else if (row >= kQolShownCount) setRow(b, "Back");
-        else {
-            const int q = kQolShown[row], h = hostChoice(hostQol, q);
-            setRow(b, kQolTable[q].label, (std::string(kQolTable[q].names[h >= 0 ? h : settings.qol[q]]) + (h >= 0 ? "  (host)" : "")).c_str());
-        }
+        if (row > options) setRow(b, "");
+        else if (row == options) setRow(b, "Back");
+        else setRow(b, kQolTable[opts[row]].label, kQolTable[opts[row]].names[settings.qol[opts[row]]]);
     }
 }
 
 // Settings > Gameplay: up/down pick an option, left/right (or a click / confirm) change it.
 MenuAction TitleMenu::updateGameplay(const MenuInput& in, LauncherSettings& settings, float lx, float ly, float frames) {
     MenuAction action = MenuAction::None;
-    int next = mGameplaySel;
-    if (in.down) next = (next + 1) % kGameplayTotal;
-    if (in.up) next = (next + kGameplayTotal - 1) % kGameplayTotal;
+    const std::vector<int> opts = gameplayRows();
+    const int options = static_cast<int>(opts.size()), total = options + 1;
+    int next = std::min(mGameplaySel, total - 1);
+    if (in.down) next = (next + 1) % total;
+    if (in.up) next = (next + total - 1) % total;
     bool clicked = false;
     if (in.mouseValid) {
         for (int i = 0; i < kControlRows; i++) {
-            if (mGameplayTop + i < kGameplayTotal && hit(mControls[i], lx, ly)) {
+            if (mGameplayTop + i < total && hit(mControls[i], lx, ly)) {
                 if (in.mouseMoved) next = mGameplayTop + i;
                 if (in.mouseClicked) next = mGameplayTop + i, clicked = true;
             }
@@ -811,14 +823,14 @@ MenuAction TitleMenu::updateGameplay(const MenuInput& in, LauncherSettings& sett
     }
     mGameplaySel = next;
     mGameplayTop = std::clamp(mGameplayTop, mGameplaySel - kControlRows + 1, mGameplaySel);
-    scrollList(in, lx, ly, kGameplayTotal, mGameplayTop, mGameplaySel);
+    scrollList(in, lx, ly, total, mGameplayTop, mGameplaySel);
     if (in.back) {
         startPage(Page::Settings, settings);
         return action;
     }
-    if (mGameplaySel < kQolShownCount) {
-        if (in.left && stepQol(settings, hostQol, mGameplaySel, -1)) action = MenuAction::SettingsChanged;
-        else if ((in.right || in.confirm || clicked) && stepQol(settings, hostQol, mGameplaySel, 1)) action = MenuAction::SettingsChanged;
+    if (mGameplaySel < options) {
+        if (in.left) stepQol(settings, opts[mGameplaySel], -1), action = MenuAction::SettingsChanged;
+        else if (in.right || in.confirm || clicked) stepQol(settings, opts[mGameplaySel], 1), action = MenuAction::SettingsChanged;
     } else if (in.confirm || clicked) {
         startPage(Page::Settings, settings);
         return action;
@@ -1343,7 +1355,7 @@ void TitleMenu::render() {
                 if (const lyt::Pane* p = b.inst.layout.find("NBackUp")) mLr->drawAt(b.inst.layout, pr, mView, *p, b.x, b.y, b.scale, mDialogAlpha);
             }
         } else if (mPage == Page::Controls || mPage == Page::Warp || mPage == Page::Gameplay || mPage == Page::Characters || mPage == Page::Mods) {
-            const int rows = mPage == Page::Gameplay     ? std::min(kControlRows, kGameplayTotal - mGameplayTop)
+            const int rows = mPage == Page::Gameplay     ? std::min(kControlRows, static_cast<int>(gameplayRows().size()) + 1 - mGameplayTop)
                              : mPage == Page::Characters ? std::min(kControlRows, static_cast<int>(mCharRows.size()) + 1 - mCharacterTop)
                              : mPage == Page::Mods       ? std::min(kControlRows, static_cast<int>(mModList.size()) + 1 - mModTop)
                                                          : kControlRows;
@@ -1353,7 +1365,7 @@ void TitleMenu::render() {
             }
             // the scroll bar: a faint track for the whole list, a white thumb for the rows on screen
             const int total = mPage == Page::Controls     ? controlTotal()
-                              : mPage == Page::Gameplay   ? kGameplayTotal
+                              : mPage == Page::Gameplay   ? static_cast<int>(gameplayRows().size()) + 1
                               : mPage == Page::Characters ? static_cast<int>(mCharRows.size()) + 1
                               : mPage == Page::Mods       ? static_cast<int>(mModList.size()) + 1
                                                           : static_cast<int>(mWarps.size()) + 1;

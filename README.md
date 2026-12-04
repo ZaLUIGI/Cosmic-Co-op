@@ -13,7 +13,8 @@ It is in beta. Expect bugs, and please report them.
 - Online co-op with room codes. One player hosts and gets a six-letter code, and the others type it in to join. Nobody has to forward ports or type an IP address.
 - Public sessions. A host can list their game, and anyone can join it from the Join page.
 - Eleven characters: Mario, Luigi, Princess Luigi, Wario, Waluigi, Toad, Peach, Daisy, Rosalina, Yoshi and the Chimp. Each one has its own look for every power-up, and their own voice.
-- A shared world. Switches, Power Stars, coins, Comet Medals, enemies and bosses are the same for everyone in the stage.
+- Hide and Seek (early version). Tick Party > Hide and Seek on the Host page: one player seeks, the others hide, and a caught hider seeks too. The host picks the map in the Tab list (15 galaxies, unlocked or not, or Random) and who seeks next (a player they choose, or by a rule: Random, First caught or Last hider), then starts each round there. In a round nobody talks, galaxy intros skip, every Launch Star and Sling Star is already out, bosses stay asleep, the clock is the comet timer's (with its ticking), and the round ends with the game's race win or lose music.
+- A shared world. Switches, Power Stars, coins, Comet Medals, enemies and bosses are the same for everyone in the stage. With the host's Stars setting on Race, only the player who grabs a star gets it, and a scoreboard on the right of the screen shows each player's stars.
 - Everyone goes where they like, and the World Map shows which galaxy each friend is in.
 - Bubbles instead of game overs. A player who loses their last bit of health floats in a bubble until a teammate pops it.
 - Optional rules: bounce on each other's heads, or knock each other around (Bumping: Push).
@@ -55,6 +56,8 @@ To host, open Host Co-op, pick a save and press Host. Your room code shows on th
 To join, open Join Co-op, paste the code and press Join. You land in your friend's game, in the same stage.
 
 Everyone needs the same version of Cosmic Co-op. If a friend has an older one, the game says "Version mismatch".
+
+With the Discord app open, your Discord profile shows what you play (the galaxy, solo or co-op, how many players). Friends can press Join on your profile, or you can invite them from a chat, and they land in your room. Turn it off with "Show on Discord" in the Advanced section.
 
 Settings for the session (players, port, LAN play by IP address, your own room server) are in the Advanced section of the co-op pages. Most people never need it.
 

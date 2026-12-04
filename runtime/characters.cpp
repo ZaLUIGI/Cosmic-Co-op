@@ -128,6 +128,7 @@ void Machine::installCharacters() {
     installCoop();
     installCoopWorld();
     installCoopBubble();
+    installCoopParty();
 
     // Voice clips: voices/<character>/<action>/*.wav in the mods folder or a mod (patch roots; a later
     // mod's folder for a character wins), a mod character's voices/<action>/ in its own folder.

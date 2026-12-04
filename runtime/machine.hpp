@@ -30,10 +30,12 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace g2c {
 struct MemoryNand;
+class GuestSampler;
 
 
 // Host controller state for Wii Remote + Nunchuk on channel 0, written by the frontend.
@@ -51,6 +53,10 @@ struct PadInput {
     // The Rolling Ball and Fluzzard tutorials (they teach remote tilting) count as already seen.
     std::atomic<bool> skipRideTutorials{true};
     std::atomic<u32> inject{0};                     // launcher-generated presses, OR'ed into buttons
+    // Free camera (qol_hooks.cpp): the right stick's turn, -1..1 (+x look right, +y look up), and the
+    // mouse's turn (middle button held) since the game last took it, in radians.
+    std::atomic<f32> camX{0}, camY{0};
+    std::atomic<f32> camMouseX{0}, camMouseY{0};
 };
 
 // Where the game is, from hooks on its own sequence code (for the launcher's startup flow).
@@ -134,6 +140,17 @@ public:
     // the real return address (with the stack pointer, to tell guest threads apart).
     // `active`, if given, is asked at each call; when it says no, the call isn't redirected at all.
     bool hookAfter(const std::string& name, std::function<void(CpuContext&)> after, std::function<bool()> active = {});
+    // hook(), but only once an online session has started (coopFrame): for co-op hooks that do
+    // nothing outside one and are called often. Every call of a hooked function runs its hook first,
+    // so solo play skips that cost. Once in, they stay (as hooks made at boot do).
+    // G2C_SESSION_HOOKS_AT_BOOT=1 (testing): installed at boot like the others.
+    void sessionHook(const std::string& name, HookFn fn);
+    // hook(), but installed only while `wanted` says so: asked once a VI frame, between slices
+    // (installing or removing a hook drops compiled code, which a hook itself, run from compiled
+    // code, must not do). For a function called often whose hook only matters some of the time.
+    // The function must have no other hooks (if it does, this one is simply added, guarded by
+    // `wanted`).
+    void hookWhile(const std::string& name, HookFn fn, std::function<bool()> wanted);
 
     WiiMemory& mem() { return *mMem; }
     CpuContext& cpu() { return *mCpu; }
@@ -209,6 +226,9 @@ public:
     // target 0x13; everything else (pause 0x07, yes/no 0x08, scenario select, cutscenes, Home,
     // title and file select...) is a menu.
     std::atomic<int> pointerMode{-1};
+    // The free camera takes turns now (Settings > Gameplay on, 3D play): the frontend gives it the
+    // right stick instead of the pointer.
+    std::atomic<bool> freeCamLive{false};
     static bool pointerModeIsPlay(int mode) { return mode == 0x18 || (mode >= 0x10 && mode <= 0x13); }
     std::vector<std::array<float, 2>> aimTargets() {
         std::lock_guard<std::mutex> g(mAimLock);
@@ -270,11 +290,46 @@ public:
         bool self = false;    // this player's own bubble (no tag)
         bool mapIcon = false; // on the World Map: their head icon over the galaxy they're in (no tag)
         float depth = 0;      // how far in front of the camera (the bubble's size on screen)
+        u8 role = 0;          // in a party round (coop_party.cpp): 1 hider, 2 seeker, else 0
     };
     std::vector<CoopTag> coopTags() {
         std::lock_guard<std::mutex> g(mCoopTagLock);
         return mCoopTags;
     }
+    // Hide and Seek (coop_party.cpp): what the frontend draws, and its Start round
+    struct CoopPartyView {                  // what the frontend draws (a copy, any thread)
+        u8 phase = 0;                       // 0 off, 1 lobby, 2 loading, 3 hide, 4 seek, 5 round over
+        u8 round = 0, winner = 0, myRole = 0;  // winner: 1 seekers, 2 hiders
+        bool host = false;
+        int hideSecs = 45, seekSecs = 300;  // the host's times
+        u64 endMs = 0;                      // when the phase ends (std::chrono::steady_clock, ms)
+        int hidersLeft = 0, hiders = 0;
+        std::array<u8, kCoopMaxPlayers> role{};
+        std::array<u16, kCoopMaxPlayers> score{};          // the party's points
+        std::array<u8, kCoopMaxPlayers> gain{}, catches{};  // this round's points and catches
+        std::array<u16, kCoopMaxPlayers> freeSecs{};       // this round: 0 a seeker all round, n caught after n - 1 s of Seek, 0xFFFF never caught
+        int map = 0;                                       // the host's pick: 0 Random, i + 1 the i-th map
+        int nextRule = 0;                                  // who seeks next: 0 at random, 1 the first caught, 2 the last hider
+        int nextSeeker = -1;                               // ... unless the host picked them for the next round (-1: by the rule)
+        std::string mapName, nextName;                     // the round's map; the host's pick ("Random")
+        // the round's end, as a race's: who won ("SEEKERS WIN!", "HIDERS WIN!", or the one hider left:
+        // "<NAME> WINS!"), and whether this player is on that side (a watcher is: it sees the winners' look)
+        std::string result;
+        bool won = false;
+        bool blocks(int id) const { return (phase == 3 || phase == 4) && myRole == 2 && id >= 0 && id < kCoopMaxPlayers && role[id] == 1; }
+    };
+    CoopPartyView coopPartyView() {
+        std::lock_guard<std::mutex> g(mCoopPartyLock);
+        return mCoopPartyView;
+    }
+    // the host's live choices from the player list: the mode (0 co-op, 1 Hide and Seek; -1 none) and the times in seconds (0: unchanged)
+    std::atomic<int> coopPartyWant{-1}, coopPartyHideSet{0}, coopPartySeekSet{0};
+    std::atomic<int> coopPartyMapSet{-1};  // the host's map pick from the player list: 0 Random, i + 1 the i-th (-1: none)
+    std::atomic<int> coopPartyNextSet{-1};    // ... the next-seeker rule (0..2; -1: none)
+    std::atomic<int> coopPartySeekerSet{-2};  // ... the next round's seeker (a player id, -1 by the rule; -2: none)
+    static int coopPartyMapCount();
+    static const char* coopPartyMapName(int i);
+    std::atomic<bool> coopPartyStart{false};  // the host's Start round (the player list)
     // A character's head icon for the tags (character_icons.cpp) in the given Toad and Yoshi colours
     // (Qol order), w x h RGBA (packRgba), from the disc; empty when the disc's files aren't there.
     std::vector<u32> coopCharacterIcon(int character, int toadColour, int yoshiColour, int& w, int& h);
@@ -287,6 +342,7 @@ public:
     // -1 none), and who it follows now (-1: this player's Mario).
     std::atomic<int> coopSpectate{-1}, coopSpectating{-1};
     std::vector<std::string> coopNotices();
+    void coopNotice(const std::string& text);  // one more of them (any thread)
     // Set by character_looks.cpp: the costume model drawn now and its archive (false: none).
     std::function<bool(u32& model, std::string& archive)> coopCostume;
     // Set by character_looks.cpp: the other models this player's costume look draws now, each with its
@@ -295,6 +351,19 @@ public:
     // shown); in Spring the coil (HopperMario, only its coil shown); in Rock the helmet (RockMario, only
     // its cap shown).
     std::function<void(std::vector<std::pair<u32, std::string>>& out)> coopExtraParts;
+    // G2C_GUI_STATS: what the guest thread did since the last take: each VI frame's wall time (the
+    // time between VI frames, pacing included), hook calls per hooked address, dispatcher entries per
+    // compiled block, interpreter fallbacks per instruction (jitOpKey), why compiled code went back to
+    // the dispatcher, instructions the dispatcher interpreted, gather-pipe writes and GX handovers.
+    // The guest thread publishes twice a second; nothing is counted with stats off.
+    struct PerfStats {
+        std::vector<float> frameMs;
+        std::unordered_map<u32, u64> hookCalls, blockEntries, fallbacks;
+        u64 exits[Interpreter::ExitCount] = {};
+        u64 steps = 0, gatherWrites = 0, gxBytes = 0, gxBatches = 0;
+    };
+    bool perfStatsOn() const { return mPerfOn; }
+    PerfStats takePerfStats();
     // Benchmark: when set, one sample per VI frame is appended to frameSamples.
     bool recordFrames = false;
     std::vector<prof::FrameSample> frameSamples;
@@ -358,11 +427,15 @@ private:
     // A puppet model's textures, each from its colours as they came (mPuppetTex), through edit; returns
     // the textures changed.
     int paintPuppetTextures(u32 model, const std::function<void(const std::string& name, u32 w, u32 h, std::vector<u8>& data)>& edit);
-    // Mario's or Luigi's body on a puppet (its own copy, CoopMario / CoopLuigi) in Fire Mario's suit or
-    // back: the game shows that suit by a texture animation (MarioBody.2 and MarioCap.2 for .0), which a
-    // puppet doesn't play, so the .2 textures' bytes are put in .0's place. Every puppet of that body
-    // shares it.
-    int paintMarioFire(u32 model, bool fire);
+    // Mario's or Luigi's body on a puppet (its slot's copy, CoopMario / CoopLuigi) in a suit or back
+    // (suit: 0 his own, 1 Flying's black, 2 Fire's): the game shows a suit by a texture animation
+    // (MarioBody.N and MarioCap.N for .0), which a puppet doesn't play, so the .N textures' bytes are
+    // put in .0's place.
+    int paintMarioSuit(u32 model, int suit);
+    // A model as clear ice (Ice: a costume, or a puppet's copy), or back as it came (character_looks.cpp).
+    // True when it is so now (not yet when its draw buffer isn't made). clearIceModel(0, false): every
+    // model back (the scene ends).
+    bool clearIceModel(u32 model, bool on);
     void loadMapPoints(const std::string& world);  // coop_players.cpp
     // Teammates' Mario/Luigi voices of the other wave set (qol_hooks.cpp): started, waiting for the
     // wave the game then asks for and doesn't have; that wave's .aw files read from the disc
@@ -385,7 +458,6 @@ private:
     // MarioActor::updateBehavior): events applied, the host's stage followed, a warp. True when it
     // added calls that apply other players' events (mCoopApplying is set while they run).
     bool coopWorldFrame(u32 actor, const std::string& galaxy, s32 scenario, u32 r13, std::vector<GuestChain::Call>& calls);
-    void coopNotice(const std::string& text);
     // coop_world.cpp: a nerve address from the network is accepted only if it is a real Nerve (see there)
     bool realNerve(u32 addr) const;
     std::shared_ptr<struct CoopWorldState> mCoopWorld;
@@ -401,6 +473,24 @@ private:
     void coopBubbleFrame(u32 actor, const std::string& galaxy, s32 scenario, std::vector<GuestChain::Call>& calls);
     bool coopBubbleSelf(float center[3]) const;
     std::shared_ptr<struct CoopBubbleState> mCoopBubble;
+    // Hide and Seek (coop_party.cpp): the host's round (lobby, loading, hide, seek, end), told to everyone
+    // as kMsgParty. coopPartyTick runs once per VI frame (messages, the host's clock), coopPartyChain
+    // in the frame chain (travel, the seekers' freeze, catches); goTo is coopWorldFrame's stage change.
+    void installCoopParty();
+    void coopPartyTick();
+    void coopPartyChain(u32 actor, const std::string& galaxy, s32 scenario, std::vector<GuestChain::Call>& calls, const std::function<void(const std::string&, s32)>& goTo);
+    bool coopPartyRound() const;            // hide or seek is on
+    bool coopPartyOn() const;               // a Hide and Seek party is on (any phase): a death takes no life and is no bubble
+    void coopPartyDied();                   // this player died (coop_bubble.cpp's death hooks): a hider in Seek is out, a seeker now
+    bool coopPartyWatching() const;         // this player joined mid-round and watches it
+    bool coopPartySkipping() const;         // loading, hide or seek: intros skipped, cutscenes and talk fast-forwarded by themselves
+    int coopPartyRole(int id) const;        // 1 hider, 2 seeker, 0 neither
+    bool coopPartyBlocks(int target) const; // a seeker may not warp to or watch a hider in a round
+    void coopPartyClaim(int other);         // testing (hs:claim): this player claims a catch with that player
+    bool coopPartyUnfreeze();               // a seeker frozen when the session ended: true once (the caller gives the controls back)
+    std::shared_ptr<struct CoopPartyState> mCoopParty;
+    std::mutex mCoopPartyLock;
+    CoopPartyView mCoopPartyView;
     std::atomic<bool> mBubblePopped{false};   // a teammate popped this player's bubble (their message)
     std::atomic<bool> mBubbleRestart{false};  // a teammate died for good: this player's bubble too
     // a shared-world event of this stage (coop_world.cpp): a bubble popped (the player's id), the
@@ -415,6 +505,14 @@ private:
     int mCoopShownCharacter = 0;
     // Puppet costume textures (paintCostumeLook): their bytes as they came and as last written, by address
     std::map<u32, std::pair<std::vector<u8>, std::vector<u8>>> mPuppetTex;
+    // clearIceModel: this scene's draw buffers by their model data, and each model data made clear (the
+    // display-list bytes changed, as they were; its draw buffer and how many it drew opaque)
+    struct ClearIce {
+        std::vector<std::pair<u32, u8>> bytes;
+        u32 buffer = 0, opaque = 0;
+    };
+    std::map<u32, u32> mDrawBuffers;
+    std::map<u32, ClearIce> mClearIce;
     // Each costume slot's player's power-up now (coopCostumeArchive's slot; -1 none): their copy's
     // Star.brk follows it (the Rainbow Star, character_looks.cpp)
     int mCoopSlotMode[4] = {-1, -1, -1, -1};
@@ -481,6 +579,15 @@ private:
     };
     std::vector<PendingReturn> mReturns;                    // hookAfter calls in progress
     std::vector<std::function<void(CpuContext&)>> mAfters;  // hookAfter callbacks, by index
+    struct HookWhile {
+        std::string name;
+        u32 addr = 0;
+        HookFn fn;
+        std::function<bool()> wanted;
+        bool in = false;  // installed
+    };
+    std::vector<HookWhile> mHooksWhile;
+    void updateHooksWhile();  // run(): once a VI frame
     static constexpr u32 kTrampoline = 0x807FFFF0;  // inside the heap arena: never executed
     // From inside a replacing hook whose result is in r3: if a deferred call is pending, run it
     // and resume the hook's caller afterwards. Returns true if a call was started.
@@ -514,6 +621,22 @@ private:
     std::unique_ptr<CpuContext> mCpu;
     std::unique_ptr<Interpreter> mInterp;
     std::map<u32, std::vector<HookFn>> mHookChains;  // hook(): every hook added per function
+    void perfFrame(u64 frames);
+    bool mPerfOn = false;
+    std::mutex mPerfLock;
+    PerfStats mPerf;                 // published, waiting for takePerfStats()
+    std::vector<float> mPerfFrameMs;  // guest thread: not published yet
+    Interpreter::Stats mPerfLastInterp;
+    std::vector<std::pair<std::string, HookFn>> mSessionHooks;  // sessionHook(): waiting for a session
+    bool mSessionHooksOn = false;                              // ... and they are in
+    u64 mPerfLastNs = 0, mPerfLastGather = 0, mPerfLastGxBytes = 0, mPerfLastGxBatches = 0;
+    std::vector<u64> mPerfLastFallbacks;
+    // G2C_PROF_SAMPLE (see sampler.hpp): the sampler, counts by place since the start, VI frames to
+    // the next report and up to the last one.
+    void sampleReport();
+    std::unique_ptr<GuestSampler> mSampler;
+    std::map<std::string, u64> mSampleCounts;
+    u64 mSampleFrames = 0, mSampleSeen = 0;
     Mmio mMmio;
     std::unique_ptr<Ios> mIos;
     std::unique_ptr<GxBackend> mRenderer;

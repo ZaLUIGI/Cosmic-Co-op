@@ -49,7 +49,7 @@ constexpr int kCoopGalaxyLen = 48;     // stage name, NUL included
 constexpr std::size_t kCoopMaxPacket = (1u << 20) + 64 * 1024;
 constexpr std::size_t kCoopMaxWorldPayload = 64 * 1024;
 constexpr std::size_t kCoopMaxWorldQueueBytes = 4 * 1024 * 1024;
-constexpr u32 kCoopProtocol = 25;  // 25: each player's mods in CoopPlayerInfo; 24: flip panels, chests and keys, Bullet Bill drivers; 23: kMsgQol (the host's gameplay options apply to everyone)
+constexpr u32 kCoopProtocol = 27;  // 27: Hide and Seek (kMsgParty, kMsgPartyReq, kMsgPartyEvent) and the text chat (kMsgChat); 26: each player's stars this session (the Race scoreboard); 25: each player's mods in CoopPlayerInfo; 24: flip panels, chests and keys, Bullet Bill drivers; 23: kMsgQol (the host's gameplay options apply to everyone)
                                      // 22: kWorldStarKept (Odyssey mode / non-stop Green Stars in co-op)
                                      // 21: character 5 is Princess Luigi (was Cosmic Mario); suits and costume copies on puppets
 constexpr u8 kCoopEveryone = 0xFF;
@@ -125,6 +125,9 @@ struct CoopPlayerInfo {
     // The mods they have on (mods.hpp modNames: names '|'-separated, in order), once their info came.
     std::string mods;
     bool modsKnown = false;
+    // The stars they got since this session began (the Race scoreboard), told with the rest of their
+    // info so it reaches everyone wherever they are, and a player who joins later sees it too.
+    u16 stars = 0;
 };
 
 // An animation name as PlayerState::bckAnimHash carries it (FNV-1a; never 0).
@@ -204,6 +207,11 @@ struct CoopRules {
     u8 sharedCampaign = 1;  // 1: everyone follows the host's stage (Shared Campaign); 0: Free Roam
     u8 sharedStars = 1;     // 1: a star anyone gets is everyone's (shared clear); 0: Race
     u8 interaction = 1;     // players touching: 0 Off, 1 Co-op (bounce off a head), 2 PvP (and spins push)
+    // The host's own choice, not sent in the welcome (the party's state travels as kMsgParty): a party
+    // (Hide and Seek, coop_party.cpp) instead of plain co-op, with its hide and seek times in seconds
+    u8 party = 0;
+    u16 hideSecs = 45, seekSecs = 300;
+    u8 partyNext = 0;  // who seeks the next round: 0 at random, 1 the first hider caught, 2 the last hider found
 };
 
 // A shared-world event (coop_world.cpp), as CoopNet carries it: who sent it, to whom, and its bytes.
@@ -298,6 +306,12 @@ public:
     bool active() const { return mHost != nullptr && (mMode == CoopStatus::Mode::Hosting || mMode == CoopStatus::Mode::Joined); }
     u8 localId() const { return mLocalId; }
     const CoopPlayerInfo& localInfo() const { return mLocal; }
+    // This player's stage and mission as setLocalInfo last had them ("" in the menus), from any thread
+    // (Discord's status, solo or not).
+    std::pair<std::string, s32> localWhere() const {
+        std::lock_guard<std::mutex> g(mWhereLock);
+        return {mWhere, mWhereScenario};
+    }
     // The chosen character (CoopPlayerInfo::bubbleCharacter), known before any session message: a
     // joining player's hello carries it, so the host's puppets have it when they are made
     void setBubbleCharacter(u8 c) { mLocal.bubbleCharacter = c; }  // as last set (setLocalInfo): its stage, character...
@@ -305,6 +319,7 @@ public:
     void setLocalInfo(u8 characterId, const std::string& galaxy, s32 scenario, u32 standIns, u8 toadColour, u8 yoshiColour, u8 bubbleCharacter);
     // This player's mods (mods.hpp modNames), sent with its info. A player whose mods differ gets a
     // line in takeNotes ("<name> has other mods than you ..."), for the overlay.
+    void addLocalStar();  // this player got a star: counted and told to the others
     void setLocalMods(const std::string& mods) { mLocal.mods = mods.substr(0, kCoopModsLen - 1), mLocal.modsKnown = true; }
     void takeNotes(std::vector<std::string>& out) { out.swap(mNotes), mNotes.clear(); }
     int maxPlayers() const { return mMaxPlayers; }  // the session's (hosting: this one's; joined: the host's)
@@ -332,6 +347,26 @@ public:
     // actors: on the Actors channel (bosses' state and moves: never held up behind world events)
     void sendWorld(const std::vector<u8>& payload, u8 to = kCoopEveryone, bool actors = false, bool reliable = true);
     void takeWorld(std::vector<CoopWorldEvent>& out);
+    // The party's messages (coop_party.cpp, Session channel, so they reach a player wherever they are):
+    // kMsgParty (the whole state) and kMsgPartyEvent go host -> everyone, kMsgPartyReq player -> host.
+    // Only the host's own copy never sends a request: it decides.
+    enum : u8 { kMsgParty = 8, kMsgPartyReq = 9, kMsgPartyEvent = 10 };
+    struct PartyMsg {
+        u8 type = 0, from = 0;  // from: the sender (a request: the player's id, else the host's 0)
+        std::vector<u8> payload;
+    };
+    void sendParty(u8 type, const std::vector<u8>& payload);
+    void takeParty(std::vector<PartyMsg>& out);
+    // The text chat (Session channel): sendChat from any thread (a guest's goes to the host, which stamps
+    // the sender and passes it on; the sender's own line is the caller's), takeChat the lines received.
+    enum : u8 { kMsgChat = 11 };
+    static constexpr std::size_t kChatMaxBytes = 160;
+    struct ChatMsg {
+        u8 from = 0;
+        std::string text;
+    };
+    void sendChat(const std::string& text);
+    void takeChat(std::vector<ChatMsg>& out);
 
     // Wire format (tests).
     static std::vector<u8> encodeState(const PlayerState& s);
@@ -418,6 +453,9 @@ private:
     u8 mLocalId = 0;
     int mMaxPlayers = kCoopMaxPlayers;
     CoopPlayerInfo mLocal;
+    mutable std::mutex mWhereLock;  // mLocal's stage, for localWhere() (any thread)
+    std::string mWhere;
+    s32 mWhereScenario = 0;
     std::vector<std::string> mNotes;  // takeNotes
     // setNetSim: packets received, held until their time (by time, in arrival order on a tie)
     struct HeldPacket {
@@ -436,6 +474,10 @@ private:
     std::array<std::atomic<int>, kQolCount> mHostQol;  // joined: the host's choices (-1: mine)
     std::array<std::atomic<int>, kQolCount> mSentQol;  // hosting: as last sent (written by the guest thread, read by the network thread on a join)
     std::vector<u8> encodeQol() const;
+    std::deque<PartyMsg> mParty;        // received, not taken yet (takeParty)
+    std::vector<std::string> mChatOut;  // sendChat's, sent by the next poll (under mLock)
+    std::vector<ChatMsg> mChatIn;       // received, not taken yet (under mLock)
+    std::array<std::deque<u64>, kCoopMaxPlayers> mChatTimes;  // hosting: when each player's last lines came (the rate limit)
     std::deque<CoopWorldEvent> mWorld;  // received, not taken yet
     std::size_t mWorldBytes = 0;        // the payloads in mWorld
     // kMsgSave: hosting, what is sent (under mLock); joined, what came and whether it has

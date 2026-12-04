@@ -15,8 +15,10 @@ public:
         StickUp, StickDown, StickLeft, StickRight,
         A, B, Z, C, Spin, Plus, Minus, Home, One, Two,
         DpadUp, DpadDown, DpadLeft, DpadRight,
+        CenterPointer,                          // the pointer back to the picture's middle (not a Wii input)
         FastForward, Fullscreen, DebugOverlay,  // the port's hotkeys (not Wii inputs)
         PlayerList,                             // online co-op: the player list (held)
+        Chat,                                   // online co-op: the text chat box
         Count
     };
     static constexpr int kNoPad = -1;
@@ -33,6 +35,8 @@ public:
     // silently loses its control.
     // Settings from before the co-op player list: fast-forward leaves Tab (to `) for the list.
     void moveFastForwardOffTab();
+    // Settings from before `action` was there: its defaults only where no other action has them.
+    void dropClashes(int action);
     void setKey(int action, int scancode);
     void setPad(int action, int code);
 

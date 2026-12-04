@@ -46,6 +46,7 @@ enum Msg : u8 {
     kMsgLeave = 4,    // host -> everyone: a player left
     kMsgRefuse = 5,   // host -> joining player: why they can't join (text)
     kMsgQol = 7,      // host -> everyone: its gameplay options (kQolHost are followed), on join and on change
+    // 8, 9 and 10 are CoopNet::kMsgParty, kMsgPartyReq and kMsgPartyEvent, 11 is kMsgChat (coop_net.hpp)
     kMsgSave = 6,     // host -> joining player: the host's save (file number, size, GameData.bin bytes)
     kMsgState = 16,   // channel 1: PlayerState
     kMsgWorld = 32,   // channel 2: a shared-world event (from, to, payload; coop_world.cpp)
@@ -120,6 +121,7 @@ std::vector<u8> encodeInfo(const CoopPlayerInfo& p) {
     w.u8_(p.yoshiColour);
     w.u8_(p.bubbleCharacter);
     w.str(p.mods, kCoopModsLen);
+    w.u16_(p.stars);
     return w.b;
 }
 
@@ -135,6 +137,7 @@ bool decodeInfo(Reader& r, CoopPlayerInfo& p) {
     p.bubbleCharacter = r.u8_();
     p.mods = r.str(kCoopModsLen);
     p.modsKnown = true;
+    p.stars = r.u16_();
     p.present = true;
     return r.ok && p.id < kCoopMaxPlayers;
 }
@@ -604,7 +607,9 @@ void CoopNet::shutdown(const std::string& why) {
         r = CoopRemote{};
         r.info.id = id;
     }
-    mWorld.clear();
+    mWorld.clear(), mParty.clear();
+    for (auto& t : mChatTimes) t.clear();
+    mLocal.stars = 0;  // the Race scoreboard counts from the session's start
     for (int i = 0; i < kQolCount; i++) mHostQol[i].store(-1), mSentQol[i].store(-1);  // a guest gets its own values back
     mRosterVersion++;
     mMessage = why;
@@ -742,9 +747,19 @@ void CoopNet::setLocalInfo(u8 characterId, const std::string& galaxy, s32 scenar
     if (mLocal.characterId == characterId && mLocal.galaxy == galaxy && mLocal.scenario == scenario && mLocal.name == n && mLocal.standIns == standIns &&
         mLocal.toadColour == toadColour && mLocal.yoshiColour == yoshiColour && mLocal.bubbleCharacter == bubbleCharacter)
         return;
+    if (mLocal.galaxy != galaxy || mLocal.scenario != scenario) {
+        std::lock_guard<std::mutex> g(mWhereLock);
+        mWhere = galaxy, mWhereScenario = scenario;
+    }
     mLocal.characterId = characterId, mLocal.galaxy = galaxy, mLocal.scenario = scenario, mLocal.name = n, mLocal.standIns = standIns;
     mLocal.toadColour = toadColour, mLocal.yoshiColour = yoshiColour, mLocal.bubbleCharacter = bubbleCharacter;
     mLocal.id = mLocalId, mLocal.present = true;
+    if (mMode == CoopStatus::Mode::Hosting) broadcastExcept(nullptr, static_cast<u8>(CoopChannel::Session), encodeInfo(mLocal), true);
+    if (mMode == CoopStatus::Mode::Joined) sendInfo(mServer, mLocal);
+}
+
+void CoopNet::addLocalStar() {
+    mLocal.stars++;
     if (mMode == CoopStatus::Mode::Hosting) broadcastExcept(nullptr, static_cast<u8>(CoopChannel::Session), encodeInfo(mLocal), true);
     if (mMode == CoopStatus::Mode::Joined) sendInfo(mServer, mLocal);
 }
@@ -783,6 +798,45 @@ void CoopNet::sendWorld(const std::vector<u8>& payload, u8 to, bool actors, bool
     } else {
         sendTo(mServer, ch, w.b, reliable);
     }
+}
+
+void CoopNet::sendParty(u8 type, const std::vector<u8>& payload) {
+    if (!active()) return;
+    Writer w;
+    w.u8_(type);
+    w.b.insert(w.b.end(), payload.begin(), payload.end());
+    if (mMode == CoopStatus::Mode::Hosting) broadcastExcept(nullptr, static_cast<u8>(CoopChannel::Session), w.b, true);
+    else sendTo(mServer, static_cast<u8>(CoopChannel::Session), w.b, true);
+}
+
+void CoopNet::takeParty(std::vector<PartyMsg>& out) {
+    out.assign(mParty.begin(), mParty.end());
+    mParty.clear();
+}
+
+void CoopNet::sendChat(const std::string& text) {
+    std::lock_guard<std::mutex> g(mLock);
+    mChatOut.push_back(text);
+    if (mChatOut.size() > 16) mChatOut.erase(mChatOut.begin());
+}
+
+void CoopNet::takeChat(std::vector<ChatMsg>& out) {
+    std::lock_guard<std::mutex> g(mLock);
+    out.swap(mChatIn);
+    mChatIn.clear();
+}
+
+// A chat line off the wire: no control characters, at most kChatMaxBytes, cut at a character's start.
+static std::string cleanChat(const u8* p, std::size_t n) {
+    std::string s;
+    std::size_t i = 0;
+    for (; i < n && s.size() < CoopNet::kChatMaxBytes; i++)
+        if (p[i] >= 0x20 && p[i] != 0x7F) s += static_cast<char>(p[i]);
+    if (i < n && (p[i] & 0xC0) == 0x80) {  // cut inside a multi-byte character: drop it whole
+        while (!s.empty() && (static_cast<u8>(s.back()) & 0xC0) == 0x80) s.pop_back();
+        if (!s.empty() && static_cast<u8>(s.back()) >= 0xC0) s.pop_back();
+    }
+    return s;
 }
 
 void CoopNet::takeWorld(std::vector<CoopWorldEvent>& out) {
@@ -910,6 +964,25 @@ void CoopNet::receive(ENetPeer* from, u8 channel, const u8* data, std::size_t si
             p.id = fromId;
             setPlayer(p);
             broadcastExcept(from, channel, encodeInfo(p), true);
+        } else if (type == kMsgChat && fromId != 0 && fromId < kCoopMaxPlayers && mPeers[fromId] == from) {
+            // the sender is the connection's player, whatever the packet says; at most 5 lines in 5 s
+            std::deque<u64>& times = mChatTimes[fromId];
+            const u64 now = nowNs();
+            while (!times.empty() && now - times.front() > 5000000000ull) times.pop_front();
+            const std::string text = cleanChat(data + 2, size > 2 ? size - 2 : 0);
+            if (times.size() >= 5 || text.empty()) return;
+            times.push_back(now);
+            std::vector<u8> fwd{kMsgChat, fromId};
+            fwd.insert(fwd.end(), text.begin(), text.end());
+            broadcastExcept(from, channel, fwd, true);
+            std::lock_guard<std::mutex> g(mLock);
+            mChatIn.push_back({fromId, text});
+            if (mChatIn.size() > 64) mChatIn.erase(mChatIn.begin());
+        } else if (type == kMsgPartyReq && fromId != 0 && fromId < kCoopMaxPlayers && mPeers[fromId] == from && size <= 256 &&
+                   std::count_if(mParty.begin(), mParty.end(), [&](const PartyMsg& m) { return m.from == fromId; }) < 16) {
+            // (16 waiting per player at most: one flooding the queue can't push out the others' "loaded")
+            mParty.push_back({type, fromId, std::vector<u8>(data + 1, data + size)});
+            while (mParty.size() > 256) mParty.pop_front();
         }
         return;
     }
@@ -949,6 +1022,16 @@ void CoopNet::receive(ENetPeer* from, u8 channel, const u8* data, std::size_t si
             if (!r.ok || !qolHostDecides(i) || v >= kQolTable[i].count) continue;
             if (mHostQol[i].exchange(v) != v) say("[qol] host: %s = %s\n", kQolTable[i].key, kQolTable[i].ids[v]);
         }
+    } else if ((type == kMsgParty || type == kMsgPartyEvent) && size <= 512) {
+        mParty.push_back({type, 0, std::vector<u8>(data + 1, data + size)});
+        while (mParty.size() > 256) mParty.pop_front();
+    } else if (type == kMsgChat && size > 2) {
+        const u8 who = data[1];
+        const std::string text = cleanChat(data + 2, size - 2);
+        if (who >= kCoopMaxPlayers || who == mLocalId || text.empty()) return;
+        std::lock_guard<std::mutex> g(mLock);
+        mChatIn.push_back({who, text});
+        if (mChatIn.size() > 64) mChatIn.erase(mChatIn.begin());
     } else if (type == kMsgLeave) {
         removePlayer(r.u8_());
     } else if (type == kMsgRefuse) {
@@ -987,6 +1070,21 @@ void CoopNet::poll() {
         return;
     }
     roomTick();
+    {
+        std::vector<std::string> chat;
+        {
+            std::lock_guard<std::mutex> g(mLock);
+            chat.swap(mChatOut);
+        }
+        // (the host's own lines go out as player 0; a guest's carry no sender: the host decides it)
+        for (const std::string& t : chat) {
+            if (!active()) break;
+            std::vector<u8> w{kMsgChat, mLocalId};
+            w.insert(w.end(), t.begin(), t.begin() + static_cast<std::ptrdiff_t>(std::min(t.size(), kChatMaxBytes)));
+            if (mMode == CoopStatus::Mode::Hosting) broadcastExcept(nullptr, static_cast<u8>(CoopChannel::Session), w, true);
+            else sendTo(mServer, static_cast<u8>(CoopChannel::Session), w, true);
+        }
+    }
     ENetEvent ev;
     int guard = 0;
     while (mHost && guard++ < 512 && enet_host_service(mHost, &ev, 0) > 0) {
