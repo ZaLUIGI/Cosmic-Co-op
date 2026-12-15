@@ -7,6 +7,7 @@
 
 #include <array>
 #include <bit>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -52,5 +53,17 @@ struct GxVertex {
 using GxVertices = std::span<const GxVertex>;
 
 enum class GxPrim : u8 { Quads = 0, Quads2 = 1, Triangles = 2, TriStrip = 3, TriFan = 4, Lines = 5, LineStrip = 6, Points = 7 };
+
+// The decoded vertices of one primitive sequence of a display list (the vertex cache): shared by the
+// parser's cache, the worker's queue and the renderer. Immutable once made; ids are never reused.
+struct GxVtxBlock {
+    u64 id = 0;
+    u32 count = 0;                   // vertices
+    bool reused = false;             // kept by the parser: it may come again
+    std::vector<u32> runs;           // prim << 24 | vertices, as GxRenderer::drawRuns takes them
+    std::unique_ptr<u32[]> words;    // count GxVertex, as decodeVertices writes them (not cleared first)
+    GxVertex* data() const { return reinterpret_cast<GxVertex*>(words.get()); }
+    GxVertices verts() const { return GxVertices(data(), count); }
+};
 
 }  // namespace g2c

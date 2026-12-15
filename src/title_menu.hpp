@@ -36,6 +36,7 @@ struct MenuInput {
     float wheel = 0;   // mouse wheel this frame, positive up
     int rawKey = 0;    // SDL_Scancode pressed this frame (for rebinding), 0 if none
     int rawPad = -1;   // gamepad code pressed this frame (see InputBinds), -1 if none
+    int rawMouse = -1; // mouse button pressed this frame (InputBinds::mouse's index: 0 left ... 4), -1 if none
 };
 
 class TitleMenu {
@@ -65,8 +66,10 @@ public:
     // played, else 0. `in` carries the game's pointer (the mouse, or the gamepad's aim) and its
     // click. Settings opens the Settings pages over the paused game; the overlay ends when its pages
     // go back past Settings (overlayOpen() turns false). The game's hand pointer is drawn again
-    // over the buttons while it is near them (they cover the one in the game's picture).
-    int updatePauseButtons(bool show, const MenuInput& in, const SDL_FRect& view, float dt);
+    // over the buttons while it is near them (they cover the one in the game's picture). `withCharacter`
+    // false leaves the Character button out (a Hide and Seek round: picking a character does nothing there).
+    int updatePauseButtons(bool show, bool withCharacter, const MenuInput& in, const SDL_FRect& view, float dt);
+    SDL_FPoint pauseButtonAt(int which) const;  // the middle of Settings (1) or Character (2), render pixels
     void renderPauseButtons();
     void openOverlay(const LauncherSettings& settings);
     // The character list over the paused game (the pause screen's Character button). Picking one
@@ -86,8 +89,8 @@ public:
     bool capturing() const { return mCapturing; }
     int coopTab() const { return mCoopTab; }
     bool onMainPage() const { return mPage == Page::Main; }
-    // Over the title, in the game's rectangle (x0..x1, y0..y1): the build in the corner ("Early Beta
-    // (<hash>)", on every page) and, on the main page, the team's credit at the foot.
+    // Over the title, in the game's rectangle (x0..x1, y0..y1): the version in the corner ("v0.9.7
+    // Beta", on every page) and, on the main page, the team's credit at the foot.
     static void drawCredits(ImDrawList* dl, float x0, float y0, float x1, float y1, bool mainPage);
 
 private:
@@ -174,6 +177,7 @@ private:
     float mBackT = 0;
     lyt::View mBackView;
     Button mPauseBtn, mCharBtn;   // "Settings" and "Mario / Luigi", shown over the game's pause menu
+    bool mPauseCharacter = true;  // ... the latter only when asked
     bool mPauseShown = false;
     int mPauseDecided = 0;        // the button being decided (1 Settings, 2 Mario / Luigi)
     float mPauseT = 0;

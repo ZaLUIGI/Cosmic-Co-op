@@ -106,7 +106,7 @@ add_library(imgui STATIC
     ${imgui_SOURCE_DIR}/imgui_tables.cpp
     ${imgui_SOURCE_DIR}/imgui_widgets.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
-    ${imgui_SOURCE_DIR}/backends/imgui_impl_sdlgpu3.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui/imgui_impl_sdlgpu3.cpp)
 target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
 target_link_libraries(imgui PUBLIC SDL3::SDL3-static)
 
@@ -134,6 +134,7 @@ add_library(g2c_runtime STATIC
     runtime/voice_pack.cpp
     runtime/mods.cpp
     runtime/host_perf.cpp
+    runtime/critical.cpp
     runtime/sampler.cpp
     runtime/hle/ios.cpp
     runtime/hle/disc_patch.cpp
@@ -207,6 +208,8 @@ add_executable(Galaxy2Coop
     src/startup.cpp
     src/first_run.cpp
     src/coop_panel.cpp
+    src/powerup_bar.cpp
+    src/item_icons.cpp
     src/discord_presence.cpp
     src/galaxy_names.cpp
     src/join_screen.cpp
@@ -215,11 +218,13 @@ add_executable(Galaxy2Coop
     src/title_menu.cpp
     src/party_clock.cpp
     src/party_result.cpp
+    src/party_board.cpp
     src/gpu_canvas.cpp
     src/logo_resource.cpp
     src/disc_archive.cpp
     src/disc_image.cpp
     src/updater.cpp
+    src/wii_remote.cpp
     src/input_binds.cpp
     src/layout/nw4r_layout.cpp
     src/smoke_test.cpp
@@ -241,7 +246,7 @@ if(G2C_UPDATE_REPO)
     target_compile_definitions(Galaxy2Coop PRIVATE G2C_UPDATE_REPO="${G2C_UPDATE_REPO}")
 endif()
 # The build's identity (build_info.hpp: G2C_BUILD_HASH, G2C_BUILD_LABEL "Early Beta (<hash>)"), its
-# git commit at build time: the menu's corner and crash reports name the exact build
+# git commit at build time: log.txt and crash reports name the exact build
 add_custom_target(g2c_build_info ALL
     COMMAND "${CMAKE_COMMAND}" "-DOUT=${CMAKE_BINARY_DIR}/generated/build_info.hpp" "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}" "-DRELEASE=${G2C_RELEASE}" "-DVERSION=${G2C_VERSION}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_info.cmake"
@@ -255,7 +260,7 @@ if(G2C_DEV_TOOLS)
 endif()
 # The power-up switcher (Settings > Gameplay; buttons 1 and 2 change power-ups) is for test builds only,
 # not official releases: off, it has no row and does nothing, even when a host has it on.
-option(G2C_POWERUP_SWITCHER "Power-up switcher in Settings > Gameplay (test builds)" OFF)
+option(G2C_POWERUP_SWITCHER "Power-up switcher in Settings > Gameplay (solo play only; off while hosting or joined)" ON)
 if(G2C_POWERUP_SWITCHER)
     target_compile_definitions(g2c_runtime PUBLIC G2C_POWERUP_SWITCHER=1)  # the game and its runtime
 endif()
@@ -309,6 +314,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/flags")
     add_custom_command(TARGET Galaxy2Coop POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/flags"
                 "$<TARGET_FILE_DIR:Galaxy2Coop>/data/flags")
+endif()
+# the power-up bar's Red Star picture (SMG2's disc has no model of it; not in the code-only copy)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/icons")
+    add_custom_command(TARGET Galaxy2Coop POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/icons"
+                "$<TARGET_FILE_DIR:Galaxy2Coop>/data/icons")
 endif()
 # the join screen's sky and character pictures (not in the code-only copy either)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/loading")

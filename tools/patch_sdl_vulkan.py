@@ -29,6 +29,11 @@ render thread submits. Drivers that rely on the rule can crash or hang.
 Fix: hold the submit lock across vkDeviceWaitIdle. SDL's mutexes are recursive, so the paths
 that already hold it (a swapchain rebuild during a submission) still work.
 
+Change 4 (G2C_SDL_KEEP_BINDS, 0 = SDL's own behaviour): binding a graphics pipeline whose resource
+layout (and so VkPipelineLayout) is the one of the pipeline bound before in the same render pass no
+longer marks every descriptor set and uniform offset as needing a rebind; descriptor sets stay
+bound across pipelines with compatible layouts. The first pipeline of a pass still binds all.
+
 Usage: python patch_sdl_vulkan.py <SDL source dir>
 """
 import os
@@ -37,6 +42,7 @@ import sys
 MARK_SEM = '/* galaxy2coop: per-image present semaphores */'
 MARK_DEFRAG = '/* galaxy2coop: no defragmentation */'
 MARK_WAIT = '/* galaxy2coop: wait idle under the submit lock */'
+MARK_KEEP = '/* galaxy2coop: keep bindings across pipelines */'
 
 
 def main():
@@ -142,6 +148,54 @@ def main():
     }
     CHECK_VULKAN_ERROR_AND_RETURN(result, vkDeviceWaitIdle, false);
 ''')
+
+    if MARK_KEEP not in s:
+        rep('''static void VULKAN_BindGraphicsPipeline(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUGraphicsPipeline *graphicsPipeline)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+    VulkanGraphicsPipeline *pipeline = (VulkanGraphicsPipeline *)graphicsPipeline;
+''', '''static int g2cKeepBinds = -1;
+
+static void VULKAN_BindGraphicsPipeline(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUGraphicsPipeline *graphicsPipeline)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+    VulkanGraphicsPipeline *pipeline = (VulkanGraphicsPipeline *)graphicsPipeline;
+    ''' + MARK_KEEP + '''
+    if (g2cKeepBinds < 0) {
+        const char *keepValue = SDL_getenv("G2C_SDL_KEEP_BINDS");
+        g2cKeepBinds = (keepValue != NULL && SDL_atoi(keepValue) == 0) ? 0 : 1;
+    }
+    /* Same resource layout as the pipeline bound before in this pass: the sets stay bound. */
+    bool keepBinds = g2cKeepBinds != 0 && vulkanCommandBuffer->currentGraphicsPipeline != NULL &&
+                     vulkanCommandBuffer->currentGraphicsPipeline->resourceLayout == pipeline->resourceLayout;
+''')
+        rep('''    // Mark bindings as needed
+    vulkanCommandBuffer->needNewVertexResourceDescriptorSet = true;
+    vulkanCommandBuffer->needNewFragmentResourceDescriptorSet = true;
+    vulkanCommandBuffer->needNewVertexUniformDescriptorSet = true;
+    vulkanCommandBuffer->needNewFragmentUniformDescriptorSet = true;
+    vulkanCommandBuffer->needNewVertexUniformOffsets = true;
+    vulkanCommandBuffer->needNewFragmentUniformOffsets = true;
+}
+
+static void VULKAN_BindVertexBuffers(''', '''    // Mark bindings as needed
+    if (!keepBinds) {
+        vulkanCommandBuffer->needNewVertexResourceDescriptorSet = true;
+        vulkanCommandBuffer->needNewFragmentResourceDescriptorSet = true;
+        vulkanCommandBuffer->needNewVertexUniformDescriptorSet = true;
+        vulkanCommandBuffer->needNewFragmentUniformDescriptorSet = true;
+        vulkanCommandBuffer->needNewVertexUniformOffsets = true;
+        vulkanCommandBuffer->needNewFragmentUniformOffsets = true;
+    }
+}
+
+static void VULKAN_BindVertexBuffers(''')
 
     if s != orig:
         open(path, 'w', encoding='utf-8').write(s)

@@ -145,6 +145,7 @@ GliderShooter
 WanwanRolling
 WanwanRollingMini
 WanwanRollingGold
+RollingWater
 
 [thrown]
 # actors another throws from a placed set (Lakitu's Spinies): they appear as the stage's lead's

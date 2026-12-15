@@ -52,7 +52,12 @@ bool GpuCanvas::init(SDL_GPUDevice* dev, SDL_Window* window, bool spirv, std::st
     // block; the window thread then paces itself to the compositor's frames (DwmFlush), which is
     // tear-free in a window. Without mailbox, plain vsync.
 #ifdef _WIN32
-    if (!std::getenv("G2C_PRESENT_VSYNC") && SDL_WindowSupportsGPUPresentMode(dev, window, SDL_GPU_PRESENTMODE_MAILBOX) &&
+    if (mVrr && !std::getenv("G2C_PRESENT_VSYNC") && SDL_WindowSupportsGPUPresentMode(dev, window, SDL_GPU_PRESENTMODE_IMMEDIATE) &&
+        SDL_SetGPUSwapchainParameters(dev, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, SDL_GPU_PRESENTMODE_IMMEDIATE)) {
+        mPaceToCompositor = true;  // (begin() then waits for the picture's time, see waitForPicture)
+        presentMode = "immediate";
+        std::printf("[gx] present mode: immediate, variable refresh: each picture is presented at its own time\n");
+    } else if (!std::getenv("G2C_PRESENT_VSYNC") && SDL_WindowSupportsGPUPresentMode(dev, window, SDL_GPU_PRESENTMODE_MAILBOX) &&
         SDL_SetGPUSwapchainParameters(dev, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, SDL_GPU_PRESENTMODE_MAILBOX)) {
         mPaceToCompositor = true;
     } else if (!std::getenv("G2C_PRESENT_VSYNC") && SDL_WindowSupportsGPUPresentMode(dev, window, SDL_GPU_PRESENTMODE_IMMEDIATE) &&
@@ -62,7 +67,12 @@ bool GpuCanvas::init(SDL_GPUDevice* dev, SDL_Window* window, bool spirv, std::st
 #endif
     {
         SDL_SetGPUSwapchainParameters(dev, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, SDL_GPU_PRESENTMODE_VSYNC);
+        std::printf("[gx] present mode: vsync (no mailbox or immediate mode here): pictures wait for the display\n");
     }
+    const bool vrrImmediate = mVrr && mPaceToCompositor && std::string(presentMode) == "immediate";  // chosen above
+    if (mPaceToCompositor && !vrrImmediate) presentMode = SDL_WindowSupportsGPUPresentMode(dev, window, SDL_GPU_PRESENTMODE_MAILBOX) ? "mailbox" : "immediate";
+    if (mVrr && !vrrImmediate) std::printf("[gx] variable refresh: immediate mode is not available here, presenting in %s mode\n", presentMode);
+    if (mPaceToCompositor && !vrrImmediate) std::printf("[gx] present mode: %s, paced to the desktop's frames\n", SDL_WindowSupportsGPUPresentMode(dev, window, SDL_GPU_PRESENTMODE_MAILBOX) ? "mailbox" : "immediate");
     SDL_GPUShader* vs = GpuRenderer::makeShader(dev, spirv, SDL_GPU_SHADERSTAGE_VERTEX, gpu_shaders::kCanvasVertex, gpu_spirv::kCanvasVs,
                                                 sizeof(gpu_spirv::kCanvasVs), 0, 1, 0, "canvas vertex", err);
     SDL_GPUShader* ps = vs ? GpuRenderer::makeShader(dev, spirv, SDL_GPU_SHADERSTAGE_FRAGMENT, gpu_shaders::kCanvasPixel, gpu_spirv::kCanvasPs,
@@ -207,9 +217,20 @@ void GpuCanvas::waitForFrame() {
 #endif
 }
 
+void GpuCanvas::waitForPicture(std::uint64_t dueNs) {
+    const Uint64 now = SDL_GetTicksNS();
+    Uint64 target = now + mVrrSliceNs;
+    if (dueNs && dueNs < target) target = dueNs;
+    // One timer wait to just short of the time (the frame limiter's kind: SDL_DelayNS is a high-resolution waitable timer
+    // on Windows), then a short spin for the rest.
+    if (target > now + 400000) SDL_DelayNS(target - now - 400000);
+    while (SDL_GetTicksNS() < target) SDL_CPUPauseInstruction();
+    mWaited = true;
+}
+
 bool GpuCanvas::begin(float r, float g, float b) {
     mClear[0] = r, mClear[1] = g, mClear[2] = b;
-    if (mPaceToCompositor) waitForFrame();
+    if (mPaceToCompositor && !consumeWaited()) waitForFrame();
     mCmd = SDL_AcquireGPUCommandBuffer(mDev);
     if (!mCmd) return false;
     mSwap = nullptr;

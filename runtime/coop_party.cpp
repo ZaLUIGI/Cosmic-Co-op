@@ -37,6 +37,14 @@ enum Ev : u8 { kEvCaught = 1, kEvOut = 2 };                     // kMsgPartyEven
 constexpr float kCatchReach = 190.0f;   // a seeker's middle this close to a hider's catches them (the bubble's kPopReach)
 constexpr float kCatchSlack = 300.0f;   // the host's allowance for the lag between two players' positions
 constexpr u64 kGraceMs = 2000, kEndMs = 8000, kSendMs = 5000;
+// Tab list > Return: a hider's returns a round, a seeker's wait between them, and how close a seeker may be to a hider's
+constexpr int kReturnsPerRound = 3;
+constexpr u64 kSeekerReturnWaitMs = 5000;
+constexpr float kReturnSeekerReach = 600.0f;
+constexpr u32 kActorPos = 0x14, kActorGravity = 0x44;               // LiveActor: position, gravity (down)
+constexpr u32 kMarioLife = 0x6B0, kMarioDeathCount = 0x6B4, kMarioRush = 0xE24;  // MarioActor: health, frames to a death under way, carried (MR::isPlayerInRush)
+constexpr u32 kMarioMario = 0x584, kMarioStatus = 0x0C, kStatusOnGround = 0x40000000;  // MarioActor: its Mario; Mario's status bits (MarioAccess::isOnGround)
+constexpr u32 kDemoActive = 0x12;                                   // DemoDirector: a cutscene is running (MR::isDemoActive)
 constexpr const char* kPartyGalaxy = "TropicalResortGalaxy";  // Starshine Beach, mission 1 (no boss, no hungry Luma)
 constexpr s32 kPartyScenario = 1;
 // The stages a round can be on (HIDE_AND_SEEK_PLAN.md's tier A: open, mission 1, nothing forced to scroll),
@@ -138,6 +146,8 @@ struct CoopPartyState {
     u8 travelRound = 0;  // the round this machine went to the stage for
     u32 sceneGen = 0, travelGen = 0;
     u64 sceneVi = 0, travelVi = 0;
+    std::string homeGalaxy;  // where this player was when the round took them to its stage: back there after it
+    s32 homeScenario = 0;    // (the round's stage may not be unlocked on their save: its stars must not be theirs)
     bool loadedSent = false, frozen = false;
     bool watching = false;  // this player joined mid-round: it watches the others until the next round
     int watchLast = -1;     // ... the player it watched last (Tab: the next one)
@@ -146,6 +156,17 @@ struct CoopPartyState {
     u64 myCentreMs = 0;   // ... when (0: never)
     std::string myGalaxy; // ... and its stage
     s32 myScenario = 0;
+    // this player's own places to return to this round: where the first Hide frame found them, and each flag touched
+    struct Spot {
+        V3 pos, up;
+        s32 flagId = 0, flagZone = 0;
+    };
+    u8 spotsRound = 0;
+    bool haveStart = false;
+    Spot start;
+    std::vector<Spot> flags;
+    int returnsLeft = kReturnsPerRound;
+    u64 returnReadyMs = 0;  // a seeker's next return (this machine's clock)
     u8 lastPhase = kOff;
     u8 jingleRound = 0;    // the round whose end played its jingle here
     bool jingleOn = false; // ... and the stage's music is still to come back
@@ -339,6 +360,76 @@ int Machine::coopPartyRole(int id) const {
 
 // A seeker neither warps to nor watches a hider (their place would give them away)
 bool Machine::coopPartyBlocks(int target) const { return coopPartyRole(coopNet->localId()) == kSeeker && coopPartyRole(target) == kHider; }
+
+bool Machine::coopPartyBlocksWarp(int target) const {
+    return coopPartyBlocks(target) || (coopPartyRole(coopNet->localId()) == kHider && coopPartyRole(target) == kSeeker);
+}
+
+bool Machine::coopPlayerStanding(u32 actor) const {
+    const u32 mario = mMem->isMapped(actor + kMarioMario, 4) ? mMem->read32(actor + kMarioMario) : 0;
+    return mario && mMem->isMapped(mario + kMarioStatus, 4) && (mMem->read32(mario + kMarioStatus) & kStatusOnGround) && !mMem->read8(actor + kMarioRush);
+}
+
+namespace {
+CoopPartyState::Spot spotOf(WiiMemory& mem, u32 actor) {
+    CoopPartyState::Spot s;
+    s.pos = {mem.read_f32(actor + kActorPos), mem.read_f32(actor + kActorPos + 4), mem.read_f32(actor + kActorPos + 8)};
+    const V3 down = {mem.read_f32(actor + kActorGravity), mem.read_f32(actor + kActorGravity + 4), mem.read_f32(actor + kActorGravity + 8)};
+    const float len = std::sqrt(down.x * down.x + down.y * down.y + down.z * down.z);
+    s.up = len > 1e-3f ? V3{-down.x / len, -down.y / len, -down.z / len} : V3{0, 1, 0};
+    return s;
+}
+}  // namespace
+
+// A checkpoint flag this player touched in a round: a place to return to
+void Machine::coopPartyFlag(u32 actor, s32 id, s32 zone) {
+    if (!mCoopParty || !coopPartyRound() || mCoopParty->watching || !mMem->isMapped(actor + kActorGravity, 12)) return;
+    CoopPartyState& s = *mCoopParty;
+    for (const CoopPartyState::Spot& f : s.flags)
+        if (f.flagId == id && f.flagZone == zone) return;
+    s.flags.push_back(spotOf(*mMem, actor));
+    s.flags.back().flagId = id, s.flags.back().flagZone = zone;
+    log("[party] checkpoint " + std::to_string(s.flags.size()) + " kept");
+}
+
+// Tab list > Return (0: the start, n: the n-th checkpoint): this player's own place, where they land (pos, up),
+// or false with the reason told to them alone
+bool Machine::coopPartyReturn(int which, u32 actor, float pos[3], float up[3]) {
+    if (!mCoopParty || !coopPartyRound() || mCoopParty->watching) return false;
+    CoopPartyState& s = *mCoopParty;
+    const u8 me = coopNet->localId();
+    const u64 now = nowMs();
+    auto refuse = [&](const std::string& why) {
+        coopNotice(why);
+        log("[party] return refused: " + why);
+        return false;
+    };
+    const bool seeker = s.role[me] == kSeeker;
+    if (seeker && s.phase != kSeek) return refuse("Seekers can return once Seek begins");
+    if (seeker && now < s.returnReadyMs) return refuse("Return again in " + std::to_string((s.returnReadyMs - now + 999) / 1000) + " s");
+    if (!seeker && s.returnsLeft <= 0) return refuse("No returns left this round");
+    const bool dead = mMem->read32(actor + kMarioLife) == 0 || mMem->read32(actor + kMarioDeathCount) != 0;
+    const bool cutscene = mDemoDirector && mMmio.viFrames() <= mDemoDirVi + 2 && mMem->read8(mDemoDirector + kDemoActive) != 0;
+    if (dead || cutscene || mMem->read8(actor + kMarioRush)) return refuse("Can't return right now");
+    if (which < 0 || (which == 0 ? !s.haveStart : which > static_cast<int>(s.flags.size()))) return refuse("That place isn't known yet");
+    const CoopPartyState::Spot& to = which == 0 ? s.start : s.flags[static_cast<std::size_t>(which - 1)];
+    if (!seeker) {
+        const V3 here = spotOf(*mMem, actor).pos;
+        for (int i = 0; i < kCoopMaxPlayers; i++) {
+            const CoopRemote& r = coopNet->remotes()[i];
+            if (i == me || s.role[i] != kSeeker || !r.info.present || r.states.empty() || r.info.galaxy != s.galaxy) continue;
+            const PlayerState& p = r.states.back();
+            if (dist(here, {p.pos[0], p.pos[1], p.pos[2]}) < kReturnSeekerReach) return refuse("A seeker is too close to return");
+        }
+        s.returnsLeft--;
+    } else {
+        s.returnReadyMs = now + kSeekerReturnWaitMs;
+    }
+    log(which == 0 ? "[party] return to start" : "[party] return to checkpoint " + std::to_string(which));
+    pos[0] = to.pos.x, pos[1] = to.pos.y, pos[2] = to.pos.z;
+    up[0] = to.up.x, up[1] = to.up.y, up[2] = to.up.z;
+    return true;
+}
 
 void Machine::coopPartyClaim(int other) {
     if (!mCoopParty || other < 0 || other >= kCoopMaxPlayers) return;
@@ -611,6 +702,7 @@ void Machine::coopPartyTick() {
     CoopPartyView v;
     v.phase = s.phase, v.round = s.round, v.winner = s.winner, v.myRole = s.role[me < kCoopMaxPlayers ? me : 0], v.host = hosting, v.endMs = s.endMs;
     v.role = s.role, v.score = s.score, v.hideSecs = s.hideSecs, v.seekSecs = s.seekSecs;
+    v.flags = static_cast<u8>(s.flags.size()), v.returnsLeft = static_cast<u8>(s.returnsLeft), v.returnReadyMs = s.returnReadyMs;
     v.gain = s.gain, v.catches = s.catches, v.freeSecs = s.freeSecs, v.map = s.map, v.nextRule = s.nextRule, v.nextSeeker = s.forceSeeker;
     const int at = partyMapOf(s.galaxy);
     v.mapName = at >= 0 ? kPartyMaps[at].name : "";
@@ -647,6 +739,7 @@ void Machine::coopPartyChain(u32 actor, const std::string& galaxy, s32 scenario,
     // Loading: to the round's stage (this scene again if it is the one: the game's own restart)
     if (s.phase == kLoading && s.travelRound != s.round) {
         s.travelRound = s.round, s.travelGen = s.sceneGen, s.travelVi = vi, s.loadedSent = false;
+        if (s.homeGalaxy.empty()) s.homeGalaxy = galaxy, s.homeScenario = scenario;
         if (there && restart) calls.push_back({restart});
         else goTo(s.galaxy, s.scenario);
         log("[party] going to " + s.galaxy + " #" + std::to_string(s.scenario));
@@ -658,6 +751,10 @@ void Machine::coopPartyChain(u32 actor, const std::string& galaxy, s32 scenario,
         s.travelRound = s.round, s.travelGen = s.sceneGen, s.travelVi = vi;
         goTo(s.galaxy, s.scenario);
         log("[party] not in the round's stage: going to " + s.galaxy + " #" + std::to_string(s.scenario));
+    } else if (s.phase <= kLobby && !s.homeGalaxy.empty()) {
+        // the round is over (or the party): back where this player was before it
+        if (galaxy != s.homeGalaxy || scenario != s.homeScenario) goTo(s.homeGalaxy, s.homeScenario), log("[party] round over: back to " + s.homeGalaxy + " #" + std::to_string(s.homeScenario));
+        s.homeGalaxy.clear();
     }
     // ... and there, a moment into the new scene: loaded
     if (s.phase == kLoading && s.travelRound == s.round && !s.loadedSent && s.sceneGen > s.travelGen && galaxy == s.galaxy && scenario == s.scenario && vi > s.sceneVi + 90) {
@@ -687,6 +784,13 @@ void Machine::coopPartyChain(u32 actor, const std::string& galaxy, s32 scenario,
         s.watching = false, s.watchLast = -1;
         coopSpectate = -1;
         log("[party] watching over");
+    }
+    // Each round's own places to return to start over; its start is where this player first stands on the ground in the
+    // round (the stage's arrival has Mario glide in from the sky first)
+    if (s.spotsRound != s.round) s.spotsRound = s.round, s.haveStart = false, s.flags.clear(), s.returnsLeft = kReturnsPerRound, s.returnReadyMs = 0;
+    if ((s.phase == kHide || s.phase == kSeek) && there && !watch && !s.haveStart && s.sceneGen > s.travelGen && coopPlayerStanding(actor)) {
+        s.start = spotOf(*mMem, actor), s.haveStart = true;
+        log("[party] start kept at " + std::to_string(static_cast<int>(s.start.pos.x)) + " " + std::to_string(static_cast<int>(s.start.pos.y)) + " " + std::to_string(static_cast<int>(s.start.pos.z)));
     }
     // Hide: a seeker stands still, held every frame (a scene's own onPlayerControl would free it)
     const bool freeze = ((s.phase == kHide && s.role[me] == kSeeker) || (watch && settled)) && s.sceneGen > s.travelGen && there;

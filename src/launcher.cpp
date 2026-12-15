@@ -3,6 +3,7 @@
 #include "disc_image.hpp"
 #include "dol.hpp"
 #include "sha1.hpp"
+#include "critical.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -57,7 +58,7 @@ void GameDataImporter::start(const fs::path& extractedRoot) {
         std::lock_guard<std::mutex> g(mMsgLock);
         mMessage = "Verifying main.dol...";
     }
-    mWorker = std::thread(&GameDataImporter::run, this, extractedRoot);
+    mWorker = std::thread([this, extractedRoot] { g2c::guarded("the game data import", [&] { run(extractedRoot); }); });
 }
 
 float GameDataImporter::progress() const {
@@ -249,7 +250,7 @@ bool GameDataImporter::viaDolphin(fs::path& root, fs::path& tmp) {
             std::string text(static_cast<std::size_t>(n), '\0');
             in.seekg(-n, std::ios::end);
             in.read(text.data(), n);
-            std::fprintf(stderr, "[import] DolphinTool %s (exit %lu):\n%s\n", started ? "failed" : "did not start", code, text.c_str());
+            g2c::logCritical("the game data import", std::string("DolphinTool ") + (started ? "failed" : "did not start") + " (exit " + std::to_string(code) + "): " + text);
         }
     }
     fs::remove(log, ec);

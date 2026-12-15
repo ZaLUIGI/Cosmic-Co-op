@@ -163,20 +163,21 @@ void Machine::installQol() {
         // Jr.'s robot, ...) is skipped with A in fn_80020690, but only once it was seen in this
         // play (fn_800249E0, the record fn_80024960 adds to when a demo ends), or once the
         // stage's star was won. With the option on, inside fn_80020690 only, that record answers
-        // yes and Start (held) counts as A. The game's own skip then runs as usual (the blank
+        // yes and Start (held) counts as A; in a Hide and Seek round both hold without the option
+        // and without Start. The game's own skip then runs as usual (the blank
         // cinema frame, then the demo's end), and cutscenes it never lets you skip stay unskippable:
         // forcing its skip on one (Peach's letter in the prologue, tried) leaves the game on a black
         // screen, because what the scene does when its talk ends (there, the stage change) never runs.
         const auto demoSkip = range("fn_80020690");
         auto fromDemoSkip = [demoSkip](u32 lr) { return lr >= demoSkip.first && lr < demoSkip.second; };
         need("fn_800249E0", [this, fromDemoSkip](CpuContext& c) {
-            if (qolValue(Qol::SkipCutscenes) == 0 || !fromDemoSkip(c.lr)) return false;
+            if ((qolValue(Qol::SkipCutscenes) == 0 && !coopPartySkipping()) || !fromDemoSkip(c.lr)) return false;
             c.gpr[3] = 1;
             return true;
         });
         need("testCorePadTriggerA__2MRFl", [this, fromDemoSkip](CpuContext& c) {
             constexpr u32 kButtonPlus = 0x10;
-            if (qolValue(Qol::SkipCutscenes) == 0 || !fromDemoSkip(c.lr) || !(mPrevButtons & kButtonPlus)) return false;
+            if (!fromDemoSkip(c.lr) || (!coopPartySkipping() && (qolValue(Qol::SkipCutscenes) == 0 || !(mPrevButtons & kButtonPlus)))) return false;
             c.gpr[3] = 1;
             return true;
         });
@@ -187,6 +188,28 @@ void Machine::installQol() {
             mDemoDirector = c.gpr[3], mDemoDirVi = mMmio.viFrames();
             return false;
         });
+        // DemoDirector's start (r5: the demo's name) is where every demo begins, asked for by an actor
+        // directly or through the request queue. The log names the first caller outside the demo code.
+        {
+            const u32 unitStart = mSyms.addressOf("__ct__12DemoDirectorFPCc");
+            const u32 unitEnd = range("isEmpty__20DemoStartRequestUtilFPC13DemoStartInfo").second;
+            need("fn_801365B0", [this, unitStart, unitEnd](CpuContext& c) {
+                std::string name;
+                for (const char ch : guest_string(*mMem, c.gpr[5], 63)) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof buf, static_cast<u8>(ch) >= 0x80 ? "\\x%02X" : "%c", static_cast<u8>(ch));
+                    name += buf;
+                }
+                u32 lr = c.lr, sp = c.gpr[1];
+                for (int depth = 0; depth < 8 && lr >= unitStart && lr < unitEnd && mMem->isMapped(sp, 4); depth++) {
+                    sp = mMem->read32(sp);
+                    lr = mMem->isMapped(sp + 4, 4) ? mMem->read32(sp + 4) : 0;
+                }
+                const FuncSym* by = mSyms.containing(lr);
+                log("[qol] cutscene \"" + name + "\" started by " + (by ? by->name : "?"));
+                return false;
+            });
+        }
         // Only a talk that holds Mario counts (MR::isPlayerInRush, asked through a GuestChain carried
         // by exeTalk): NPCs on the Starship and in stages also show speech balloons while he walks
         // around, and holding + there used to fast-forward play itself (and press A).
@@ -854,6 +877,26 @@ void Machine::installQol() {
                                                              range("fn_804D5DF0")};
         const bool hubSwitch = isShip && notifyEnd && forceLuigi && forceMario && toWorldMap && toStarship;
         if (!hubSwitch) log("[qol] Mario/Luigi switch on the World Map and the Starship inactive: a symbol was not found");
+        // Through a Hide and Seek round (the menu is made while it loads) the pause menu offers no way out: leaving would break the round
+        need("isInvalidBackMarioFaceShipOrWorldMap__23@unnamed@PauseMenu_cpp@Fv", [this](CpuContext& c) {
+            if (!coopPartySkipping()) return false;
+            c.gpr[3] = 1;
+            return true;
+        });
+        // ... nor Save and Quit: the middle button is left out the way the game leaves it out itself (no controller, pane hidden)
+        if (const u32 appear = mSyms.addressOf("appear__9PauseMenuFv"), hidePane = mSyms.addressOf("hidePaneRecursive__2MRFP11LayoutActorPCc"); appear && hidePane) {
+            constexpr u32 kPauseDownButtonCtrl = 0x30;       // PauseMenu: the middle button's ButtonPaneController (Return, Save and Quit)
+            constexpr u32 kPauseDownButtonName = 0x806F5DDC;  // its pane's name, "DownButton"
+            auto hideChain = std::make_shared<GuestChain>();
+            hook("appear__9PauseMenuFv", [this, appear, hidePane, hideChain](CpuContext& c) {
+                if (!hideChain->running) {
+                    if (!coopPartySkipping()) return false;
+                    mMem->write32(c.gpr[3] + kPauseDownButtonCtrl, 0);
+                    hideChain->start({{hidePane, {c.gpr[3], kPauseDownButtonName}}});
+                }
+                return hideChain->step(c, appear);
+            });
+        }
         if (selecting && isInvalid && isLuigi && forceWait && setNerve && setText && restart && switchChar && confirm.first) {
             hook("control__10MarioActorFv", [this, sc](CpuContext& c) {
                 sc->player = mVoiceListener = c.gpr[3];
@@ -880,7 +923,8 @@ void Machine::installQol() {
                     return true;
                 }
                 sc->mode = 0;
-                const bool minus = (mPrevButtons & kButtonMinus) != 0, one = (mPrevButtons & kButtonOne) != 0;
+                // (a Wii Remote's 1 centres its pointer: with one connected, the Character button switches)
+                const bool minus = (mPrevButtons & kButtonMinus) != 0, one = (mPrevButtons & kButtonOne) != 0 && !pad.remote.load();
                 int want = 0;
                 // Testing: G2C_PICK=<VI frame>:<character id>[;<VI frame>:<character id>...] picks that
                 // character from the list (as the launcher's Character list does) once the pause menu
@@ -903,6 +947,7 @@ void Machine::installQol() {
                 else if (minus && !sc->prevMinus && qolValue(Qol::PauseRestart) != 0) want = 1;
                 else if (asked || (one && !sc->prevOne && qolValue(Qol::PauseSwitch) != 0)) want = 2;
                 sc->prevMinus = minus, sc->prevOne = one;
+                if (coopPartySkipping()) want = 0;  // a restart or a new stage would undo the round
                 if (!want) return false;
                 sc->mode = want, sc->menu = c.gpr[3], sc->stage = 1;
                 if (isShip) sc->chain.start({{isInvalid, {}}, {isLuigi, {}}, {isShip, {}}});
@@ -1214,7 +1259,7 @@ void Machine::installQol() {
         // G2C_CHIMP_PROBE, every sound but the supporters' voices: the Chimp's)
         static const bool voiceOnly = std::getenv("G2C_VOICE_ONLY") != nullptr;
         static const int kept = std::getenv("G2C_CHIMP_PROBE") ? 0xA : 1;
-        const int percent = lowHealthBeep || (voiceOnly && static_cast<int>((id >> 16) & 0xFF) != kept) ? 0 : qolValue(music ? Qol::MusicVolume : Qol::SfxVolume) * 10;
+        const int percent = lowHealthBeep || (voiceOnly && static_cast<int>((id >> 16) & 0xFF) != kept) ? 0 : qolValue(music ? Qol::MusicVolume : Qol::SfxVolume) * (music ? 10 : 5);  // (effects x0.5 under the output's x2, Machine::outputAudio)
         // Mario's and Luigi's voice clips (sound IDs 0x0001xxxx, the category AudSystem::switchToLuigi
         // also recognises) play at the chosen character's pitch (JASSoundParams::mPitch, +0x08,
         // multiplied into the sound's own pitch).

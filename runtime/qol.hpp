@@ -10,6 +10,8 @@
 // new option is one enum entry plus one table row; its hooks read Machine::qolValue().
 
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <cstring>
 
 namespace g2c {
@@ -43,7 +45,8 @@ enum class Qol : int {
     GreenRadar,   // a chime that quickens near a Green Star you don't have yet
     Odyssey,      // a Power Star (not a Grand Star) is kept and saved, and play goes on in the stage
     AudioEffects, // the sound DSP's echo lines, per-voice filters and oscillator voices
-    PowerUps,     // Wii Remote 1 and 2 switch power-ups during play (off by default; last: kMsgQol sends these in order)
+    PowerUps,     // Wii Remote 1 and 2 switch power-ups during play (off by default)
+    PauseUnfocused, // the window in the background mutes the game, and in solo play stops it (on by default; last: kMsgQol sends these in order)
     Count
 };
 constexpr int kQolCount = static_cast<int>(Qol::Count);
@@ -92,6 +95,7 @@ inline constexpr std::array<QolInfo, kQolCount> kQolTable = {{
     {"odyssey", "Odyssey mode", {"off", "on"}, {"Off", "On"}, 2, 0},
     {"audio_effects", "Audio effects", {"on", "off"}, {"On", "Off"}, 2, 0},
     {"powerup_switcher", "Power-up switcher", {"off", "on"}, {"Off", "On"}, 2, 0},
+    {"pause_unfocused", "Pause in background", {"off", "on"}, {"Off", "On"}, 2, 1},  // on by default
 }};
 
 // The Settings > Gameplay page's explanation line for each option, in table order.
@@ -124,6 +128,7 @@ inline constexpr std::array<const char*, kQolCount> kQolHelp = {{
     "Grabbing a Power Star saves it and lets you keep exploring the stage; leave from the pause menu. Grand Stars end the stage as usual.",
     "The game's echo (reverb), muffling filters (underwater, distance) and synthesized tones. Off plays every sound dry, as before.",
     "Press 2 (or 1) during play to switch to the next (or previous) power-up: Normal, Fire, Ice (only with its files added as a mod), Bee, Spring, Boo, Cloud, Rock, Flying and Rainbow Star. Applies when a stage starts. Solo play only: it's off while you host or join co-op.",
+    "Clicking another window pauses the game and its sound until you come back. In co-op the game keeps running (the others still play) and only goes quiet."
 }};
 
 inline const QolInfo& qolInfo(Qol q) { return kQolTable[static_cast<int>(q)]; }
@@ -138,12 +143,19 @@ constexpr bool qolAlwaysOn(int i) {
         if (static_cast<int>(q) == i) return true;
     return false;
 }
-// The power-up switcher is in test builds only (CMake G2C_POWERUP_SWITCHER), not official releases.
+// The power-up switcher (CMake G2C_POWERUP_SWITCHER, on by default) works in solo play only: hosting
+// or joined it is off and its Settings row is hidden.
 #ifdef G2C_POWERUP_SWITCHER
 inline constexpr bool kPowerUpSwitcher = true;
 #else
 inline constexpr bool kPowerUpSwitcher = false;
 #endif
+// The power-up bar (src/powerup_bar.cpp): the player mode picked there (-1: none), and, from the switcher, the
+// modes it can give now (bit 1 << mode; 0: switcher not usable) as of VI frame gPowerUpTick, and Mario's mode.
+inline std::atomic<int> gPowerUpPick{-1};
+inline std::atomic<std::uint32_t> gPowerUpModes{0};
+inline std::atomic<std::uint64_t> gPowerUpTick{0};
+inline std::atomic<int> gPowerUpNow{0};
 constexpr bool qolHidden(int i) { return qolAlwaysOn(i) || (!kPowerUpSwitcher && i == static_cast<int>(Qol::PowerUps)); }
 // The options the Gameplay page shows, in table order.
 inline constexpr int kQolShownCount = [] {

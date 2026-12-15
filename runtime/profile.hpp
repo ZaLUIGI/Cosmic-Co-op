@@ -23,7 +23,7 @@
 namespace g2c::prof {
 
 enum Bucket { CpuRun, GxConsume, GxDraw, GxTexture, GpuFlush, EfbCopy, GxDecode, GxXform, GxAssemble, GxState, GpuWait, GxWorker, GxWait,
-              WaitSliceCap, WaitSync, WaitFrames, Count };
+              WaitSliceCap, WaitSync, WaitFrames, GxVtxCache, Count };
 inline const char* kNames[Count] = {"cpu run (JIT)", "GX FIFO parse (incl. draws)", "renderer draw (CPU side)", "texture hash/decode",
                                      "GPU flush/submit/readback", "EFB copy", "vertex decode", "XF transform", "clip+emit", "draw state/uniforms",
                                      "waiting for the GPU", "GX worker thread (busy)", "guest waiting for the GX worker",
@@ -31,7 +31,7 @@ inline const char* kNames[Count] = {"cpu run (JIT)", "GX FIFO parse (incl. draws
                                      // for all GX work (PE/CP reads, idle loop, EFB access); the GX parser (or the guest, when
                                      // parsing is synchronous) waiting at a picture for the render thread, two pictures behind
                                      "  guest: too far ahead of the parser", "  guest: GX sync (PE/CP read, idle, EFB)",
-                                     "  parser: render thread two pictures behind"};
+                                     "  parser: render thread two pictures behind", "vertex cache keys and checks"};
 // Each bucket has its own cache line: the guest thread and the GX worker update different buckets
 // all the time, and a shared line would bounce between their cores.
 struct alignas(64) Ticks {

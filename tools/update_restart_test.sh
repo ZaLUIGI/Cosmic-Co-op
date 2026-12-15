@@ -15,7 +15,7 @@ for d in "$W/install" "$W/payload/Galaxy2Coop"; do
   cp "$SRC/Galaxy2Coop.exe" "$SRC/dxcompiler.dll" "$d/" && cp -r "$SRC/data" "$d/data" || { echo "FAIL: nothing to copy, build build_mem2 first"; exit 1; }
 done
 echo "payload of v$VER" > "$W/payload/Galaxy2Coop/UPDATED.txt"
-printf 'window_mode=windowed\n' > "$W/settings.ini"
+printf 'window_mode=windowed\npause_unfocused=off\n' > "$W/settings.ini"
 
 python - "$W" "$VER" <<'P' || exit 1
 import hashlib, os, sys, zipfile
@@ -94,7 +94,7 @@ sleep 1
 export G2C_UPDATE_URL="http://127.0.0.1:$PORT/latest" G2C_TEST_UPDATE=1 G2C_SETTINGS="$WW/settings.ini" \
   G2C_WINDOW_POS=-8000,60 G2C_WINDOW_SIZE=640x360 G2C_NO_CRASH_BOX=1 G2C_NO_UPNP=1 G2C_SAVES_DIR="$WW/saves"
 INSTALL_W="$(cygpath -w "$W/install")"
-"$W/install/Galaxy2Coop.exe" > "$W/out1.log" 2>&1 &
+G2C_MUTE=1 "$W/install/Galaxy2Coop.exe" > "$W/out1.log" 2>&1 &
 
 killinstall() {
   powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.ExecutablePath -and \$_.ExecutablePath.StartsWith('$INSTALL_W', 'OrdinalIgnoreCase') } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force }" >/dev/null 2>&1

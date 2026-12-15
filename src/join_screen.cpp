@@ -130,14 +130,28 @@ const char* const kTips[] = {
     "Everyone sees each other's power-ups, so show off that Cloud Flower!",
 };
 
-// The renders in data/loading, by character.
+const char* const kSoloTips[] = {
+    "Shake or press the spin button in mid-air for a little extra height.",
+    "Pick your hero in Settings: Mario, Luigi, Peach, Toad, Yoshi and more.",
+    "Got a fast monitor? Set Frame rate in Settings to go above 60.",
+    "Want company? Host Co-op from the main menu and share your room code.",
+    "Every button can be changed in Settings > Controls.",
+};
+
+// The renders in data/loading, by character (a missing picture: that character isn't shown).
 const char* renderName(int c) {
     switch (static_cast<Character>(c)) {
     case Character::Mario: return "mario.png";
     case Character::Luigi: return "luigi.png";
-    case Character::Peach: return "peach.png";
+    case Character::Wario: return "wario.png";
+    case Character::Waluigi: return "waluigi.png";
     case Character::Toad: return "toad.png";
+    case Character::PrincessLuigi: return "princess_luigi.png";
+    case Character::Peach: return "peach.png";
+    case Character::Rosalina: return "rosalina.png";
+    case Character::Chimp: return "chimp.png";
     case Character::Yoshi: return "yoshi.png";
+    case Character::Daisy: return "daisy.png";
     default: return nullptr;
     }
 }
@@ -276,10 +290,16 @@ void drawJoinScreen(ImDrawList* dl, GpuCanvas& canvas, Machine* machine, ImFont*
         const ImVec2 ts = bold->CalcTextSizeA(px, 1e9f, 0, l1);
         glowText(dl, bold, px, ImVec2(logoC.x - ts.x / 2, logoC.y - ts.y / 2), gold(1), rgba(255, 120, 40, 0.35f), l1);
     }
-    const int hero = renderName(s.heroCharacter) ? s.heroCharacter : static_cast<int>(Character::Mario);
+    auto has = [&](int c) { return renderName(c) && image(canvas, dir / renderName(c)); };
+    const int hero = has(s.heroCharacter) ? s.heroCharacter : static_cast<int>(Character::Mario);
+    // The four around the hero: the classic crew first, then whoever else has a picture. With more
+    // than four to choose from, the pick changes with the hero, so everyone gets shown.
+    std::vector<int> pool;
+    for (Character c : {Character::Mario, Character::Luigi, Character::Peach, Character::Toad, Character::Yoshi, Character::Rosalina, Character::Daisy, Character::Wario,
+                        Character::Waluigi, Character::PrincessLuigi, Character::Chimp})
+        if (static_cast<int>(c) != hero && has(static_cast<int>(c))) pool.push_back(static_cast<int>(c));
     std::vector<int> others;
-    for (Character c : {Character::Mario, Character::Luigi, Character::Peach, Character::Toad, Character::Yoshi})
-        if (static_cast<int>(c) != hero) others.push_back(static_cast<int>(c));
+    for (std::size_t i = 0; i < 4; i++) others.push_back(pool.empty() ? -1 : pool[(i + (pool.size() > 4 ? static_cast<std::size_t>(hero) * 3 : 0)) % pool.size()]);
     struct Spot {
         int character;
         float dx, height, shade;
@@ -304,6 +324,7 @@ void drawJoinScreen(ImDrawList* dl, GpuCanvas& canvas, Machine* machine, ImFont*
     bits(false);
     for (int i = 0; i < 5; i++) {
         const Spot& sp = spots[i];
+        if (!renderName(sp.character)) continue;
         const std::filesystem::path path = dir / renderName(sp.character);
         const Tex& r = image(canvas, path);
         const float y = floor - std::sin(t * 1.6f + i * 1.3f) * 10 * u - (i == 4 ? 0 : 20 * u);
@@ -350,7 +371,7 @@ void drawJoinScreen(ImDrawList* dl, GpuCanvas& canvas, Machine* machine, ImFont*
     {
         std::vector<std::string> tips = s.tips;
         if (tips.empty())
-            for (const char* tip : kTips) tips.push_back(tip);
+            for (const char* tip : s.solo ? kSoloTips : kTips) tips.push_back(tip);
         const float each = 6.5f, k = std::floor(t / each), f = t - k * each;
         const float a = std::min({1.0f, f / 0.6f, (each - f) / 0.6f});
         const std::string& tip = tips[static_cast<std::size_t>(k) % tips.size()];
@@ -365,8 +386,14 @@ void drawJoinScreen(ImDrawList* dl, GpuCanvas& canvas, Machine* machine, ImFont*
     dl->AddRectFilledMultiColor(ImVec2(split - u, r0.y + 24 * u), ImVec2(split + u, (r0.y + r1.y) / 2), cyan(0), cyan(0), cyan(0.8f), cyan(0.8f));
     dl->AddRectFilledMultiColor(ImVec2(split - u, (r0.y + r1.y) / 2), ImVec2(split + u, r1.y - 24 * u), cyan(0.8f), cyan(0.8f), cyan(0), cyan(0));
 
-    // right: the connection state, the players count and their slots
-    {
+    // right: solo, what is loading and how far; in a session, the connection state, the players count and their slots
+    if (s.solo) {
+        const float x = split + 36 * u, right = r1.x - 36 * u;
+        const ImVec2 ts = bold->CalcTextSizeA(34 * u, 1e9f, right - x, s.title.c_str()), st = bold->CalcTextSizeA(24 * u, 1e9f, right - x, s.status.c_str());
+        const float titleH = std::min(ts.y, 80 * u), sy = (r0.y + r1.y) / 2 - (titleH + 8 * u + st.y) / 2;
+        glowText(dl, bold, 34 * u, ImVec2(x, sy), gold(1), gold(0.12f), s.title.c_str(), right - x);
+        glowText(dl, bold, 24 * u, ImVec2(x, sy + titleH + 8 * u), IM_COL32(225, 240, 255, 255), cyan(0.14f), s.status.c_str(), right - x);
+    } else {
         const float x = split + 36 * u, right = r1.x - 36 * u;
         const ImU32 sc = s.error ? IM_COL32(255, 140, 130, 255) : IM_COL32(225, 240, 255, 255);
         const ImVec2 st = bold->CalcTextSizeA(30 * u, right - x, right - x, s.status.c_str());

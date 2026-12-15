@@ -4,6 +4,7 @@
 #include "crash_report.hpp"
 #include "disc_archive.hpp"
 #include "launcher_settings.hpp"
+#include "wii_remote.hpp"
 
 #include <cstring>
 #include <cstdio>
@@ -23,13 +24,14 @@ namespace g2c {
 namespace {
 
 const char* const kMainItems[TitleMenu::kItems] = {"Play Solo", "Host Co-op", "Join Co-op", "Settings", "Exit"};
-constexpr int kSettingsItems = 7;  // window mode, frame rate, graphics API, aspect ratio, resolution, gameplay, back
+constexpr int kSettingsItems = 8;  // window mode, frame rate, FPS counter, graphics API, aspect ratio, resolution, gameplay, back
 // The layout Settings page's rows are its items from kSettingsFirst on: the first three (intro,
 // logo, remember the last menu item) are always on now and have no row.
 constexpr int kSettingsFirst = 3;
-// Debug Warp (item 11) is a developer tool: without it the page has one row less, and Back (item 12) takes its place.
-int settingsRows() { return 13 - kSettingsFirst - (devTools() ? 0 : 1); }
-int settingsItem(int row) { return row + kSettingsFirst + (!devTools() && row + kSettingsFirst >= 11 ? 1 : 0); }
+// Debug Warp (item 12) is a developer tool: without it the page has one row less, and Back (item 13) takes its place.
+int settingsRows() { return 14 - kSettingsFirst - (devTools() ? 0 : 1); }
+int settingsItem(int row) { return row + kSettingsFirst + (!devTools() && row + kSettingsFirst >= 12 ? 1 : 0); }
+std::string frameRateName(int hz) { return hz > 0 ? std::to_string(hz) : "Monitor"; }
 
 // Settings > Gameplay rows: the options in runtime/qol.hpp that aren't always on (kQolShown), less those
 // a co-op session takes away (TitleMenu::gameplayRows), then Back.
@@ -107,14 +109,15 @@ void drawButton(ImDrawList* dl, const ImButton& b, const char* label, bool selec
 void TitleMenu::drawCredits(ImDrawList* dl, float x0, float y0, float x1, float y1, bool mainPage) {
     const float s = (y1 - y0) / 456.0f;
     ImFont* font = ImGui::GetFont();
-    // the build in the corner ("Early Beta (<git hash>)"): each tester's screenshot names it
+    // the version in the corner ("v0.9.7 Beta")
     {
         const char* label = buildLabel();
+        const char* end = std::strstr(label, " (");  // the git hash stays in log.txt and crash reports
         const float fs = 11 * s;
-        const ImVec2 ts = font->CalcTextSizeA(fs, 1e9f, 0, label);
+        const ImVec2 ts = font->CalcTextSizeA(fs, 1e9f, 0, label, end);
         const ImVec2 tp(x1 - ts.x - 8 * s, y1 - ts.y - 6 * s);
-        dl->AddText(font, fs, ImVec2(tp.x + 1, tp.y + 1), rgba(0, 10, 40, 170), label);
-        dl->AddText(font, fs, tp, rgba(255, 255, 255, 210), label);
+        dl->AddText(font, fs, ImVec2(tp.x + 1, tp.y + 1), rgba(0, 10, 40, 170), label, end);
+        dl->AddText(font, fs, tp, rgba(255, 255, 255, 210), label, end);
     }
     // the credit, at the foot of the title (below the game's own copyright line)
     if (mainPage) {
@@ -233,7 +236,8 @@ MenuAction TitleMenu::frameImGui(const MenuInput& in, LauncherSettings& settings
     // Settings page.
     std::string labels[kSettingsItems] = {
         std::string("Display: ") + windowModeName(settings.windowMode),
-        std::string("Frame rate: ") + (settings.smoothFrames ? "Monitor (smooth)" : "60"),
+        std::string("Frame rate: ") + frameRateName(settings.frameRate),
+        std::string("FPS counter: ") + (settings.showFps ? "On" : "Off"),
         gpuBackendLabel(settings.gpuBackend),
         aspectRatioLabel(settings.aspectRatio),
         resolutionLabel(settings.resolution),
@@ -275,11 +279,12 @@ MenuAction TitleMenu::frameImGui(const MenuInput& in, LauncherSettings& settings
         case 0:
             settings.windowMode = static_cast<WindowMode>((static_cast<int>(settings.windowMode) + 1) % 3);
             return MenuAction::WindowModeChanged;
-        case 1: settings.smoothFrames = !settings.smoothFrames; return MenuAction::SettingsChanged;
-        case 2: settings.gpuBackend = nextGpuBackend(settings.gpuBackend); return MenuAction::SettingsChanged;
-        case 3: settings.aspectRatio = nextAspectRatio(settings.aspectRatio); return MenuAction::SettingsChanged;
-        case 4: settings.resolution = nextResolution(settings.resolution); return MenuAction::SettingsChanged;
-        case 5: mPage = Page::Gameplay, mGameplaySel = mGameplayTop = 0; return action;
+        case 1: settings.frameRate = LauncherSettings::nextFrameRate(settings.frameRate); return MenuAction::SettingsChanged;
+        case 2: settings.showFps = !settings.showFps; return MenuAction::SettingsChanged;
+        case 3: settings.gpuBackend = nextGpuBackend(settings.gpuBackend); return MenuAction::SettingsChanged;
+        case 4: settings.aspectRatio = nextAspectRatio(settings.aspectRatio); return MenuAction::SettingsChanged;
+        case 5: settings.resolution = nextResolution(settings.resolution); return MenuAction::SettingsChanged;
+        case 6: mPage = Page::Gameplay, mGameplaySel = mGameplayTop = 0; return action;
         default: mPage = Page::Main; return action;
         }
     }
@@ -300,9 +305,17 @@ constexpr float kRowWidth = 486;                        // a row's width on scre
 constexpr float kRowGrow = 1.4f, kHelpGrow = 0.45f, kHeaderGrow = 0.42f;
 constexpr int kControlRows = 10;                        // visible at once
 // The Developer panel's row is hidden without the developer tools (its bind stays, so settings.ini keys are unchanged).
-int controlActions() { return InputBinds::Count - (devTools() ? 0 : 1); }
+// So is the power-up bar's (the last action) in a build without the power-up switcher.
+int controlActions() { return InputBinds::Count - (devTools() ? 0 : 1) - (kPowerUpSwitcher ? 0 : 1); }
 int controlAction(int row) { return row + (!devTools() && row >= InputBinds::DebugOverlay ? 1 : 0); }
-int controlTotal() { return controlActions() + 2; }  // every action, Reset, Back
+// Rows: every action, the right stick's job, rumble, the Wii Remote's two, Reset, Back.
+int controlStick() { return controlActions(); }
+int controlRumble() { return controlStick() + 1; }
+int controlWii() { return controlStick() + 2; }         // a real Wii Remote: on or off
+int controlWiiPointer() { return controlStick() + 3; }  // ... and what its pointer follows
+int controlReset() { return controlStick() + 4; }
+const char* wiiPointerName(int p) { return p == 1 ? "Sensor bar" : p == 2 ? "Gyroscope" : p == 3 ? "Off (mouse)" : "Auto"; }
+int controlTotal() { return controlReset() + 2; }
 
 std::u16string u16(const std::string& s) { return std::u16string(s.begin(), s.end()); }
 
@@ -315,12 +328,13 @@ std::pair<std::string, std::string> splitLabel(const std::string& s) {
     return {s.substr(0, c), s.substr(v)};
 }
 
-const char* const kSettingsHelp[13] = {
+const char* const kSettingsHelp[14] = {
     "Plays the game's opening logos and intro when Cosmic Co-op starts. Off goes straight to the title.",
     "Shows the Cosmic Co-op logo over the title screen.",
     "Opens this menu on the item you picked last time.",
     "Window, borderless full screen or exclusive full screen. The display mode hotkey (F11) also switches.",
-    "Monitor (smooth) draws as many frames as your monitor shows, for smoother motion. 60 keeps the game's own 60.",
+    "Draws extra pictures between the game's own 60 a second for smoother motion: 120, 180, 240, or as many as your monitor shows, up to 240. Applies at the next start.",
+    "Shows how many pictures a second reach the window, in the corner of the game.",
     "Auto picks Direct3D 12 or Vulkan. Pick one yourself if the other gives you trouble. Applies at the next start.",
     "Fill window shows more of the scene to fill the window's shape. A fixed ratio keeps that shape with bars.",
     "How sharply the game is drawn. Higher is sharper and asks more of the GPU; Native is the Wii's own.",
@@ -509,7 +523,7 @@ void TitleMenu::setHeader(bool show) {
     mHeaderShown = show;
     const lyt::Resources ir = mRes.forArchive(mInfoArc);
     mDialog.setText(*mLr, ir, "TxtHeadA", show ? u"Action" : u"", kHeaderGrow);
-    mDialog.setText(*mLr, ir, "TxtHeadK", show ? u"Keyboard" : u"", kHeaderGrow);
+    mDialog.setText(*mLr, ir, "TxtHeadK", show ? u"Keys / Mouse" : u"", kHeaderGrow);
     mDialog.setText(*mLr, ir, "TxtHeadP", show ? u"Gamepad" : u"", kHeaderGrow);
 }
 
@@ -518,9 +532,9 @@ void TitleMenu::updateHelp(const LauncherSettings& settings) {
     std::string h;
     switch (mPage) {
     case Page::Settings:
-        h = mOverlay && settingsItem(mSettingsSel) == 11 ? "Debug Warp starts from the file select: use it from the main menu."
-            : mOverlay && settingsItem(mSettingsSel) == 12 ? "Back to the pause menu."
-                                              : kSettingsHelp[std::clamp(settingsItem(mSettingsSel), 0, 12)];
+        h = mOverlay && settingsItem(mSettingsSel) == 12 ? "Debug Warp starts from the file select: use it from the main menu."
+            : mOverlay && settingsItem(mSettingsSel) == 13 ? "Back to the pause menu."
+                                              : kSettingsHelp[std::clamp(settingsItem(mSettingsSel), 0, 13)];
         break;
     case Page::Gameplay: {
         const std::vector<int> opts = gameplayRows();
@@ -534,18 +548,31 @@ void TitleMenu::updateHelp(const LauncherSettings& settings) {
         break;
     case Page::Mods:
         h = mModSel < static_cast<int>(mModList.size())
-                ? std::string(mModList[mModSel].character.empty() ? "" : "Adds the character " + mModList[mModSel].character + ". ") +
+                ? std::string(mModList[mModSel].character.empty() ? ""
+                              : !mModList[mModSel].problem.empty() ? "Its character " + mModList[mModSel].character + " can't be used: " + mModList[mModSel].problem + ". "
+                                                                   : "Adds the character " + mModList[mModSel].character + ". ") +
                       "Enter or a click turns it on or off; Left / Right moves it up or down (a lower mod wins over the ones above)."
             : mModList.empty() ? "No mods yet: put each mod in its own folder in the mods folder next to the game (see MODDING.md)."
                                : "Back to Settings.";
         if (mModsChanged) h += " Restart the game to apply.";
         break;
     case Page::Controls:
-        if (mControlSel < controlActions()) {
-            h = mCapturing ? std::string("Press the new key or gamepad button for \"") + InputBinds::actionName(controlAction(mControlSel)) + "\". Esc cancels."
-                           : std::string(InputBinds::actionHelp(controlAction(mControlSel))) + " Enter or click to change it.";
+        if (mControlSel == controlWii()) {
+            h = "A real Wii Remote and Nunchuk: pair the remote with this computer in Windows' Bluetooth settings (or use a DolphinBar in mode 4) and it is picked up by itself. Now: " +
+                WiiRemote::statusText() + ". Enter or click to switch.";
+        } else if (mControlSel == controlWiiPointer()) {
+            h = "What a Wii Remote's pointer follows: a sensor bar, the gyroscope of a remote with MotionPlus (button 1 centres it), or Auto, which uses the sensor bar when it sees one. Off leaves aiming to the mouse.";
+        } else if (mControlSel == controlRumble()) {
+            h = "Rumble on gamepads (Switch, Xbox, PlayStation...) and on a Wii Remote. Enter or click to switch. Del: back to default.";
+        } else if (mControlSel == controlStick()) {
+            h = "What the gamepad's right stick does: moves the pointer, or turns and tilts the camera like the D-Pad. Enter or click to switch. Del: back to default.";
+        } else if (mControlSel < controlActions()) {
+            const bool mouse = InputBinds::isMouseAction(controlAction(mControlSel));
+            h = mCapturing ? std::string(mouse ? "Press the new key, mouse button or gamepad button for \"" : "Press the new key or gamepad button for \"") +
+                                 InputBinds::actionName(controlAction(mControlSel)) + "\". Esc cancels."
+                           : std::string(InputBinds::actionHelp(controlAction(mControlSel))) + " Enter or click to change it. Del: back to default.";
         } else {
-            h = mControlSel == controlActions() ? "Puts every control back to its default key and gamepad button." : "Back to Settings.";
+            h = mControlSel == controlReset() ? "Puts every control back to its default key and gamepad button." : "Back to Settings.";
         }
         break;
     case Page::Warp:
@@ -588,15 +615,16 @@ void TitleMenu::labels(const LauncherSettings& settings) {
             if (settingsItem(r) == i) setRow(mSettings[r], name, value);
     };
     row(3, std::string("Display: ") + windowModeName(settings.windowMode));
-    row(4, std::string("Frame rate: ") + (settings.smoothFrames ? "Monitor (smooth)" : "60"));
-    row(5, gpuBackendLabel(settings.gpuBackend));
-    row(6, aspectRatioLabel(settings.aspectRatio));
-    row(7, resolutionLabel(settings.resolution));
-    row(8, "Gameplay");
-    row(9, "Controls");
-    row(10, "Mods");
-    if (devTools()) row(11, mOverlay ? "Debug Warp: main menu only" : "Debug Warp");
-    row(12, "Back");
+    row(4, std::string("Frame rate: ") + frameRateName(settings.frameRate));
+    row(5, std::string("FPS counter: ") + (settings.showFps ? "On" : "Off"));
+    row(6, gpuBackendLabel(settings.gpuBackend));
+    row(7, aspectRatioLabel(settings.aspectRatio));
+    row(8, resolutionLabel(settings.resolution));
+    row(9, "Gameplay");
+    row(10, "Controls");
+    row(11, "Mods");
+    if (devTools()) row(12, mOverlay ? "Debug Warp: main menu only" : "Debug Warp");
+    row(13, "Back");
 }
 
 void TitleMenu::controlLabels(const LauncherSettings& settings) {
@@ -604,12 +632,20 @@ void TitleMenu::controlLabels(const LauncherSettings& settings) {
     for (int i = 0; i < kControlRows; i++) {
         const int row = mControlTop + i;
         Button& b = mControls[i];
-        if (row == controlActions()) setRow(b, "Reset to defaults");
-        else if (row == controlActions() + 1) setRow(b, "Back");
+        if (row == controlReset()) setRow(b, "Reset to defaults");
+        else if (row == controlReset() + 1) setRow(b, "Back");
+        else if (row == controlStick()) setRow(b, "Right stick", settings.rightStickCamera ? "Camera" : "Pointer");
+        else if (row == controlRumble()) setRow(b, "Rumble", settings.rumble ? "On" : "Off");
+        else if (row == controlWii()) setRow(b, "Wii Remote", settings.wiimote ? "On" : "Off");
+        else if (row == controlWiiPointer()) setRow(b, "Wii Remote pointer", wiiPointerName(settings.wiimotePointer));
         else if (mCapturing && row == mControlSel) setRow(b, InputBinds::actionName(controlAction(row)), "Press a key", "or a button");
         else {
             const int a = controlAction(row);
-            setRow(b, InputBinds::actionName(a), InputBinds::keyName(settings.binds.key[a]), InputBinds::padName(settings.binds.pad[a]));
+            // the key, and after it the mouse buttons that press the action too
+            std::string keys = settings.binds.key[a] != SDL_SCANCODE_UNKNOWN ? InputBinds::keyName(settings.binds.key[a]) : "";
+            for (int m = 0; m < InputBinds::kMouseButtons; m++)
+                if (settings.binds.mouse[m] == a) keys += (keys.empty() ? "" : ", ") + std::string(InputBinds::mouseName(m));
+            setRow(b, InputBinds::actionName(a), keys.empty() ? "None" : keys, InputBinds::padName(settings.binds.pad[a]));
         }
     }
 }
@@ -625,6 +661,10 @@ MenuAction TitleMenu::updateControls(const MenuInput& in, LauncherSettings& sett
             action = MenuAction::SettingsChanged;
         } else if (in.rawPad != InputBinds::kNoPad) {
             settings.binds.setPad(controlAction(mControlSel), in.rawPad);
+            mCapturing = false;
+            action = MenuAction::SettingsChanged;
+        } else if (in.rawMouse >= 0 && in.rawMouse < InputBinds::kMouseButtons && InputBinds::isMouseAction(controlAction(mControlSel))) {
+            settings.binds.setMouse(controlAction(mControlSel), in.rawMouse);
             mCapturing = false;
             action = MenuAction::SettingsChanged;
         }
@@ -644,6 +684,17 @@ MenuAction TitleMenu::updateControls(const MenuInput& in, LauncherSettings& sett
         mControlSel = next;
         mControlTop = std::clamp(mControlTop, mControlSel - kControlRows + 1, mControlSel);
         scrollList(in, lx, ly, controlTotal(), mControlTop, mControlSel);
+        // Del, Backspace or the gamepad's Y puts the selected binding back to its default (Backspace is also "back": this wins).
+        if (mControlSel < controlReset() && (in.rawKey == SDL_SCANCODE_DELETE || in.rawKey == SDL_SCANCODE_BACKSPACE || in.rawPad == SDL_GAMEPAD_BUTTON_NORTH)) {
+            if (mControlSel < controlActions()) settings.binds.resetAction(controlAction(mControlSel));
+            else if (mControlSel == controlStick()) settings.rightStickCamera = false;
+            else if (mControlSel == controlRumble()) settings.rumble = true;
+            else if (mControlSel == controlWii()) settings.wiimote = true;
+            else settings.wiimotePointer = 0;
+            controlLabels(settings);
+            for (int i = 0; i < kControlRows; i++) stepButton(mControls[i], mControlTop + i == mControlSel, frames);
+            return MenuAction::SettingsChanged;
+        }
         if (in.back) {
             startPage(Page::Settings, settings);
             return action;
@@ -651,8 +702,21 @@ MenuAction TitleMenu::updateControls(const MenuInput& in, LauncherSettings& sett
         if (in.confirm || clicked) {
             if (mControlSel < controlActions()) {
                 mCapturing = true;
-            } else if (mControlSel == controlActions()) {
+            } else if (mControlSel == controlStick()) {
+                settings.rightStickCamera = !settings.rightStickCamera;
+                action = MenuAction::SettingsChanged;
+            } else if (mControlSel == controlRumble()) {
+                settings.rumble = !settings.rumble;
+                action = MenuAction::SettingsChanged;
+            } else if (mControlSel == controlWii()) {
+                settings.wiimote = !settings.wiimote;
+                action = MenuAction::SettingsChanged;
+            } else if (mControlSel == controlWiiPointer()) {
+                settings.wiimotePointer = (settings.wiimotePointer + 1) % 4;
+                action = MenuAction::SettingsChanged;
+            } else if (mControlSel == controlReset()) {
                 settings.binds.reset();
+                settings.rightStickCamera = false;
                 action = MenuAction::SettingsChanged;
             } else {
                 startPage(Page::Settings, settings);
@@ -1127,14 +1191,15 @@ MenuAction TitleMenu::activate(int index, LauncherSettings& settings) {
             settings.windowMode = static_cast<WindowMode>((static_cast<int>(settings.windowMode) + 1) % 3);
             a = MenuAction::WindowModeChanged;
             break;
-        case 4: settings.smoothFrames = !settings.smoothFrames; break;
-        case 5: settings.gpuBackend = nextGpuBackend(settings.gpuBackend); break;
-        case 6: settings.aspectRatio = nextAspectRatio(settings.aspectRatio); break;
-        case 7: settings.resolution = nextResolution(settings.resolution); break;
-        case 8: startPage(Page::Gameplay, settings); return MenuAction::None;
-        case 9: startPage(Page::Controls, settings); return MenuAction::None;
-        case 10: startPage(Page::Mods, settings); return MenuAction::None;
-        case 11:
+        case 4: settings.frameRate = LauncherSettings::nextFrameRate(settings.frameRate); break;
+        case 5: settings.showFps = !settings.showFps; break;
+        case 6: settings.gpuBackend = nextGpuBackend(settings.gpuBackend); break;
+        case 7: settings.aspectRatio = nextAspectRatio(settings.aspectRatio); break;
+        case 8: settings.resolution = nextResolution(settings.resolution); break;
+        case 9: startPage(Page::Gameplay, settings); return MenuAction::None;
+        case 10: startPage(Page::Controls, settings); return MenuAction::None;
+        case 11: startPage(Page::Mods, settings); return MenuAction::None;
+        case 12:
             if (!mOverlay) startPage(Page::Warp, settings);  // a warp starts from the file select
             return MenuAction::None;
         default: startPage(Page::Main, settings); return MenuAction::None;
@@ -1277,12 +1342,13 @@ void TitleMenu::openOverlay(const LauncherSettings& settings) {
 
 // The pause screen's buttons, at the right between the game's buttons and its counters:
 // "Character" above "Settings".
-int TitleMenu::updatePauseButtons(bool show, const MenuInput& in, const SDL_FRect& view, float dt) {
+int TitleMenu::updatePauseButtons(bool show, bool withCharacter, const MenuInput& in, const SDL_FRect& view, float dt) {
     if (!mLr || !show) {
         mPauseShown = mHandShown = false;
         mPauseDecided = 0;
         return 0;
     }
+    mPauseCharacter = withCharacter;
     mPauseView = {view.x + view.w * 0.5f, view.y + view.h * 0.5f, view.h / 456.0f};
     const lyt::Resources pr = mRes.forArchive(mPauseArc);
     auto label = [&](Button& b, const char16_t* text) {
@@ -1301,9 +1367,10 @@ int TitleMenu::updatePauseButtons(bool show, const MenuInput& in, const SDL_FRec
     const float lx = (in.mouseX - mPauseView.cx) / mPauseView.scale, ly = (mPauseView.cy - in.mouseY) / mPauseView.scale;
     // the game's hand, drawn again while it is near the buttons
     mHandX = lx, mHandY = ly;
-    const float reachX = 197 * mPauseBtn.scale + 40, top = mCharBtn.y + 43 * mCharBtn.scale + 40, bottom = mPauseBtn.y - 43 * mPauseBtn.scale - 40;
+    const Button& highest = withCharacter ? mCharBtn : mPauseBtn;
+    const float reachX = 197 * mPauseBtn.scale + 40, top = highest.y + 43 * highest.scale + 40, bottom = mPauseBtn.y - 43 * mPauseBtn.scale - 40;
     mHandShown = mHandOk && in.mouseValid && std::fabs(lx - mPauseBtn.x) <= reachX && ly <= top && ly >= bottom;
-    const bool overS = in.mouseValid && hit(mPauseBtn, lx, ly), overC = in.mouseValid && !overS && hit(mCharBtn, lx, ly);
+    const bool overS = in.mouseValid && hit(mPauseBtn, lx, ly), overC = withCharacter && in.mouseValid && !overS && hit(mCharBtn, lx, ly);
     if (mPauseDecided) {
         stepButton(mPauseBtn, mPauseDecided == 1, frames), stepButton(mCharBtn, mPauseDecided == 2, frames);
         mPauseT += frames;
@@ -1320,11 +1387,18 @@ int TitleMenu::updatePauseButtons(bool show, const MenuInput& in, const SDL_FRec
     return 0;
 }
 
+SDL_FPoint TitleMenu::pauseButtonAt(int which) const {
+    const Button& b = which == 2 ? mCharBtn : mPauseBtn;
+    return {mPauseView.cx + b.x * mPauseView.scale, mPauseView.cy - b.y * mPauseView.scale};
+}
+
 void TitleMenu::renderPauseButtons() {
     if (!mLr || !mPauseShown) return;
     const lyt::Resources pr = mRes.forArchive(mPauseArc);
-    for (Button* b : {&mCharBtn, &mPauseBtn})
+    for (Button* b : {&mCharBtn, &mPauseBtn}) {
+        if (b == &mCharBtn && !mPauseCharacter) continue;
         if (const lyt::Pane* p = b->inst.layout.find("NBackUp")) mLr->drawAt(b->inst.layout, pr, mPauseView, *p, b->x, b->y, b->scale);
+    }
     if (mHandShown) {
         const lyt::Resources hr = mRes.forArchive(mPointerArc);
         if (const lyt::Pane* p = mHand.layout.find("HandPointer")) mLr->drawAt(mHand.layout, hr, mPauseView, *p, mHandX, mHandY, 1.0f);

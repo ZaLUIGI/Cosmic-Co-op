@@ -31,6 +31,7 @@ public:
     // Guest-thread side (GxRenderer / GxStateSink).
     GxVertex* beginDraw(GxPrim prim, u32 count) override;
     void draw(const GxState& st, GxPrim prim, GxVertices verts) override;
+    void drawBlock(const GxState& st, const std::shared_ptr<const GxVtxBlock>& b) override;
     void bpWritten(const GxState& st, u32 reg) override;
     void cpWritten(u32 reg, u32 value) override;
     void xfWritten(u32 addr, u32 count, const u32* values) override;
@@ -44,9 +45,12 @@ private:
     struct Chunk {
         std::unique_ptr<u32[]> words;  // storage, not cleared; only grows for a draw larger than a whole chunk
         std::size_t size = 0, used = 0;
+        std::vector<std::shared_ptr<const GxVtxBlock>> refs;  // the blocks its OpDrawBlock records draw
+        std::size_t refVerts = 0;                             // and their vertices
     };
     // OpDraw: prim, count, vertices. OpDrawRuns: run count, vertex count, vertices, then the runs.
-    enum Op : u32 { OpCp, OpXf, OpBp, OpTmem, OpDraw, OpDrawRuns };
+    // OpDrawBlock: its index in refs.
+    enum Op : u32 { OpCp, OpXf, OpBp, OpTmem, OpDraw, OpDrawRuns, OpDrawBlock };
     static constexpr u32 kMaxRuns = 256;
 
     static std::unique_ptr<Chunk> newChunk();

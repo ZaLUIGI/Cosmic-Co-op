@@ -31,7 +31,7 @@ It prints one line per event, so its window shows the live traffic:
    - **a build with it as the default:**
      - configure with `cmake -S . -B build -DG2C_DEFAULT_RELAY_SERVER=203.0.113.5:27016`, then build;
      - settings files still holding the old `127.0.0.1:27016` move to it by themselves;
-   - **a build with several, tried in order** (the second is a backup): `-DG2C_DEFAULT_RELAY_SERVER="51.170.134.149:27016,rooms.example.org:27016"`;
+   - **a build with several, tried in order** (the second is a backup): `-DG2C_DEFAULT_RELAY_SERVER="cosmiccoop.duckdns.org:27016,51.170.134.149:27016"`. A name (a free DuckDNS one works) lets the server move without a new release, and settings files holding the plain address the list keeps as its backup move to the list by themselves;
    - **by hand:** each player sets `relay_server=203.0.113.5:27016` in `%APPDATA%\Galaxy2Coop\settings.ini`.
 
 The PC running the room server has to stay on while anyone plays online by room code. Direct IP joining doesn't need it.
@@ -58,19 +58,21 @@ Integers are big-endian. Every control message is `"G2CR"` + type byte; everythi
 |---|---|---|---|
 | 1 | HOST_REGISTER | optionally: version u8 (1 = this host can keep an owner secret) | host -> relay, replies ROOM |
 | 2 | ROOM | code[6], then, if the host sent the version byte: secret[8] | relay -> host |
-| 3 | HOST_HEARTBEAT | code[6], then optionally: flags u8 (1 public, 2 full), players u8, maxPlayers u8, scenario u8, nameLen u8 + name, stageLen u8 + stage, then, for a room with an owner secret: secret[8] | host -> relay, no reply |
+| 3 | HOST_HEARTBEAT | code[6], then optionally: flags u8 (1 public, 2 full), players u8, maxPlayers u8, scenario u8, nameLen u8 + name, stageLen u8 + stage, then, for a room with an owner secret: secret[8], then optionally modsLen u8 + mods | host -> relay, no reply |
 | 4 | JOIN | code[6], nonce u32 | guest -> relay |
 | 5 | JOIN_OK | nonce u32, hostIp u32, hostPort u16, guestId u16, flags u8 (1 try a direct connection first) | relay -> guest |
 | 6 | JOIN_FAIL | nonce u32, reason u8 (1 no such room, 2 relay full) | relay -> guest |
 | 7 | GUEST_COMING | guestIp u32, guestPort u16, guestId u16, flags u8 (1 hole-punch to the guest) | relay -> host |
 | 8 | PUNCH | nonce u32 | peer to peer only, ignored by relay |
 | 10 | LIST_REQUEST | nonce u32, optionally padding up to 256 bytes or more | anyone -> relay, replies LIST |
-| 11 | LIST | nonce u32, publicCount u8, count u8, then count entries: code[6], flags u8, players u8, maxPlayers u8, scenario u8, nameLen u8 + name, stageLen u8 + stage | relay -> asker |
+| 11 | LIST | nonce u32, publicCount u8, count u8, then count entries: code[6], flags u8, players u8, maxPlayers u8, scenario u8, nameLen u8 + name, stageLen u8 + stage; in an answer to a LIST_REQUEST of 256 bytes or more, then one modsLen u8 + mods per entry, in the same order | relay -> asker |
 | 12 | DATA | guestId u16, then one ENet datagram | host <-> relay |
 
 **Relayed game traffic.** A guest going through the relay sends ENet's datagrams to the relay's port unchanged, from the address it sent JOIN from; the relay passes each to the room's host as `DATA {guestId, datagram}`. The host answers with `DATA {guestId, datagram}` from the address it registered from, and the relay sends the datagram on to that guest unchanged. The id is what tells the host's datagrams for different guests apart, as they all leave from one address. The game keeps ENet's datagrams to 1,200 bytes, so with the 7-byte header (and a tunnel's own) they never split. A guest link with no traffic for `--pair-timeout` seconds (default 30) is closed. A DATA from anyone but the room's host, or for an unknown id, is dropped, and so is a non-`G2CR` datagram from an address that never joined.
 
 **Public rooms.** A heartbeat with the summary fields describes the room; flag 1 makes it public (a heartbeat without them, as older hosts send, leaves it private). LIST returns the public rooms still alive (a room is deleted `--room-timeout` seconds after its last heartbeat), those that are not full first, then the oldest; at most 32 entries and 1,200 bytes, `publicCount` telling how many there are in all. Names are cut to 23 characters and stages to 47, printable ASCII only. One LIST per asking address per half second; faster requests get no answer (the 128-byte cut for short requests is under Limits).
+
+**Host mods.** A current host ends its heartbeat with the mods it plays with (mod folder names separated by `|`, cut to 63 characters), after the secret when the room has one. A heartbeat without them clears them. A whole LIST (an answer to a padded request) ends with each listed room's mods, after all the entries, so older clients, which stop reading after the entries, are not affected. The launcher shows them after the host's name.
 
 **Owner secret.** Room codes are public (they are shared and listed), so they can't prove who owns a room. A host that sends HOST_REGISTER with the version byte 1 gets a random 64-bit secret after the code in the ROOM reply (from the system's random device); from then on every HOST_HEARTBEAT for that room has to end with it (after the stage text), and a heartbeat without the right one is ignored, which also stops anyone from moving the room to another host address. A HOST_REGISTER without the version byte (hosts of 0.9.0 to 0.9.2) opens a room without a secret that works as before; the relay logs which kind it opened. Hosts that got no secret back (an older relay) send heartbeats without one.
 

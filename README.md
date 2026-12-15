@@ -90,6 +90,8 @@ Made by the NG3A Team.
 
 The Princess Luigi model is based on ["Princesse Luigi"](https://skfb.ly/6XCoO) by KidpaddleetcieGlin, under [CC BY 4.0](http://creativecommons.org/licenses/by/4.0/). It was rigged to Mario's skeleton and converted for the game.
 
+The power-up switcher (solo play only, off by default in Settings > Gameplay) works the way brkirch's SMG2 Transformations Gecko code does ([posted by galaxymaster2007](https://github.com/galaxymaster2007/smg2-transformations)): only power-ups the stage has loaded, no power-up music, no timer. It is our own code written after it; that repository states no licence and none of its code or files are used.
+
 Built with [SDL3](https://github.com/libsdl-org/SDL), [Dear ImGui](https://github.com/ocornut/imgui), [ENet](https://github.com/lsalzman/enet), [zstd](https://github.com/facebook/zstd) and [xbyak](https://github.com/herumi/xbyak).
 
 ## Legal

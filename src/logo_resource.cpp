@@ -618,8 +618,13 @@ bool stampMatches(const fs::path& out, const std::string& stamp) {
 
 fs::path LogoResourceManager::menuPatchRoot() { return appDataBase() / "patches" / "launcher-menu"; }
 
-bool LogoResourceManager::ensurePromptHidden(const fs::path& gameData, const fs::path& patchRoot, std::string& err) {
-    const fs::path src = gameData / "files" / "LayoutData" / "PressStart.arc";
+bool LogoResourceManager::ensurePromptHidden(const fs::path& gameData, const fs::path& patchRoot, std::string& err, const std::vector<fs::path>& mods) {
+    fs::path src = gameData / "files" / "LayoutData" / "PressStart.arc";
+    for (auto it = mods.rbegin(); it != mods.rend(); ++it)  // (the last mod's wins, as discHostPath serves them)
+        if (std::error_code ec; fs::is_regular_file(*it / "LayoutData" / "PressStart.arc", ec)) {
+            src = *it / "LayoutData" / "PressStart.arc";
+            break;
+        }
     const fs::path out = patchRoot / "LayoutData" / "PressStart.arc";
     Bytes raw;
     if (!readFileBytes(src, raw) || raw.empty()) {

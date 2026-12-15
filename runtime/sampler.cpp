@@ -1,4 +1,5 @@
 #include "sampler.hpp"
+#include "critical.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -28,7 +29,7 @@ void GuestSampler::start() {
         return;
     }
     mThread = h;
-    mWorker = std::thread([this] { run(); });
+    mWorker = std::thread([this] { guarded("the sampler thread", [this] { run(); }); });
 #endif
 }
 

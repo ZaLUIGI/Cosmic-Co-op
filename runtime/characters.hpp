@@ -188,10 +188,16 @@ inline constexpr unsigned char kCharacterColours[][3] = {
 static_assert(std::size(kCharacterColours) == static_cast<std::size_t>(Character::Count));
 
 // The co-op bubble's size for a character, Mario 1 (the water cannon's bubble, ~105 units round,
-// holds Mario curled up): their height, Wario his width (his gloves stuck out of Mario's bubble)
+// holds Mario curled up): their height, Wario his width (his gloves stuck out of Mario's bubble),
+// Yoshi a little more (he stands in it)
 inline float bubbleScaleOf(int c) {
+    if (c == static_cast<int>(Character::Yoshi)) return 1.15f;
     const float h = characterInfo(c).height;
     return c == static_cast<int>(Character::Wario) ? 1.3f : h < 1 ? 0.9f : h;
 }
+
+// How far under the bubble's centre a character's base is put: Yoshi stands in it, so his base goes
+// half his height under the centre; the others' pose holds them round it
+inline float bubbleDropOf(int c) { return c == static_cast<int>(Character::Yoshi) ? 90.0f : 0.0f; }
 
 }  // namespace g2c

@@ -28,8 +28,9 @@ public:
     // Patch root for the launcher's title-screen changes: %APPDATA%/Galaxy2Coop/patches/launcher-menu.
     static std::filesystem::path menuPatchRoot();
     // Hides the title screen's "Press (A) and (B)." prompt (LayoutData/PressStart.arc, pane
-    // "PressStart"), which the launcher's main menu replaces.
-    static bool ensurePromptHidden(const std::filesystem::path& gameData, const std::filesystem::path& patchRoot, std::string& err);
+    // "PressStart"), which the launcher's main menu replaces. `mods`: a mod's own PressStart.arc is the one hidden.
+    static bool ensurePromptHidden(const std::filesystem::path& gameData, const std::filesystem::path& patchRoot, std::string& err,
+                                   const std::vector<std::filesystem::path>& mods = {});
 };
 
 }  // namespace g2c

@@ -50,6 +50,10 @@ public:
 
     // False when no compiler could be loaded (then every lookup reports Failed).
     bool available() const { return mAvailable; }
+    // Why not (for the startup log), or empty.
+    const std::string& unavailableWhy() const { return mWhy; }
+    // The compiler's message for the first setup that failed, or empty.
+    std::string firstError();
     // Non-blocking: Ready with the bytecode in `code` (valid for the specializer's lifetime), or
     // Pending (queued on first sight), or Failed.
     State lookup(const TevSpecConfig& cfg, const std::vector<u8>** code);
@@ -69,6 +73,7 @@ private:
     bool mSpirv;
     std::string mSource;
     std::string mCacheDir;
+    std::string mWhy, mFirstError;
     bool mAvailable = false;
     void* mDxc = nullptr;  // IDxcCompiler3 (Vulkan)
     void* mDxcUtils = nullptr;

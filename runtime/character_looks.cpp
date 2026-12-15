@@ -7,7 +7,9 @@
 #include "coop_net.hpp"
 
 #include "gx/texture.hpp"
+#include "hle/disc_patch.hpp"
 #include "machine.hpp"
+#include "mods.hpp"
 #include "png.hpp"
 #include "recolor.hpp"
 
@@ -39,6 +41,7 @@ constexpr u32 kModelData = 0x04, kModelBaseMtx = 0x24, kModelMtxBuffer = 0x84;  
 constexpr u32 kMtxBufScaleFlags = 0x04, kMtxBufAnmMtx = 0x0C;                    // J3DMtxBuffer
 constexpr u32 kPlayerMode = 0x6F8;     // MarioActor: u16 player mode (2 Fire, 4 Bee, 5 Spring, 6 Boo, 12 Cloud, 13 Rock)
 constexpr u32 kTeresaHolder = 0xE98;   // MarioActor: the Boo body's holder (its MarioParts first)
+constexpr u32 kHandL = 0xF24, kHandR = 0xF28;  // MarioActor: his hands (models of their own, on his wrists)
 constexpr u32 kHeadPiece = 0xF38;      // MarioActor: a LiveActor drawn after his body (his separate face)
 constexpr u32 kCrownMtx = 0x80002D00;   // free low memory: the matrix the Boo's crown follows (0x30 bytes)
 constexpr u32 kHopperHolder = 0xEDC;   // MarioActor: Spring Mario's ModelHolder (HopperMario)
@@ -194,7 +197,7 @@ struct Tint {
 };
 const Tint* tintOf(int mode) {
     static const Tint fire{{200, 30, 28}, {252, 250, 248}, 0.75f, false};
-    static const Tint ice{{50, 120, 225}, {225, 245, 255}, 0.75f, false};
+    static const Tint ice{{50, 120, 225}, {225, 245, 255}, 0.75f, true};  // (the whole body is ice, as Ice Mario's)
     static const Tint bee{{55, 32, 12}, {255, 205, 25}, 0.7f, false};
     static const Tint boo{{150, 140, 200}, {255, 255, 255}, 0.85f, true};
     static const Tint cloud{{105, 165, 235}, {255, 255, 255}, 0.75f, false};
@@ -624,6 +627,15 @@ bool keepsOwnColour(const std::string& name) {
         if (n.find(k) != std::string::npos) return true;
     return false;
 }
+// (Ice, player mode 3: skin and hair are ice too, as Ice Mario's whole body is; the eyes and mouth stay)
+bool keepsOwnColour(const std::string& name, int mode) {
+    if (mode != 3) return keepsOwnColour(name);
+    std::string n;
+    for (char ch : name) n += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    for (const char* k : {"eye", "mouth", "teeth", "tongue"})
+        if (n.find(k) != std::string::npos) return true;
+    return false;
+}
 
 // Yoshi's star tint: the pixel's hue turned to a rainbow (a hue wheel that moves with `phase` and runs
 // along the texture), bright and fairly saturated; dark outlines stay.
@@ -1046,7 +1058,7 @@ int Machine::paintCostumeLook(u32 model, int character, int playerMode, int toad
         auto it = mPuppetTex.find(addr);
         if (it == mPuppetTex.end() || (now != it->second.second && now != it->second.first)) it = mPuppetTex.insert_or_assign(addr, std::make_pair(now, now)).first;  // new to us
         std::vector<u8> out = it->second.first;
-        if (!keepsOwnColour(name)) {
+        if (!keepsOwnColour(name, playerMode)) {
             if (ch == Character::Toad && playerMode == 2) {
                 if (name == "PinokioBody") {
                     const int k = std::clamp(toadColour, 0, 4);
@@ -1174,8 +1186,8 @@ int Machine::paintMarioSuit(u32 model, int suit) {
 }
 
 // Clear ice: the model data's materials' display lists (J3DMaterial +0x48: two buffers at +0 and +4,
-// their size +8) blend (BP 0x41: source alpha over the rest) with every TEV stage's konst alpha 5/8
-// (BP 0xF6-0xFD; their alpha is KONST x KONST, about 0.4), and the DrawBuffer made for that model data
+// their size +8) blend (BP 0x41: source alpha over the rest) with every TEV stage's konst alpha 3/4
+// (BP 0xF6-0xFD; their alpha is KONST x KONST, about 0.56), and the DrawBuffer made for that model data
 // (+0x00) draws them all in the translucent pass (+0x20: how many draw opaque). Off: every byte back.
 // (Every model made from that data is clear: a costume's, or a puppet's slot copy.)
 bool Machine::clearIceModel(u32 model, bool on) {
@@ -1214,7 +1226,7 @@ bool Machine::clearIceModel(u32 model, bool on) {
                     u32 v = mMem->read8(at + 2) << 16 | mMem->read8(at + 3) << 8 | mMem->read8(at + 4);
                     const u32 before = v;
                     if (reg == 0x41) v = (v & 0x1C) | 1 | 5 << 5 | 4 << 8;  // blend on: dst 1 - src alpha, src src alpha
-                    else if (reg >= 0xF6 && reg <= 0xFD) v = (v & ~(0x1Fu << 9 | 0x1Fu << 19)) | 3u << 9 | 3u << 19;  // konst alpha 5/8
+                    else if (reg >= 0xF6 && reg <= 0xFD) v = (v & ~(0x1Fu << 9 | 0x1Fu << 19)) | 2u << 9 | 2u << 19;  // konst alpha 3/4
                     for (u32 k = 0; k < 3 && v != before; k++) {
                         c.bytes.push_back({at + 2 + k, mMem->read8(at + 2 + k)});
                         mMem->write8(at + 2 + k, static_cast<u8>(v >> (16 - 8 * k)));
@@ -1409,7 +1421,7 @@ void Machine::installCharacterLooks() {
                 if (name == kChimpFur) cmprRepaint(d.data(), w, h, [](u32, u32, u32 px) { return tintPixel(px, kFurBlack); });
             }
             else if (swaps && !keepsOwnColour(name)) (hasStone(*swaps) ? cmprRepaint : cmprRepaintEnds)(d.data(), w, h, [swaps, w, h](u32 x, u32 y, u32 px) { return swapPixel(px, x, y, w, h, *swaps); });
-            else if (tint && !keepsOwnColour(name)) cmprRepaint(d.data(), w, h, [tint](u32, u32, u32 px) { return tintPixel(px, *tint); });
+            else if (tint && !keepsOwnColour(name, mode)) cmprRepaint(d.data(), w, h, [tint](u32, u32, u32 px) { return tintPixel(px, *tint); });
             return true;
         }, force);
     };
@@ -1714,12 +1726,25 @@ void Machine::installCharacterLooks() {
         constexpr u32 kStarAnim = 0x80002AE0, kLadyArchive = 0x80002AE8, kLadyAnim = 0x80002AF4;  // (free low memory, as above: "Star", "CoopTeresa", "Erase")
         const u32 initHand = mSyms.addressOf("initHand__10MarioActorFv");
         const u32 makeNpc = mSyms.addressOf("createPartsModelNpc__2MRFP9LiveActorPCcPCcPA4_f");
+        const u32 noSensors = mSyms.addressOf("invalidateHitSensors__2MRFP9LiveActor");
         const u32 startBrk = mSyms.addressOf("startBrk__2MRFPC9LiveActorPCc");
         const u32 initLight = mSyms.addressOf("initLightCtrl__2MRFP9LiveActor");
         const u32 brkFrame = mSyms.addressOf("setBrkFrameAndStop__2MRFPC9LiveActorf");
+        // A costume archive the game can make a model from (ObjectData/<a>.arc there, holding <a>.bdl
+        // or .bmd: mods.hpp costumeArchiveProblem). A bad one is said once in the log and not used.
+        auto costumeUsable = [this](const std::string& a) {
+            const std::string rel = "ObjectData/" + a + ".arc";
+            if (!discHasFile(rel)) return false;
+            const std::filesystem::path file = discHostPath(gameData, patchRoots, rel);
+            const std::string bad = costumeArchiveProblem(file, a);
+            if (bad.empty()) return true;
+            static std::set<std::string> told;
+            if (told.insert(file.string()).second) log("[chars] costume " + file.string() + " not used: it " + bad);
+            return false;
+        };
         // The costume archive: the player's own (mods) model when there is one, else the disc's.
-        auto costumeArchive = [this](const CharacterInfo& ch) -> const char* {
-            return ch.modCostume && discHasFile(std::string("ObjectData/") + ch.modCostume + ".arc") ? ch.modCostume : ch.costume;
+        auto costumeArchive = [costumeUsable](const CharacterInfo& ch) -> const char* {
+            return ch.modCostume && costumeUsable(ch.modCostume) ? ch.modCostume : ch.costume;
         };
         auto putString = [this](u32 at, const char* text) {
             const u32 len = static_cast<u32>(std::min<std::size_t>(std::strlen(text), 30));
@@ -1727,7 +1752,7 @@ void Machine::installCharacterLooks() {
             mMem->write8(at + len, 0);
         };
         if (initHand && makeNpc && startBrk && initLight && brkFrame) {
-            hook("initHand__10MarioActorFv", [this, st, initHand, makeNpc, startBrk, initLight, brkFrame, putString, modelOf, costumeArchive](CpuContext& c) {
+            hook("initHand__10MarioActorFv", [this, st, initHand, makeNpc, noSensors, startBrk, initLight, brkFrame, putString, modelOf, costumeArchive, costumeUsable](CpuContext& c) {
                 const CharacterInfo& ch = characterInfo(static_cast<int>(st->character));
                 if (st->chain.running) {
                     if (st->chain.step(c, initHand)) return true;
@@ -1835,6 +1860,11 @@ void Machine::installCharacterLooks() {
                     log(std::string("[chars] ") + ch.name + ": ObjectData/" + archive + ".arc not found (mods folder); Mario's own look");
                     return false;
                 }
+                if (!costumeUsable(archive)) {  // (said in the log)
+                    st->chainStage = 3;
+                    log(std::string("[chars] ") + ch.name + ": ObjectData/" + archive + ".arc can't be used; Mario's own look");
+                    return false;
+                }
                 const u32 model = modelOf(st->actor);
                 if (!model) return false;
                 putString(kName, "CharacterCostume");
@@ -1852,21 +1882,25 @@ void Machine::installCharacterLooks() {
                     const u32 at = static_cast<u32>(make.size());
                     if (kDraw == 0x11 || !alloc || !ctor || !initNoIter) {
                         make.push_back({makeNpc, {st->actor, kName, arc, model + kModelBaseMtx}});
-                        return;
+                    } else {
+                        make.push_back({alloc, {0xA0}});
+                        make.push_back({ctor, {GC::chainResult(at), st->actor, kName, arc, model + kModelBaseMtx, kDraw, 0}});
+                        make.push_back({initNoIter, {GC::chainResult(at)}});
                     }
-                    make.push_back({alloc, {0xA0}});
-                    make.push_back({ctor, {GC::chainResult(at), st->actor, kName, arc, model + kModelBaseMtx, kDraw, 0}});
-                    make.push_back({initNoIter, {GC::chainResult(at)}});
+                    // The disc's own NPC models (Toad's Kinopio, the Chimp's ScoreAttackMan) come with
+                    // their NPC's body sensors, which sit on Mario and push him: Boo Mario, who floats,
+                    // was pushed up and rose into the sky with no button held. A costume touches nothing.
+                    if (noSensors) make.push_back({noSensors, {GC::chainResult(at)}});
                 };
                 build(kArchive);
                 st->costumeCalls = static_cast<int>(make.size());
                 // the fire outfit too, made now and drawn while Mario has a Fire Flower
-                if (ch.modFire && archive == std::string(ch.modCostume) && discHasFile(std::string("ObjectData/") + ch.modFire + ".arc")) {
+                if (ch.modFire && archive == std::string(ch.modCostume) && costumeUsable(ch.modFire)) {
                     putString(kFireArchive, ch.modFire);
                     build(kFireArchive);
                 }
                 st->crownCall = -1;
-                if (const char* crownArc = booCrownOf(st->character); crownArc && discHasFile(std::string("ObjectData/") + crownArc + ".arc")) {
+                if (const char* crownArc = booCrownOf(st->character); crownArc && costumeUsable(crownArc)) {
                     putString(kCrownArchive, crownArc);
                     for (u32 q = 0; q < 0x30; q += 4) mMem->write32(kCrownMtx + q, 0);  // nothing shown until a Boo places it
                     st->crownCall = static_cast<int>(make.size());
@@ -2058,6 +2092,9 @@ void Machine::installCharacterLooks() {
                 }
             }
             log("[chars] costume: " + std::to_string(mapped) + " of " + std::to_string(st->costumeSk.count) + " joints follow Mario's");
+            if (mapped == 0)  // (a statue sliding about: said in words a model's author can act on)
+                log("[chars] costume: none of its joints has one of Mario's joint names (JointRoot, Spine1, Spine2, Head, ArmL1, ArmL2, HandL, LegL1, LegL2, FootL, and R for L), "
+                    "so it won't move with him (docs/MODDING_RIGGING.md)");
             };
             buildRig();
             st->fireActive = false;
@@ -2076,6 +2113,37 @@ void Machine::installCharacterLooks() {
             if (st->coilData && mMem->read16(st->actor + kPlayerMode) == 5) return false;
             if (ownPowerBody(st->character, mMem->read16(st->actor + kPlayerMode))) return false;  // (Rock Luigi)
             if (st->rockData && st->marioLayout && mMem->read16(st->actor + kPlayerMode) == 13) return false;  // (his helmet, below)
+            c.pc = c.lr;
+            return true;
+        });
+        // Ice Mario's body and hands are drawn apart from that, in the translucent pass
+        // (MarioActor::drawIndirectModel, only when he is Ice). Under a costume they aren't: the costume
+        // itself is the ice (clearIceModel, below), so every character is ice in their own shape.
+        hook("drawIndirectModel__10MarioActorCFv", [this, st](CpuContext& c) {
+            if (!st->costumeModel || c.gpr[3] != st->actor) return false;
+            const int mode = mMem->read16(st->actor + kPlayerMode);
+            if (mode != 3 || ownPowerBody(st->character, mode)) return false;
+            c.pc = c.lr;
+            return true;
+        });
+        // Bee Mario's collar is fur (FurCtrl, layers drawn in a pass of their own, at Mario's own neck). Under a costume that fur hung in the air where Mario's
+        // would be: on a taller character's chest, in front of a shorter one's belly. It isn't drawn.
+        hook("drawFur__7FurCtrlFv", [this, st](CpuContext& c) {
+            if (!st->costumeModel || !st->actor || !mMem->isMapped(c.gpr[3], 0x40)) return false;
+            if (ownPowerBody(st->character, mMem->read16(st->actor + kPlayerMode))) return false;
+            // (the fur's actor, its first field, is the Bee model's holder: one of MarioActor's own parts)
+            const u32 owner = mMem->read32(c.gpr[3]);
+            bool marios = owner == st->actor;
+            for (u32 off = 0; off < 0x1100 && !marios && owner; off += 4) marios = mMem->isMapped(st->actor + off, 4) && mMem->read32(st->actor + off) == owner;
+            if (std::getenv("G2C_FUR_LOG")) {
+                static std::set<u32> said;
+                if (said.insert(c.gpr[3]).second) {
+                    char m[160];
+                    std::snprintf(m, sizeof m, "[chars] fur %08X: %08X %08X %08X %08X (Mario %08X)%s", c.gpr[3], mMem->read32(c.gpr[3]), mMem->read32(c.gpr[3] + 4), mMem->read32(c.gpr[3] + 8), mMem->read32(c.gpr[3] + 12), st->actor, marios ? " Mario's: not drawn" : "");
+                    log(m);
+                }
+            }
+            if (!marios) return false;
             c.pc = c.lr;
             return true;
         });
@@ -2157,8 +2225,12 @@ void Machine::installCharacterLooks() {
         const int mode = st->costumeModel && st->actor ? mMem->read16(st->actor + kPlayerMode) : -1;
         const bool spring = st->coilData && mode == 5 && c.gpr[3] != st->coilModel, rock = st->rockData && mode == 13 && c.gpr[3] != st->source;
         if (!spring && !rock) return false;
-        const u32 head = mMem->isMapped(st->actor + kHeadPiece, 4) ? mMem->read32(st->actor + kHeadPiece) : 0;
-        if (!head || c.gpr[3] != modelOf(head)) return false;
+        // (as Rock his two hands too: stone fists, over the costume's own hands)
+        auto piece = [&](u32 off) {
+            const u32 holder = mMem->isMapped(st->actor + off, 4) ? mMem->read32(st->actor + off) : 0;
+            return holder && c.gpr[3] == modelOf(holder);
+        };
+        if (!piece(kHeadPiece) && !(rock && (piece(kHandL) || piece(kHandR)))) return false;
         c.pc = c.lr;
         return true;
     });

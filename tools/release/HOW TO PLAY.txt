@@ -29,6 +29,10 @@ Mods
   MODDING.md explains how to make costumes, new characters, voices, icons and
   texture packs.
 
+If it doesn't start, or looks or runs wrong on your PC
+Double-click Diagnose.bat. It checks your processor and graphics card (about 20 seconds) and saves
+the result as diagnose.txt. Send that file and log.txt.
+
 If it crashes
 A folder appears in crash_reports\ next to the exe (the message box tells you which).
 Zip that folder and send it, with what you were doing at the time.

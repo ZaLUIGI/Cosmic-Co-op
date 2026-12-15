@@ -44,7 +44,7 @@ bool PartyClock::init(const std::filesystem::path& gameData, Canvas2D* canvas) {
     return true;
 }
 
-void PartyClock::render(Machine& machine, const SDL_FRect& r) {
+void PartyClock::render(Machine& machine, const SDL_FRect& r, bool paused) {
     gDrawn = mLr != nullptr;
     if (!mLr) return;
     const Machine::CoopPartyView v = machine.coopPartyView();
@@ -99,7 +99,7 @@ void PartyClock::render(Machine& machine, const SDL_FRect& r) {
                 mLr->drawAt(mInst.layout, res, view, *p, 0, -60, 1.4f);
                 p->setVisible(false);
             }
-    } else {
+    } else if (!paused) {
         mLr->drawAt(mInst.layout, res, view, *tl, 0, 0, 1);  // where the game puts its comet timer
     }
     mLr->endFrame();

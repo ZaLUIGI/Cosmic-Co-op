@@ -23,8 +23,9 @@ class PartyClock {
 public:
     bool init(const std::filesystem::path& gameData, Canvas2D* canvas);
     bool ready() const { return mLr != nullptr; }
-    // This frame's clock (Hide and Seek's Hide and Seek phases only), over `gameRect` (window pixels)
-    void render(Machine& machine, const SDL_FRect& gameRect);
+    // This frame's clock (Hide and Seek's Hide and Seek phases only), over `gameRect` (window pixels);
+    // `paused`: the game's pause menu is up, and the clock stays off its buttons
+    void render(Machine& machine, const SDL_FRect& gameRect, bool paused);
 
 private:
     Canvas2D* mCanvas = nullptr;

@@ -4,6 +4,7 @@
 #include "gpu_shaders_spirv.hpp"
 #include "png.hpp"
 #include "../png_read.hpp"
+#include "critical.hpp"
 
 #include <SDL3/SDL_gpu.h>
 #include <xmmintrin.h>
@@ -11,6 +12,7 @@
 #include <SDL3/SDL_timer.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
@@ -24,9 +26,15 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3dcompiler.h>
+#include <dxgi.h>
 #endif
 
 namespace g2c {
+
+namespace {
+// New pipelines and per-material shaders made on the render thread: time inside the calls, and how many.
+g2c::u64 gMadeTicks = 0, gMadeCount = 0;
+}  // namespace
 
 namespace {
 // The SPIR-V header must come from the HLSL as it is now (tools/build_spirv.py hashes it the same way).
@@ -34,14 +42,27 @@ constexpr std::uint64_t sourceHash(const char* s, std::uint64_t h) {
     while (*s) h = (h ^ static_cast<unsigned char>(*s++)) * 0x100000001B3ull;
     return h;
 }
-static_assert(sourceHash(gpu_shaders::kCanvasPixel, sourceHash(gpu_shaders::kCanvasVertex, sourceHash(gpu_shaders::kUnscalePixel,
+static_assert(sourceHash(gpu_shaders::kDepthPixel, sourceHash(gpu_shaders::kCanvasPixel, sourceHash(gpu_shaders::kCanvasVertex, sourceHash(gpu_shaders::kUnscalePixel,
                          sourceHash(gpu_shaders::kVertexXf,
                                     sourceHash(gpu_shaders::kCopyPixel,
-                                               sourceHash(gpu_shaders::kCopyVertex, sourceHash(gpu_shaders::kPixel, sourceHash(gpu_shaders::kVertex, 0xCBF29CE484222325ull)))))))) ==
+                                               sourceHash(gpu_shaders::kCopyVertex, sourceHash(gpu_shaders::kPixel, sourceHash(gpu_shaders::kVertex, 0xCBF29CE484222325ull))))))))) ==
                   gpu_spirv::kSourceHash,
               "runtime/gx/gpu_shaders_spirv.hpp is out of date: run tools/build_spirv.py");
 
 std::string gPreferredDriver;  // from the launcher settings: "", "auto", "direct3d12" or "vulkan"
+std::string gDriverFallback;   // why the wanted API was not used (the startup log says it)
+bool gGpuClip = true;          // from the launcher settings (gpu_clipping)
+
+// Shapes that cross the near or far plane or reach behind the eye are cut by the GPU (the vertex
+// shader's clip distances, the same bounds), not on the CPU. G2C_GPU_CLIP=0/1 (tests) overrides the
+// setting. Read once, at the first draw.
+bool gpuClipOn() {
+    static const bool on = [] {
+        const char* e = std::getenv("G2C_GPU_CLIP");
+        return e && (e[0] == '0' || e[0] == '1') ? e[0] == '1' : gGpuClip;
+    }();
+    return on;
+}
 
 u32 matrixHash(const u32* words) {
     u32 h = 2166136261u;
@@ -119,6 +140,7 @@ constexpr u32 kCullBack = 1u << 25, kCullFront = 1u << 26;  // GX face culling
 GpuRenderer::GpuRenderer(WiiMemory& mem) : GxBackend(mem) {}
 
 void GpuRenderer::setPreferredDriver(const std::string& driver) { gPreferredDriver = driver; }
+void GpuRenderer::setGpuClip(bool on) { gGpuClip = on; }
 
 namespace {
 SDL_GPUDevice* gSharedDevice = nullptr;
@@ -164,6 +186,7 @@ SDL_GPUDevice* GpuRenderer::openDevice(std::string& driver, std::string& err) {
     SDL_GPUDevice* dev = createDevice(driver, err);
 #ifdef _WIN32
     if (!dev && driver != "direct3d12") {
+        gDriverFallback = driver + " could not start (" + err + "), Direct3D 12 used instead";
         err.clear();
         driver = "direct3d12";
         dev = createDevice(driver, err);
@@ -214,6 +237,7 @@ std::unique_ptr<GpuRenderer> GpuRenderer::create(WiiMemory& mem, std::string& er
 #ifdef _WIN32
         if (want == "direct3d12" || gSharedDevice) return nullptr;
         const std::string why = err;
+        gDriverFallback = want + " could not start (" + why + "), Direct3D 12 used instead";
         err.clear();
         r.reset(new GpuRenderer(mem));
         if (!r->init("direct3d12", err)) return nullptr;
@@ -243,6 +267,11 @@ void GpuRenderer::loadPipelineCache() {
     mLoadingPipelines = false;
 }
 
+static bool s19On();
+static bool vbOnce();
+static bool listOn();
+static bool heapRecOn();
+
 bool GpuRenderer::init(const std::string& driver, std::string& err) {
     const bool vulkan = driver == "vulkan";
     if (gSharedDevice) {
@@ -255,7 +284,7 @@ bool GpuRenderer::init(const std::string& driver, std::string& err) {
     // Pictures go straight to the window when it shares the device; frame dumps (tests) and
     // G2C_XFB_CPU=1 read them back instead.
     mDirect = !mOwnDevice && !std::getenv("G2C_DUMP_FRAMES") && !std::getenv("G2C_XFB_CPU");
-    if (const char* e = std::getenv("G2C_GPU_IN_FLIGHT")) mInFlightMax = static_cast<std::size_t>(std::atoi(e));
+    if (const char* e = std::getenv("G2C_GPU_IN_FLIGHT")) mInFlightMax = static_cast<std::size_t>(std::atoi(e)), mInFlightFixed = true;
     if (const char* e = std::getenv("G2C_GPU_HELD_MB")) mHeldMax = static_cast<std::size_t>(std::atoll(e)) << 20;
     // One shader: SPIR-V built ahead of time (tools/build_spirv.py) for Vulkan, the same HLSL
     // compiled now by the system compiler for Direct3D 12.
@@ -267,9 +296,46 @@ bool GpuRenderer::init(const std::string& driver, std::string& err) {
     {
         const std::uint32_t* const xf[4] = {gpu_spirv::kVsXf0, gpu_spirv::kVsXf2, gpu_spirv::kVsXf4, gpu_spirv::kVsXf8};
         const std::size_t xfSize[4] = {sizeof(gpu_spirv::kVsXf0), sizeof(gpu_spirv::kVsXf2), sizeof(gpu_spirv::kVsXf4), sizeof(gpu_spirv::kVsXf8)};
-        for (u32 t = 0; t < 4; t++) {
+        // G2C_XF_DRAWROW=0: each GPU-XF draw pushes its own 32-byte header (the shader below).
+        // Only the set in use is made: D3D12 compiles each at start, ~0.8 s apiece with FXC.
+        const char* dr = std::getenv("G2C_XF_DRAWROW");
+        mDrawRow = s19On() && !(dr && dr[0] == '0');
+        for (u32 t = 0; t < 4 && !mDrawRow; t++) {
             const std::string src = std::string("#define NTEX ") + (t == 0 ? "0" : t == 1 ? "2" : t == 2 ? "4" : "8") + "\n" + gpu_shaders::kVertexXf;
             if (!(mVsXf[t] = shader(VS, src, xf[t], xfSize[t], 0, 1, 1, "XF vertex"))) return false;
+        }
+        const std::uint32_t* const xr[4] = {gpu_spirv::kVsXfR0, gpu_spirv::kVsXfR2, gpu_spirv::kVsXfR4, gpu_spirv::kVsXfR8};
+        const std::size_t xrSize[4] = {sizeof(gpu_spirv::kVsXfR0), sizeof(gpu_spirv::kVsXfR2), sizeof(gpu_spirv::kVsXfR4), sizeof(gpu_spirv::kVsXfR8)};
+        for (u32 t = 0; t < 4 && mDrawRow; t++) {
+            const std::string src = std::string("#define DRAWROW 1\n#define NTEX ") + (t == 0 ? "0" : t == 1 ? "2" : t == 2 ? "4" : "8") + "\n" + gpu_shaders::kVertexXf;
+            if (!(mVsXfR[t] = shader(VS, src, xr[t], xrSize[t], 0, 1, 1, "XF vertex (draw row)"))) return false;
+        }
+        if (mDrawRow) {
+            SDL_GPUBufferCreateInfo bi{};
+            bi.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+            bi.size = kIotaRows * 4;
+            mIota = SDL_CreateGPUBuffer(mDev, &bi);
+            SDL_GPUTransferBufferCreateInfo ti{};
+            ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+            ti.size = bi.size;
+            SDL_GPUTransferBuffer* tb = mIota ? SDL_CreateGPUTransferBuffer(mDev, &ti) : nullptr;
+            u32* m = tb ? static_cast<u32*>(SDL_MapGPUTransferBuffer(mDev, tb, false)) : nullptr;
+            SDL_GPUCommandBuffer* c = m ? SDL_AcquireGPUCommandBuffer(mDev) : nullptr;
+            if (!c) {
+                if (m) SDL_UnmapGPUTransferBuffer(mDev, tb);
+                if (tb) SDL_ReleaseGPUTransferBuffer(mDev, tb);
+                err = std::string("the draw row buffer: ") + SDL_GetError();
+                return false;
+            }
+            for (u32 i = 0; i < kIotaRows; i++) m[i] = i;
+            SDL_UnmapGPUTransferBuffer(mDev, tb);
+            SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(c);
+            SDL_GPUTransferBufferLocation src{tb, 0};
+            SDL_GPUBufferRegion dst{mIota, 0, bi.size};
+            SDL_UploadToGPUBuffer(cp, &src, &dst, false);
+            SDL_EndGPUCopyPass(cp);
+            SDL_SubmitGPUCommandBuffer(c);
+            SDL_ReleaseGPUTransferBuffer(mDev, tb);
         }
     }
     {
@@ -290,7 +356,7 @@ bool GpuRenderer::init(const std::string& driver, std::string& err) {
     mPsZ = mPs ? shader(PS, std::string("#define ZTEX 1\n") + gpu_shaders::kPixel, gpu_spirv::kPsZ, sizeof(gpu_spirv::kPsZ), 8, 1, 0, "pixel with Z") : nullptr;
     if (!mVs || !mPs || !mPsZ) return false;
     mSpec = std::make_unique<TevSpecializer>(mSpirv, gpu_shaders::kPixel, gpu_spirv::kSourceHash);
-    if (mSpec->available()) mPipeThread = std::thread([this] { pipelineThread(); });
+    if (mSpec->available()) mPipeThread = std::thread([this] { guardedThread("the shader pipeline thread", [this] { pipelineThread(); }); });
     auto makeTex = [&](SDL_GPUTextureFormat fmt, SDL_GPUTextureUsageFlags usage, u32 w, u32 h) {
         SDL_GPUTextureCreateInfo ti{};
         ti.type = SDL_GPU_TEXTURETYPE_2D;
@@ -302,16 +368,6 @@ bool GpuRenderer::init(const std::string& driver, std::string& err) {
         ti.num_levels = 1;
         return SDL_CreateGPUTexture(mDev, &ti);
     };
-    mEfbColor = makeTex(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, EFB_W, EFB_H);
-    mEfbDepthMirror = makeTex(SDL_GPU_TEXTUREFORMAT_R32_FLOAT, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, EFB_W, EFB_H);
-    mEfbDepth = makeTex(SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, EFB_W, EFB_H);
-    mWhite = makeTex(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, 1, 1);
-    mPuffTex = makeTex(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, 32, 32);
-    mSparkTex = makeTex(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, 32, 32);
-    if (!mEfbColor || !mEfbDepthMirror || !mEfbDepth || !mWhite) {
-        err = std::string("SDL_CreateGPUTexture: ") + SDL_GetError();
-        return false;
-    }
     {
         mCopyVs = shader(VS, gpu_shaders::kCopyVertex, gpu_spirv::kCopyVs, sizeof(gpu_spirv::kCopyVs), 0, 0, 0, "EFB copy vertex");
         mCopyPs = mCopyVs ? shader(PS, gpu_shaders::kCopyPixel, gpu_spirv::kCopyPs, sizeof(gpu_spirv::kCopyPs), 2, 1, 0, "EFB copy pixel") : nullptr;
@@ -338,6 +394,15 @@ bool GpuRenderer::init(const std::string& driver, std::string& err) {
             mSnapColorTex = makeTex(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, EFB_W, EFB_H);
             mSnapDepthTex = makeTex(SDL_GPU_TEXTUREFORMAT_R32_FLOAT, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, EFB_W, EFB_H);
         }
+        mDepthPs = mCopyVs ? shader(PS, gpu_shaders::kDepthPixel, gpu_spirv::kDepthPs, sizeof(gpu_spirv::kDepthPs), 1, 1, 0, "EFB depth read") : nullptr;
+        if (mDepthPs) {
+            SDL_GPUColorTargetDescription dt{};
+            dt.format = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
+            SDL_GPUGraphicsPipelineCreateInfo dp = pi;
+            dp.fragment_shader = mDepthPs;
+            dp.target_info.color_target_descriptions = &dt;
+            mDepthPipe = SDL_CreateGPUGraphicsPipeline(mDev, &dp);
+        }
         SDL_GPUSamplerCreateInfo sc{};
         mPointSampler = SDL_CreateGPUSampler(mDev, &sc);
         mXfbTex = makeTex(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, 1024, 1024);
@@ -353,6 +418,27 @@ bool GpuRenderer::init(const std::string& driver, std::string& err) {
         }
         const char* ram = std::getenv("G2C_EFB_COPY_RAM");
         mCopyToRam = ram && std::string(ram) == "1";
+    }
+    // Depth for EFB copies and peeks: read from the depth buffer itself (sampled), so passes draw one
+    // colour target; or an R32F copy that every pass writes (mirror mode). The depth buffer is not
+    // SAMPLER then: that alone would change what each pass end does.
+    const char* zm = std::getenv("G2C_GPU_ZMIRROR");
+    const bool canSample = mUnscalePipe && mSnapColorTex && mSnapDepthTex && mDepthPipe &&
+                           SDL_GPUTextureSupportsFormat(mDev, SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_TEXTURETYPE_2D,
+                                                        SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    mZVerify = canSample && std::getenv("G2C_GPU_ZVERIFY") != nullptr;
+    mZMirror = !canSample || mZVerify || (zm && std::string(zm) == "1");
+    mZWhy = !canSample ? "depth can't be sampled here" : mZVerify ? "G2C_GPU_ZVERIFY" : "G2C_GPU_ZMIRROR=1";
+    if (mZVerify) mPeekFrames.store(kPeekKeep);  // snapshots (and so their checks) from the start
+    mEfbColor = makeTex(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, EFB_W, EFB_H);
+    if (mZMirror) mEfbDepthMirror = makeTex(SDL_GPU_TEXTUREFORMAT_R32_FLOAT, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, EFB_W, EFB_H);
+    mEfbDepth = makeTex(SDL_GPU_TEXTUREFORMAT_D32_FLOAT, efbDepthUsage(), EFB_W, EFB_H);
+    mWhite = makeTex(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, 1, 1);
+    mPuffTex = makeTex(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, 32, 32);
+    mSparkTex = makeTex(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, 32, 32);
+    if (!mEfbColor || !mEfbDepth || (mZMirror && !mEfbDepthMirror) || !mWhite) {
+        err = std::string("SDL_CreateGPUTexture: ") + SDL_GetError();
+        return false;
     }
     SDL_GPUTransferBufferCreateInfo tb{};
     tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
@@ -423,12 +509,16 @@ GpuRenderer::~GpuRenderer() {
     if (mCopyPipe) SDL_ReleaseGPUGraphicsPipeline(mDev, mCopyPipe);
     if (mUnscalePipe) SDL_ReleaseGPUGraphicsPipeline(mDev, mUnscalePipe);
     if (mUnscalePs) SDL_ReleaseGPUShader(mDev, mUnscalePs);
+    if (mDepthPipe) SDL_ReleaseGPUGraphicsPipeline(mDev, mDepthPipe);
+    if (mDepthPs) SDL_ReleaseGPUShader(mDev, mDepthPs);
+    if (mDepthRead) SDL_ReleaseGPUTexture(mDev, mDepthRead);
     if (mSnapColorTex) SDL_ReleaseGPUTexture(mDev, mSnapColorTex);
     if (mSnapDepthTex) SDL_ReleaseGPUTexture(mDev, mSnapDepthTex);
     if (mPointSampler) SDL_ReleaseGPUSampler(mDev, mPointSampler);
     if (mCopyVs) SDL_ReleaseGPUShader(mDev, mCopyVs);
     if (mCopyPs) SDL_ReleaseGPUShader(mDev, mCopyPs);
     if (mVbo) SDL_ReleaseGPUBuffer(mDev, mVbo);
+    if (mVtxHeap) SDL_ReleaseGPUBuffer(mDev, mVtxHeap);
     if (mUp) SDL_ReleaseGPUTransferBuffer(mDev, mUp);
     if (mRawMap) SDL_UnmapGPUTransferBuffer(mDev, mRawUp);
     if (mRawUp) SDL_ReleaseGPUTransferBuffer(mDev, mRawUp);
@@ -437,12 +527,15 @@ GpuRenderer::~GpuRenderer() {
     if (mReplayVbo) SDL_ReleaseGPUBuffer(mDev, mReplayVbo);
     if (mReplayIbo) SDL_ReleaseGPUBuffer(mDev, mReplayIbo);
     if (mDown) SDL_ReleaseGPUTransferBuffer(mDev, mDown);
+    if (mZVerifyDown) SDL_ReleaseGPUTransferBuffer(mDev, mZVerifyDown);
     if (mSnapFence) SDL_ReleaseGPUFence(mDev, mSnapFence);
     unmapSnapshotLocked();
     for (SDL_GPUTransferBuffer* b : mSnapDown) if (b) SDL_ReleaseGPUTransferBuffer(mDev, b);
     if (mVs) SDL_ReleaseGPUShader(mDev, mVs);
     for (SDL_GPUShader* v : mVsTier) if (v) SDL_ReleaseGPUShader(mDev, v);
     for (SDL_GPUShader* v : mVsXf) if (v) SDL_ReleaseGPUShader(mDev, v);
+    for (SDL_GPUShader* v : mVsXfR) if (v) SDL_ReleaseGPUShader(mDev, v);
+    if (mIota) SDL_ReleaseGPUBuffer(mDev, mIota);
     if (mIbo) SDL_ReleaseGPUBuffer(mDev, mIbo);
     if (mXfBuf) SDL_ReleaseGPUBuffer(mDev, mXfBuf);
     if (mPs) SDL_ReleaseGPUShader(mDev, mPs);
@@ -452,6 +545,118 @@ GpuRenderer::~GpuRenderer() {
 }
 
 // ------------------------------------------------------------------ resources
+void GpuRenderer::logStartupInfo() {
+    if (!log) return;
+    const char* env = std::getenv("G2C_GPU_DRIVER");
+    std::string line = std::string("[gx] graphics API: ") + SDL_GetGPUDeviceDriver(mDev) + " (setting: " + (gPreferredDriver.empty() ? "auto" : gPreferredDriver);
+    if (env) line += std::string(", G2C_GPU_DRIVER=") + env;
+    line += ")";
+    if (!gDriverFallback.empty()) line += "; " + gDriverFallback;
+    log(line);
+#ifdef _WIN32
+    // Every adapter with its driver's version (DXGI), as the crash reports list them.
+    IDXGIFactory1* factory = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory) {
+        IDXGIAdapter1* a = nullptr;
+        for (UINT i = 0; factory->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+            DXGI_ADAPTER_DESC1 d{};
+            a->GetDesc1(&d);
+            char name[128] = {};
+            WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, name, sizeof name - 1, nullptr, nullptr);
+            LARGE_INTEGER drv{};
+            char version[48] = "unknown";
+            if (SUCCEEDED(a->CheckInterfaceSupport(__uuidof(IDXGIDevice), &drv)))
+                std::snprintf(version, sizeof version, "%u.%u.%u.%u", HIWORD(drv.HighPart), LOWORD(drv.HighPart), HIWORD(drv.LowPart), LOWORD(drv.LowPart));
+            char b[320];
+            std::snprintf(b, sizeof b, "[gx] GPU %u: %s%s, driver %s, %llu MB", i, name, d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE ? " (software)" : "", version,
+                          static_cast<unsigned long long>(d.DedicatedVideoMemory >> 20));
+            log(b);
+            a->Release();
+        }
+        factory->Release();
+    }
+#endif
+    line = std::string("[gx] shaders: ") + (mSpirv ? "SPIR-V, built with the game" : "DXBC, compiled at start by d3dcompiler_47.dll") + "; per-material TEV shaders: ";
+    if (mSpec && mSpec->available()) line += mSpirv ? "on (dxcompiler.dll)" : "on (d3dcompiler_47.dll)";
+    else line += "off, " + (mSpec && !mSpec->unavailableWhy().empty() ? mSpec->unavailableWhy() : std::string("no compiler")) + ": the one general shader draws everything";
+    log(line);
+    char b[200];
+    std::snprintf(b, sizeof b, "[gx] pictures: %s, internal resolution %ux%u", mDirect ? "straight to the window" : "read back from the GPU", mEfbPW, mEfbPH);
+    log(b);
+    pictureSelfTest();
+}
+
+// A known colour through the copy that makes every picture shown (the EFB -> picture conversion,
+// kCopyPixel as RGBA8), read back: some players' GPUs show the game's picture as its red channel
+// in grey, and this says in their log whether that copy is where the colour goes.
+void GpuRenderer::pictureSelfTest() {
+    if (!log || !mCopyPipe || !mEfbColor) return;
+    static constexpr u8 kSent[3] = {40, 170, 230};
+    SDL_GPUTextureCreateInfo ti{};
+    ti.type = SDL_GPU_TEXTURETYPE_2D;
+    ti.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    ti.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    ti.width = ti.height = 4;
+    ti.layer_count_or_depth = 1, ti.num_levels = 1;
+    SDL_GPUTexture* out = SDL_CreateGPUTexture(mDev, &ti);
+    SDL_GPUTransferBufferCreateInfo tb{};
+    tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    tb.size = 4 * 4 * 4;
+    SDL_GPUTransferBuffer* down = SDL_CreateGPUTransferBuffer(mDev, &tb);
+    SDL_GPUCommandBuffer* cmd = out && down ? SDL_AcquireGPUCommandBuffer(mDev) : nullptr;
+    std::string result = "could not run";
+    if (cmd) {
+        // the EFB (nothing is drawn yet) cleared to the colour
+        SDL_GPUColorTargetInfo efb{};
+        efb.texture = mEfbColor;
+        efb.load_op = SDL_GPU_LOADOP_CLEAR;
+        efb.store_op = SDL_GPU_STOREOP_STORE;
+        efb.clear_color = {kSent[0] / 255.0f, kSent[1] / 255.0f, kSent[2] / 255.0f, 1.0f};
+        SDL_EndGPURenderPass(SDL_BeginGPURenderPass(cmd, &efb, 1, nullptr));
+        // the copy, as efbCopy() sets it up for a picture
+        const struct {
+            s32 src[4];
+            u32 fmt[4];
+        } cu = {{0, 0, 0, 0}, {CF_RGBA8, 1u, mEfbPW - 1, mEfbPH - 1}};
+        SDL_GPUColorTargetInfo ct{};
+        ct.texture = out;
+        ct.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        ct.store_op = SDL_GPU_STOREOP_STORE;
+        SDL_GPURenderPass* rp = SDL_BeginGPURenderPass(cmd, &ct, 1, nullptr);
+        SDL_BindGPUGraphicsPipeline(rp, mCopyPipe);
+        // (the colour copy never reads t1; without the R32F mirror, bind the colour target there)
+        SDL_GPUTextureSamplerBinding tsb[2] = {{mEfbColor, mPointSampler}, {mZMirror ? mEfbDepthMirror : mEfbColor, mPointSampler}};
+        SDL_BindGPUFragmentSamplers(rp, 0, tsb, 2);
+        SDL_PushGPUFragmentUniformData(cmd, 0, &cu, sizeof(cu));
+        SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+        SDL_EndGPURenderPass(rp);
+        SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
+        SDL_GPUTextureRegion src{};
+        src.texture = out;
+        src.w = src.h = 4, src.d = 1;
+        SDL_GPUTextureTransferInfo dst{down, 0, 4, 4};
+        SDL_DownloadFromGPUTexture(cp, &src, &dst);
+        SDL_EndGPUCopyPass(cp);
+        SDL_GPUFence* f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+        if (f) {
+            SDL_WaitForGPUFences(mDev, true, &f, 1);
+            SDL_ReleaseGPUFence(mDev, f);
+            if (const u8* px = static_cast<const u8*>(SDL_MapGPUTransferBuffer(mDev, down, false))) {
+                const u8* c = px + (1 * 4 + 1) * 4;  // a pixel inside
+                const bool ok = std::abs(c[0] - kSent[0]) <= 1 && std::abs(c[1] - kSent[1]) <= 1 && std::abs(c[2] - kSent[2]) <= 1;
+                char b[200];
+                std::snprintf(b, sizeof b, "sent %u %u %u, got %u %u %u (alpha %u): %s", kSent[0], kSent[1], kSent[2], c[0], c[1], c[2], c[3],
+                              ok ? "ok" : c[0] == c[1] && c[1] == c[2] ? "WRONG, grey: this GPU or driver turns the game's picture grey here" : "WRONG colours");
+                result = b;
+                SDL_UnmapGPUTransferBuffer(mDev, down);
+            }
+        }
+    }
+    if (down) SDL_ReleaseGPUTransferBuffer(mDev, down);
+    if (out) SDL_ReleaseGPUTexture(mDev, out);
+    log("[gx] picture copy self-test: " + result);
+}
+
 std::string GpuRenderer::specStats() const {
     if (!mSpec || !mSpec->available()) return "TEV shaders: ubershader only (no compiler for specialised ones)";
     u32 ready = 0;
@@ -488,7 +693,14 @@ u32 GpuRenderer::specShader(const TevUniforms& u) {
     const std::vector<u8>* code = nullptr;
     switch (mSpec->lookup(c, &code)) {
     case TevSpecializer::State::Pending: return 0;
-    case TevSpecializer::State::Failed: s.dead = true; return 0;
+    case TevSpecializer::State::Failed:
+        s.dead = true;
+        // (the first few: a player's log then shows that the general shader is drawing, and why)
+        if (log && mSpecFailLogged < 3) {
+            mSpecFailLogged++;
+            log("[gx] a per-material TEV shader could not be built, the general shader draws it: " + mSpec->firstError());
+        }
+        return 0;
     default: break;
     }
     SDL_GPUShaderCreateInfo ci{};
@@ -499,8 +711,16 @@ u32 GpuRenderer::specShader(const TevUniforms& u) {
     ci.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
     ci.num_samplers = 8;
     ci.num_uniform_buffers = 1;
+    const u64 madeStart = prof::now();
     s.shader = SDL_CreateGPUShader(mDev, &ci);
-    if (!s.shader) s.dead = true;
+    gMadeTicks += prof::now() - madeStart, gMadeCount++;
+    if (!s.shader) {
+        s.dead = true;
+        if (log && mSpecFailLogged < 3) {
+            mSpecFailLogged++;
+            log(std::string("[gx] the graphics driver refused a per-material TEV shader, the general shader draws it: ") + SDL_GetError());
+        }
+    }
     return s.shader ? id : 0;
 }
 
@@ -527,7 +747,14 @@ u8* GpuRenderer::rawAppend(std::size_t bytes) {
     }();
     // A new segment starts mapped unless something will read the vertices back.
     if (!mRawMap && !mRawLost && mRaw.empty() && !off && !mCapturing && !mReplaying) {
-        const std::size_t want = std::max<std::size_t>(mRawPeak + mRawPeak / 2, 4u << 20);
+        // After the segments of the pending command buffer; when one more won't fit it is submitted first.
+        const std::size_t est = std::max<std::size_t>(mRawPeak + mRawPeak / 2, 4u << 20);
+        std::size_t base = mPendingCmd ? (std::size_t(mRawUpCur) + 15) & ~std::size_t(15) : 0, want = est;
+        if (mRawUpCur && base + est > mRawUpSize) {
+            want = base + est;
+            submitPending();
+            base = 0;
+        }
         if (want > mRawUpSize) {
             if (mRawUp) SDL_ReleaseGPUTransferBuffer(mDev, mRawUp);
             SDL_GPUTransferBufferCreateInfo tb{};
@@ -536,7 +763,11 @@ u8* GpuRenderer::rawAppend(std::size_t bytes) {
             mRawUp = SDL_CreateGPUTransferBuffer(mDev, &tb);
             mRawUpSize = mRawUp ? static_cast<u32>(want) : 0;
         }
-        if (mRawUp) mRawMap = static_cast<u8*>(SDL_MapGPUTransferBuffer(mDev, mRawUp, true));
+        if (mRawUp) {
+            mRawMap = static_cast<u8*>(SDL_MapGPUTransferBuffer(mDev, mRawUp, base == 0));
+            if (mRawMap) mRawMap += base;  // (a failed map stays null: the segment goes to mRaw)
+        }
+        mRawBase = static_cast<u32>(base);
         mRawSize = 0;
     }
     if (mRawLost) {
@@ -549,7 +780,7 @@ u8* GpuRenderer::rawAppend(std::size_t bytes) {
         mRaw.resize(at + bytes);
         return mRaw.data() + at;
     }
-    if (mRawSize + bytes > mRawUpSize) {
+    if (mRawSize + bytes > mRawUpSize - mRawBase) {
         // Outgrew the buffer (sizes are still being learned): move to a bigger one, copying once.
         const std::size_t want = (mRawSize + bytes) * 2;
         SDL_GPUTransferBufferCreateInfo tb{};
@@ -561,6 +792,7 @@ u8* GpuRenderer::rawAppend(std::size_t bytes) {
         SDL_UnmapGPUTransferBuffer(mDev, mRawUp);
         SDL_ReleaseGPUTransferBuffer(mDev, mRawUp);
         mRawUp = bigger, mRawMap = map, mRawUpSize = map ? static_cast<u32>(want) : 0;
+        mRawBase = mRawUpCur = 0;  // (the segment moved to the start of the new buffer)
         mRawPeak = std::max(mRawPeak, want / 2);
         if (!map) {  // out of memory: this segment's GPU-XF draws are dropped at flush
             if (bigger) SDL_ReleaseGPUTransferBuffer(mDev, bigger);
@@ -600,9 +832,9 @@ void GpuRenderer::applyResolutionScale() {
         return SDL_CreateGPUTexture(mDev, &ti);
     };
     SDL_GPUTexture* c = makeTex(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, pw, ph);
-    SDL_GPUTexture* zm = makeTex(SDL_GPU_TEXTUREFORMAT_R32_FLOAT, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, pw, ph);
-    SDL_GPUTexture* z = makeTex(SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, pw, ph);
-    if (!c || !zm || !z) {  // keep the current size
+    SDL_GPUTexture* zm = mZMirror ? makeTex(SDL_GPU_TEXTUREFORMAT_R32_FLOAT, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, pw, ph) : nullptr;
+    SDL_GPUTexture* z = makeTex(SDL_GPU_TEXTUREFORMAT_D32_FLOAT, efbDepthUsage(), pw, ph);
+    if (!c || (mZMirror && !zm) || !z) {  // keep the current size
         for (SDL_GPUTexture* t : {c, zm, z}) if (t) SDL_ReleaseGPUTexture(mDev, t);
         mWantScale.store(0, std::memory_order_relaxed);
         if (log) log(std::string("[gpu] cannot draw at that resolution: ") + SDL_GetError());
@@ -616,8 +848,11 @@ void GpuRenderer::applyResolutionScale() {
         SDL_ReleaseGPUFence(mDev, mSnapFence);
         mSnapFence = nullptr;
     }
-    SDL_ReleaseGPUTexture(mDev, mEfbColor), SDL_ReleaseGPUTexture(mDev, mEfbDepthMirror), SDL_ReleaseGPUTexture(mDev, mEfbDepth);
+    SDL_ReleaseGPUTexture(mDev, mEfbColor), SDL_ReleaseGPUTexture(mDev, mEfbDepth);
+    if (mEfbDepthMirror) SDL_ReleaseGPUTexture(mDev, mEfbDepthMirror);
     mEfbColor = c, mEfbDepthMirror = zm, mEfbDepth = z;
+    if (mDepthRead) SDL_ReleaseGPUTexture(mDev, mDepthRead), mDepthRead = nullptr;  // made again at the next direct read
+    mDepthReadW = mDepthReadH = 0;
     mEfbPW = pw, mEfbPH = ph;
     mScaleX = static_cast<float>(pw) / EFB_W, mScaleY = static_cast<float>(ph) / EFB_H;
     mFirstPass = true;
@@ -713,11 +948,19 @@ SDL_GPUGraphicsPipeline* GpuRenderer::buildPipeline(u32 key, SDL_GPUShader* frag
         }
         numAttrs = 3 + ntc;
     }
+    // The draw row (see kVertexXf): an instance-rate input from a second buffer, after the vertex's own.
+    SDL_GPUVertexBufferDescription vbs[2] = {vb, {}};
+    const bool drawRow = gpuXf && mDrawRow;
+    if (drawRow) {
+        vbs[1].slot = 1, vbs[1].pitch = 4, vbs[1].input_rate = SDL_GPU_VERTEXINPUTRATE_INSTANCE, vbs[1].instance_step_rate = 0;
+        attrs[numAttrs] = {numAttrs, 1, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0};
+        numAttrs++;
+    }
     SDL_GPUGraphicsPipelineCreateInfo pi{};
-    pi.vertex_shader = gpuXf ? mVsXf[xtier] : mVsTier[tier];
+    pi.vertex_shader = gpuXf ? (drawRow ? mVsXfR[xtier] : mVsXf[xtier]) : mVsTier[tier];
     pi.fragment_shader = fragment;
-    pi.vertex_input_state.vertex_buffer_descriptions = &vb;
-    pi.vertex_input_state.num_vertex_buffers = 1;
+    pi.vertex_input_state.vertex_buffer_descriptions = vbs;
+    pi.vertex_input_state.num_vertex_buffers = drawRow ? 2 : 1;
     pi.vertex_input_state.vertex_attributes = attrs;
     pi.vertex_input_state.num_vertex_attributes = numAttrs;
     pi.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
@@ -763,18 +1006,23 @@ SDL_GPUGraphicsPipeline* GpuRenderer::buildPipeline(u32 key, SDL_GPUShader* frag
         b.src_alpha_blendfactor = b.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
         b.color_blend_op = b.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
     }
-    ct[1].format = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
-    ct[1].blend_state.enable_color_write_mask = true;
-    ct[1].blend_state.color_write_mask = (key & kZWrite) ? SDL_GPU_COLORCOMPONENT_R : 0;
+    if (mZMirror) {  // the R32F copy of depth (without it the pixel shaders' second output is dropped)
+        ct[1].format = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
+        ct[1].blend_state.enable_color_write_mask = true;
+        ct[1].blend_state.color_write_mask = (key & kZWrite) ? SDL_GPU_COLORCOMPONENT_R : 0;
+    }
     pi.target_info.color_target_descriptions = ct;
-    pi.target_info.num_color_targets = 2;
+    pi.target_info.num_color_targets = mZMirror ? 2 : 1;
     pi.target_info.has_depth_stencil_target = true;
     pi.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
     pi.depth_stencil_state.enable_depth_test = (key & kZEnable) != 0;
     pi.depth_stencil_state.enable_depth_write = (key & kZWrite) != 0;
     pi.depth_stencil_state.compare_op = static_cast<SDL_GPUCompareOp>(((key >> 12) & 7) + 1);
 
-    return SDL_CreateGPUGraphicsPipeline(mDev, &pi);
+    const u64 madeStart = prof::now();
+    SDL_GPUGraphicsPipeline* made = SDL_CreateGPUGraphicsPipeline(mDev, &pi);
+    gMadeTicks += prof::now() - madeStart, gMadeCount++;  // (the frame rate log: a new pipeline can take the driver tens of ms)
+    return made;
 }
 
 SDL_GPUSampler* GpuRenderer::sampler(u32 mode0, u32 mode1) {
@@ -919,6 +1167,12 @@ SDL_GPUTexture* GpuRenderer::texture(const GxState& st, u32 map, u32& w, u32& h)
         ti.num_levels = src.levels;
         t.tex = SDL_CreateGPUTexture(mDev, &ti);
         t.w = src.w, t.h = src.h, t.hash = hash;
+        if (!t.tex && log && mTexFailLogged < 3) {
+            mTexFailLogged++;
+            char b[200];
+            std::snprintf(b, sizeof(b), "[gx] the graphics driver refused a %ux%u texture (format %u, %u levels): ", src.w, src.h, src.fmt, src.levels);
+            log(std::string(b) + SDL_GetError());
+        }
         if (t.tex) {
             std::vector<u32> px;
             for (u32 l = 0; l < src.levels; l++) {
@@ -1092,9 +1346,49 @@ namespace {
 // G2C_REPLAY_OLD=1 (tests): Monitor mode's replays as before: a recorded frame is drawn while recorded
 // too, without batches, every picture uploads its vertices again and checks them all against the
 // near/far planes.
+// (tests) G2C_PEEK_FORCE=1: the draw-sync snapshot every frame, as if the game read the EFB (frame
+// checks run with those reads fixed, and would never draw a recorded frame early otherwise).
+// G2C_EARLY_COPY=1: that early draw from copies of the recorded vectors, uploaded again, as before.
+bool peekForce() {
+    static const bool on = std::getenv("G2C_PEEK_FORCE") != nullptr;
+    return on;
+}
+bool earlyCopy() {
+    static const bool on = std::getenv("G2C_EARLY_COPY") != nullptr;
+    return on;
+}
 bool replayOld() {
     static const bool old = std::getenv("G2C_REPLAY_OLD") != nullptr;
     return old;
+}
+}  // namespace
+
+namespace {
+// The regular texgens (their texture matrix slot goes with each vertex) and the texture coordinate
+// tier of the raw vertex, for the current texgen setup.
+void xfLayout(const GxState& st, u32& type0, u32& xtier) {
+    const u32 numGens = std::min<u32>(st.xfReg[0x3F] & 0xF, 8);
+    u32 maxRaw = 0;
+    type0 = 0;
+    for (u32 g = 0; g < numGens; g++) {
+        const u32 info = st.xfReg[0x40 + g];
+        const u32 type = (info >> 4) & 7, row = (info >> 7) & 31;
+        if (type == 0) type0 |= 1u << g;
+        if (row >= 5 && row <= 12) maxRaw = std::max(maxRaw, row - 4);
+    }
+    xtier = maxRaw == 0 ? 0 : maxRaw <= 2 ? 1 : maxRaw <= 4 ? 2 : 3;
+}
+
+// A vertex against the near and far planes, with row 2 of its position matrix: 0 inside, else why it
+// needs the CPU's clipping (cpuXfWhy): 3 at or behind the eye, 4 past far, 5 before near.
+inline u32 depthWhy(const f32* m2, const f32* pos, f32 p4, f32 p5, bool ortho) {
+    const f32 vz = m2[0] * pos[0] + m2[1] * pos[1] + m2[2] * pos[2] + m2[3];
+    const f32 cz = p4 * vz + p5, cw = ortho ? 1.0f : -vz;
+    const f32 z = cz * (1.0f - 1e-7f);
+    if (!(cw >= 1e-7f)) return 3;
+    if (!(-z >= 0.0f)) return 4;
+    if (!(z + cw >= 0.0f)) return 5;
+    return 0;
 }
 }  // namespace
 
@@ -1123,6 +1417,304 @@ void GpuRenderer::drawRuns(const GxState& st, const u32* runs, u32 count, GxVert
         for (u32 j = 0; j < done; j++) verts = verts.subspan(runs[k + j] & 0xFFFFFF);
         k += done;
     }
+}
+
+static u64 hashVerts(const u8* v, std::size_t n);
+
+GpuRenderer::PackedVariant& GpuRenderer::packedVariant(const GxState& st, const GxVtxBlock& b) {
+    if (mPackedFrame != mFrameSerial) evictPacked();
+    u32 type0, xtier;
+    xfLayout(st, type0, xtier);
+    const auto [it, added] = mPacked.try_emplace((b.id << 16) | (type0 << 8) | xtier);
+    PackedVariant& v = it->second;
+    v.lastFrame = mFrameSerial;
+    if (added) {
+        const u32 n = static_cast<u32>(b.runs.size());
+        v.fits = planGpuXf(st, b.runs.data(), n, b.verts(), v.plan, false) == n;
+        if (v.fits) {
+            v.raw.resize(std::size_t(b.count) * v.plan.stride());
+            packGpuXf(v.plan, b.verts(), v.raw.data());
+            makeBoxes(b, v);
+            v.hash = hashVerts(v.raw.data(), v.raw.size());
+        }
+        mPackedBytes += v.bytes();
+    }
+    return v;
+}
+
+// At a new frame: over budget (G2C_VTXPACK_MB, default 64), the variants not used in the last two
+// frames go.
+void GpuRenderer::evictPacked() {
+    mPackedFrame = mFrameSerial;
+    static const std::size_t budget = [] {
+        const char* e = std::getenv("G2C_VTXPACK_MB");
+        return static_cast<std::size_t>(e ? std::strtoull(e, nullptr, 10) : 64) << 20;
+    }();
+    if (mPackedBytes <= budget) return;
+    for (auto it = mPacked.begin(); it != mPacked.end();) {
+        if (it->second.lastFrame + 2 < mFrameSerial && it->second.heapSerial != kUnrecorded) {
+            if (it->second.heapOff != kNoHeap) heapRetire(it->second);
+            mPackedBytes -= it->second.bytes();
+            it = mPacked.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+// Whether every vertex of a block lies inside the near and far planes: planGpuXf's test.
+bool GpuRenderer::exactFits(const GxState& st, const GxVtxBlock& b) {
+    const bool ortho = st.xfReg[0x26] != 0;
+    const f32 p4 = st.xfRegF(0x24), p5 = st.xfRegF(0x25);
+    u32 lastIdx = ~0u;
+    f32 m2[4] = {};
+    for (const GxVertex& v : b.verts()) {
+        if (v.pnmtx != lastIdx) {
+            const u32 at = v.pnmtx * 4u;
+            for (u32 k = 0; k < 4; k++) m2[k] = st.xfMemF(at + 8 + k);
+            lastIdx = v.pnmtx;
+        }
+        if (depthWhy(m2, v.pos, p4, p5, ortho)) return false;
+    }
+    return true;
+}
+
+void GpuRenderer::makeBoxes(const GxVtxBlock& b, PackedVariant& v) {
+    for (u32 s = 0; s < v.plan.nPos; s++) {
+        v.boxOk[s] = true;
+        for (u32 k = 0; k < 3; k++) v.box[s][k] = FLT_MAX, v.box[s][3 + k] = -FLT_MAX;
+    }
+    for (const GxVertex& x : b.verts()) {
+        const u32 s = v.plan.posSlot[x.pnmtx & 63];
+        if (x.pnmtx >= 64) v.boxOk[s] = false;
+        for (u32 k = 0; k < 3; k++) {
+            if (!std::isfinite(x.pos[k])) v.boxOk[s] = false;
+            v.box[s][k] = std::min(v.box[s][k], x.pos[k]);
+            v.box[s][3 + k] = std::max(v.box[s][3 + k], x.pos[k]);
+        }
+    }
+}
+
+// Whether every vertex of a packed block is surely inside the near and far planes, from the box of
+// each position matrix's vertices: in double, with margins several times the worst rounding of the
+// single-precision test of depthWhy (MSVC x64 emits no FMA without /arch:AVX2; keep /fp:precise if
+// that is ever turned on). False: not sure, so the exact test runs.
+bool GpuRenderer::boxFits(const GxState& st, const PackedVariant& v) {
+    const bool ortho = st.xfReg[0x26] != 0;
+    const double p4 = st.xfRegF(0x24), p5 = st.xfRegF(0x25);
+    const double k = static_cast<double>(1.0f - 1e-7f);
+    constexpr double kEps = 1.0 / (1 << 20), kHuge = 1e30;
+    for (u32 s = 0; s < v.plan.nPos; s++) {
+        if (!v.boxOk[s]) return false;
+        const u32 at = v.plan.posIdx[s] * 4 + 8;  // row 2 of the position matrix
+        const double a = st.xfMemF(at), b = st.xfMemF(at + 1), c = st.xfMemF(at + 2), d = st.xfMemF(at + 3);
+        const f32* const x = v.box[s];
+        const double lo = d + std::min(a * x[0], a * x[3]) + std::min(b * x[1], b * x[4]) + std::min(c * x[2], c * x[5]);
+        const double hi = d + std::max(a * x[0], a * x[3]) + std::max(b * x[1], b * x[4]) + std::max(c * x[2], c * x[5]);
+        const double m = std::fabs(d) + std::fabs(a) * std::max(std::fabs(x[0]), std::fabs(x[3])) + std::fabs(b) * std::max(std::fabs(x[1]), std::fabs(x[4])) +
+                         std::fabs(c) * std::max(std::fabs(x[2]), std::fabs(x[5]));
+        const double vlo = lo - m * kEps, vhi = hi + m * kEps;  // every float vz lies in between
+        const double vmax = std::max(std::fabs(vlo), std::fabs(vhi));
+        const double e = kEps * (std::fabs(p4) * vmax + std::fabs(p5) + vmax + 1.0);
+        const double f0 = p4 * vlo + p5, f1 = p4 * vhi + p5;
+        const double g0 = k * f0 + (ortho ? 1.0 : -vlo), g1 = k * f1 + (ortho ? 1.0 : -vhi);
+        // (a non-finite input fails the bounds; bounded like this, no float step overflows)
+        const bool bounded = m < kHuge && std::fabs(p4) * vmax < kHuge && std::fabs(p5) < kHuge;
+        if (!(bounded && (ortho || vhi <= -2e-7) && std::max(f0, f1) <= -e && std::min(g0, g1) >= e)) return false;
+    }
+    return true;
+}
+
+u32 GpuRenderer::heapAlloc(u32 size, u32 align) {
+    for (auto it = mHeapFree.begin(); it != mHeapFree.end(); ++it) {
+        const u32 start = it->first, end = start + it->second, off = (start + align - 1) / align * align;
+        if (off + size > end) continue;
+        mHeapFree.erase(it);
+        if (off > start) mHeapFree.emplace(start, off - start);
+        if (end > off + size) mHeapFree.emplace(off + size, end - off - size);
+        mHeapLive += size;
+        return off;
+    }
+    return kNoHeap;
+}
+
+void GpuRenderer::heapFree(u32 off, u32 size) {
+    mHeapLive -= size;
+    auto next = mHeapFree.lower_bound(off);
+    if (next != mHeapFree.end() && off + size == next->first) size += next->second, next = mHeapFree.erase(next);
+    if (next != mHeapFree.begin()) {
+        const auto prev = std::prev(next);
+        if (prev->first + prev->second == off) {
+            prev->second += size;
+            return;
+        }
+    }
+    mHeapFree.emplace(off, size);
+}
+
+void GpuRenderer::heapRetire(PackedVariant& v) {
+    mHeapRetired.push_back({v.heapSerial, v.heapOff, heapRound(v.raw.size())});
+    v.heapOff = kNoHeap;
+}
+
+// The frame's last picture is recorded: the variants its draws read from the heap are free to go once the
+// GPU is done with the command buffers so far (the last picture's is the latest or still pending).
+void GpuRenderer::heapFrameEnd() {
+    for (PackedVariant* v : mHeapFrameUsed) v->heapSerial = mCmdSerial;
+    mHeapFrameUsed.clear();
+}
+
+void GpuRenderer::heapReclaim() {
+    std::size_t kept = 0;
+    for (const HeapRange& r : mHeapRetired) {
+        if (r.serial <= mGpuDoneSerial) heapFree(r.off, r.size);
+        else mHeapRetired[kept++] = r;
+    }
+    mHeapRetired.resize(kept);
+}
+
+// A bigger vertex heap (from 32 MB up to G2C_VTXHEAP_MB, default 128), empty: what was in it is
+// uploaded again when next drawn. Only while no recorded draw points into the old one.
+bool GpuRenderer::heapGrow(u32 need) {
+    mHeapWantGrow = false;
+    static const u64 most = [] {
+        const char* e = std::getenv("G2C_VTXHEAP_MB");
+        return std::min<u64>(e ? std::strtoull(e, nullptr, 10) : 128, 2048) << 20;
+    }();
+    u64 want = mHeapSize ? u64(mHeapSize) * 2 : 32u << 20;
+    while (want < need) want *= 2;
+    want = std::min(want, most);
+    if (want <= mHeapSize || want < need) return false;
+    SDL_GPUBufferCreateInfo bi{};
+    bi.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+    bi.size = static_cast<Uint32>(want);
+    SDL_GPUBuffer* const bigger = SDL_CreateGPUBuffer(mDev, &bi);
+    if (!bigger) return false;
+    if (mVtxHeap) SDL_ReleaseGPUBuffer(mDev, mVtxHeap);  // SDL frees it once the GPU is done with it
+    mVtxHeap = bigger, mHeapSize = static_cast<u32>(want);
+    mHeapFree.clear();
+    mHeapFree.emplace(0, mHeapSize);
+    mHeapRetired.clear();
+    mHeapUploads.clear();  // (every variant is out of the heap: drawn again, it is placed and queued again)
+    mHeapLive = 0;
+    for (auto& [k, v] : mPacked) v.heapOff = kNoHeap;
+    return true;
+}
+
+// Puts a packed variant into the vertex heap (uploaded by the next flush) unless it is there. False
+// when there is no room for it: it is copied into the segment's raw bytes this time.
+bool GpuRenderer::heapPlace(PackedVariant& v) {
+    if (v.heapOff != kNoHeap) return true;
+    const u32 size = heapRound(v.raw.size());
+    if (mHeapWantGrow && mHeapUsed.empty() && mHeapFrameUsed.empty()) heapGrow(size);
+    // With G2C_VB_ONCE the draw's first vertex is a whole number of strides into the heap.
+    const u32 align = vbOnce() ? v.plan.stride() : 1;
+    u32 off = heapAlloc(size, align);
+    if (off == kNoHeap) {
+        // Regions the GPU is done with; and, once a frame, those of variants not drawn in the last two.
+        if (mHeapSweep != mFrameSerial) {
+            mHeapSweep = mFrameSerial;
+            for (auto& [k, o] : mPacked) {
+                if (o.heapOff != kNoHeap && o.lastFrame + 2 < mFrameSerial && o.heapSerial != kUnrecorded) heapRetire(o);
+            }
+        }
+        heapReclaim();
+        off = heapAlloc(size, align);
+    }
+    if (off == kNoHeap) {
+        if (!mHeapUsed.empty() || !mHeapFrameUsed.empty()) mHeapWantGrow = true;  // recorded draws point into it: after the flush (the frame)
+        else if (heapGrow(size)) off = heapAlloc(size, align);
+    }
+    if (off == kNoHeap) return false;
+    v.heapOff = off;
+    mHeapUploads.push_back(&v);
+    return true;
+}
+
+// G2C_VTXPACK_VERIFY=1: the packed copy must be what planning and packing the block now give: the
+// same answer whether it fits, the same slots and the same raw bytes (the indices come from the same
+// runs through the same code).
+void GpuRenderer::checkPacked(const GxState& st, const GxVtxBlock& b, const PackedVariant& v, bool fits) {
+    const u32 n = static_cast<u32>(b.runs.size());
+    GpuXfPlan pl;
+    const u64 zero = cpuXfZeroMtx;
+    const bool want = planGpuXf(st, b.runs.data(), n, b.verts(), pl, true) == n;
+    cpuXfZeroMtx = zero;
+    bool bad = want != fits;
+    if (!bad && fits) {
+        bad = pl.nPos != v.plan.nPos || pl.nTex != v.plan.nTex || pl.type0 != v.plan.type0 || pl.xtier != v.plan.xtier ||
+              std::memcmp(pl.posIdx, v.plan.posIdx, pl.nPos * 4) != 0 || std::memcmp(pl.texIdx, v.plan.texIdx, pl.nTex * 4) != 0;
+        if (!bad) {
+            std::vector<u8> raw(std::size_t(b.count) * pl.stride());
+            packGpuXf(pl, b.verts(), raw.data());
+            bad = raw.size() != v.raw.size() || std::memcmp(raw.data(), v.raw.data(), raw.size()) != 0;
+        }
+    }
+    if (bad && packMismatches++ < 20 && log) {
+        char t[160];
+        std::snprintf(t, sizeof(t), "[gpu] packed vertex mismatch: block %llu, %u vertices, fits %d, packed says %d", static_cast<unsigned long long>(b.id),
+                      b.count, want ? 1 : 0, fits ? 1 : 0);
+        log(t);
+    }
+}
+
+// A block of the vertex cache (a display list's primitives, decoded once): its raw vertices are
+// packed once per texgen layout and copied on every draw after that. Whatever the packed copy does
+// not cover goes through drawRuns, exactly as before (G2C_VTXPACK=0: everything).
+void GpuRenderer::drawBlock(const GxState& st, const std::shared_ptr<const GxVtxBlock>& b) {
+    const u32 n = static_cast<u32>(b->runs.size());
+    static const bool off = [] {
+        // (the per-draw debug tools count and log draw() calls)
+        for (const char* name : {"G2C_XF_RANGE", "G2C_XF_ONLY", "G2C_XF_SET", "G2C_XF_CPU_IF", "G2C_XF_VERIFY", "G2C_XF_LOGFRAME", "G2C_XF_DLOG",
+                                 "G2C_DRAWLOG", "G2C_DRAWLOG_VI"}) {
+            if (std::getenv(name)) return true;
+        }
+        const char* e = std::getenv("G2C_VTXPACK");
+        return e && std::string(e) == "0";
+    }();
+    static const bool verify = std::getenv("G2C_VTXPACK_VERIFY") != nullptr;
+    static const bool heap = [] {
+        const char* e = std::getenv("G2C_VTXHEAP");
+        const char* d = std::getenv("G2C_RAW_DIRECT");  // (=0: raw vertices through mRaw, read back by tools)
+        return !(e && std::string(e) == "0") && !(d && std::string(d) == "0");
+    }();
+    static const bool boxes = [] {
+        const char* e = std::getenv("G2C_VTXBOX");
+        return !(e && std::string(e) == "0");
+    }();
+    if (off || !mGpuXf || !b->reused || (mCapturing && replayOld())) {
+        drawRuns(st, b->runs.data(), n, b->verts());
+        return;
+    }
+    if (!prepareDraw(st)) return;
+    {
+        prof::FineScope psDraw(prof::GxDraw);
+        prof::FineScope psXf(prof::GxXform);
+        PackedVariant& v = packedVariant(st, *b);
+        bool fits = v.fits;
+        if (!fits) {
+            packFallSlots++;
+        } else if (!gpuClipOn()) {
+            bool sure = false;
+            if (boxes) boxTests++, sure = boxFits(st, v), boxSure += sure ? 1 : 0;
+            if (!sure && !exactFits(st, *b)) fits = false, packFallDepth++;
+        }
+        if (verify) checkPacked(st, *b, v, fits);
+        if (fits) {
+            packHits++;
+            u32 at = kNoHeap;
+            // (recorded for Monitor mode, the vertices go in the pass's raw bytes, unless G2C_REPLAY_HEAP and the
+            // match key reads none: they are in the heap, held until the frame's last picture is drawn)
+            const bool rec = mCapturing && !mReplaying && heapRecOn() && gpuClipOn() && v.hash != 0;
+            if (heap && ((!mCapturing && !mReplaying) || rec) && heapPlace(v)) {
+                at = v.heapOff;
+                if (v.heapSerial != kUnrecorded) v.heapSerial = kUnrecorded, (rec ? mHeapFrameUsed : mHeapUsed).push_back(&v);
+            }
+            emitGpuXf(st, v.plan, b->runs.data(), n, b->verts(), v.raw.data(), mCache.draw, mFrameDrawIdx++, at, v.hash);
+            return;
+        }
+    }
+    drawRuns(st, b->runs.data(), n, b->verts());
 }
 
 void GpuRenderer::draw(const GxState& st, GxPrim prim, GxVertices verts) {
@@ -1437,9 +2029,100 @@ void GpuRenderer::drawLinesPoints(const GxState& st, GxPrim prim, GxVertices ver
     mDraws.push_back(d);
 }
 
+// Matrix slots (in order of first use over the runs; at most 10 position and 10 texture matrices) and
+// the raw vertex layout of a GPU-XF draw. Returns the largest k such that runs[0..k) fit, 0 when
+// runs[0] needs the CPU path (pl.why). checkDepth: every vertex against the near and far planes too.
+u32 GpuRenderer::planGpuXf(const GxState& st, const u32* runs, u32 runCount, GxVertices verts, GpuXfPlan& pl, bool checkDepth) {
+    // Matrix slots used by this draw.
+    std::memset(pl.posSlot, 0xFF, sizeof(pl.posSlot));
+    std::memset(pl.texSlot, 0xFF, sizeof(pl.texSlot));
+    xfLayout(st, pl.type0, pl.xtier);
+    const u32 type0 = pl.type0;
+    u32 nPos = 0, nTex = 0;
+    // One pass: matrix slots, and whether any vertex crosses the near/far planes. That geometry needs
+    // real clipping before the perspective divide, which the GPU cannot do with depth clipping off,
+    // so those draws (like ones with too many matrices) take the CPU path.
+    const bool ortho = st.xfReg[0x26] != 0;
+    const f32 p4 = st.xfRegF(0x24), p5 = st.xfRegF(0x25);
+    u32 lastIdx = ~0u;
+    f32 m2[4] = {};
+    // Run by run: a run that does not fit ends the batch here, with its slots taken back.
+    std::size_t at = 0;
+    u32 why = 0;  // why a run doesn't fit (cpuXfWhy): 1 matrices, 2 texture matrices, 3 at or behind the eye, 4 past far, 5 before near
+    const bool depth = checkDepth && !gpuClipOn();
+    for (u32 r = 0; r < runCount; r++) {
+        const std::size_t end = at + (runs[r] & 0xFFFFFF);
+        const u32 pos0 = nPos, tex0 = nTex;
+        bool fits = true;
+        for (std::size_t i = at; i < end && fits; i++) {
+            const GxVertex& v = verts[i];
+            const u32 p = v.pnmtx & 63;
+            if (pl.posSlot[p] == 0xFF) {
+                if (nPos == 10) { fits = false, why = 1; break; }
+                pl.posSlot[p] = static_cast<u8>(nPos);
+                pl.posIdx[nPos++] = p;
+            }
+            for (u32 m = type0; m; m &= m - 1) {
+                const u32 t = v.texmtx[std::countr_zero(m)] & 63;
+                if (pl.texSlot[t] == 0xFF) {
+                    if (nTex == 10) { fits = false, why = 2; break; }
+                    pl.texSlot[t] = static_cast<u8>(nTex);
+                    pl.texIdx[nTex++] = t;
+                }
+            }
+            if (!fits) break;
+            if (!depth) continue;
+            if (v.pnmtx != lastIdx) {
+                const u32 b = v.pnmtx * 4u;
+                for (u32 k = 0; k < 4; k++) m2[k] = st.xfMemF(b + 8 + k);
+                lastIdx = v.pnmtx;
+            }
+            if (const u32 w = depthWhy(m2, v.pos, p4, p5, ortho)) {
+                fits = false, why = w;
+                if (w == 3) {  // (stats) a zero position matrix: the whole draw collapsed onto the eye
+                    bool zero = true;
+                    for (u32 k = 0; k < 12 && zero; k++) zero = st.xfMem[(v.pnmtx * 4u + k) & 0xFFF] == 0;
+                    if (zero) cpuXfZeroMtx++;
+                }
+            }
+        }
+        if (!fits) {
+            for (u32 i = pos0; i < nPos; i++) pl.posSlot[pl.posIdx[i]] = 0xFF;
+            for (u32 i = tex0; i < nTex; i++) pl.texSlot[pl.texIdx[i]] = 0xFF;
+            nPos = pos0, nTex = tex0;
+            runCount = r;
+            break;
+        }
+        at = end;
+    }
+    pl.nPos = nPos, pl.nTex = nTex, pl.nVerts = static_cast<u32>(at), pl.why = why;
+    return runCount;
+}
+
+// The raw vertices of a planned GPU-XF draw (pl.stride() bytes each).
+void GpuRenderer::packGpuXf(const GpuXfPlan& pl, GxVertices verts, u8* o) {
+    const u32 type0 = pl.type0, ntex = pl.ntex(), stride = pl.stride();
+    for (const GxVertex& v : verts) {
+        std::memcpy(o, v.pos, 12);
+        std::memcpy(o + 12, v.nrm, 12);
+        std::memcpy(o + 24, v.col[0], 4);
+        std::memcpy(o + 28, v.col[1], 4);
+        o[32] = pl.posSlot[v.pnmtx & 63];
+        o[33] = v.hasNormal ? 1 : 0;
+        o[34] = o[35] = 0;
+        u8 slots[8] = {};  // type0 only has bits below numGens
+        for (u32 m = type0; m; m &= m - 1) {
+            const u32 g = std::countr_zero(m);
+            slots[g] = pl.texSlot[v.texmtx[g] & 63];
+        }
+        std::memcpy(o + 36, slots, 8);
+        if (ntex) std::memcpy(o + 44, v.tex, ntex * 8);
+        o += stride;
+    }
+}
+
 u32 GpuRenderer::drawGpuXf(const GxState& st, const u32* runs, u32 runCount, GxVertices verts, Draw d) {
     prof::FineScope ps(prof::GxXform);
-    const GxPrim prim = static_cast<GxPrim>(runs[0] >> 24);  // for the debug logs
     // G2C_XF_CPU_IF=dual|lit (debug): send those draws through the CPU transform instead.
     static const int cpuIf = [] {
         const char* e = std::getenv("G2C_XF_CPU_IF");
@@ -1482,95 +2165,25 @@ u32 GpuRenderer::drawGpuXf(const GxState& st, const u32* runs, u32 runCount, GxV
     if (!onlySet.empty() && std::find(onlySet.begin(), onlySet.end(), drawIdx) == onlySet.end()) return false;
     if (cpuIf == 1 && (st.xfReg[0x12] & 1)) return false;
     if (cpuIf == 2 && ((st.xfReg[0x0E] | st.xfReg[0x0F] | st.xfReg[0x10] | st.xfReg[0x11]) & 2)) return false;
-    // Matrix slots used by this draw.
-    u8 posSlot[64], texSlot[64];
-    std::memset(posSlot, 0xFF, sizeof(posSlot));
-    std::memset(texSlot, 0xFF, sizeof(texSlot));
-    u32 posIdx[10], texIdx[10], nPos = 0, nTex = 0;
+    GpuXfPlan pl;
+    const u32 done = planGpuXf(st, runs, runCount, verts, pl, true);
+    if (done == 0) {
+        cpuXfWhy[pl.why]++;
+        return 0;
+    }
+    emitGpuXf(st, pl, runs, done, verts.first(pl.nVerts), nullptr, d, drawIdx);
+    return done;
+}
+
+// Records a planned GPU-XF draw of runs[0..runCount): the XF blocks, the merge with the previous
+// draw, the raw vertices (packed from `verts`, or copied from `packed`) and the indices.
+void GpuRenderer::emitGpuXf(const GxState& st, const GpuXfPlan& pl, const u32* runs, u32 runCount, GxVertices verts, const u8* packed, Draw d, u32 drawIdx,
+                           u32 heapOff, u64 vtxHash) {
+    const GxPrim prim = static_cast<GxPrim>(runs[0] >> 24);  // for the debug logs
     const u32 numGens = std::min<u32>(st.xfReg[0x3F] & 0xF, 8);
-    u32 type0 = 0, maxRaw = 0;
-    for (u32 g = 0; g < numGens; g++) {
-        const u32 info = st.xfReg[0x40 + g];
-        const u32 type = (info >> 4) & 7, row = (info >> 7) & 31;
-        if (type == 0) type0 |= 1u << g;
-        if (row >= 5 && row <= 12) maxRaw = std::max(maxRaw, row - 4);
-    }
-    // One pass: matrix slots, and whether any vertex crosses the near/far planes. That geometry needs
-    // real clipping before the perspective divide, which the GPU cannot do with depth clipping off,
-    // so those draws (like ones with too many matrices) take the CPU path.
-    {
-        const bool ortho = st.xfReg[0x26] != 0;
-        const f32 p4 = st.xfRegF(0x24), p5 = st.xfRegF(0x25);
-        u32 lastIdx = ~0u;
-        f32 m2[4] = {};
-        // Run by run: a run that does not fit ends the batch here, with its slots taken back.
-        std::size_t at = 0;
-        u32 why = 0;  // why a run doesn't fit (cpuXfWhy): 1 matrices, 2 texture matrices, 3 at or behind the eye, 4 past far, 5 before near
-        // G2C_GPU_CLIP=1 (trial, PERF_PLAN step 15): draws that cross the near or far plane or reach
-        // behind the eye stay on the GPU too, clipped there by the vertex shader's clip distances
-        // (the same bounds), instead of being clipped on the CPU. Pixels along the cut can differ.
-        static const bool gpuClip = [] {
-            const char* e = std::getenv("G2C_GPU_CLIP");
-            return e && e[0] == '1';
-        }();
-        for (u32 r = 0; r < runCount; r++) {
-            const std::size_t end = at + (runs[r] & 0xFFFFFF);
-            const u32 pos0 = nPos, tex0 = nTex;
-            bool fits = true;
-            for (std::size_t i = at; i < end && fits; i++) {
-                const GxVertex& v = verts[i];
-                const u32 p = v.pnmtx & 63;
-                if (posSlot[p] == 0xFF) {
-                    if (nPos == 10) { fits = false, why = 1; break; }
-                    posSlot[p] = static_cast<u8>(nPos);
-                    posIdx[nPos++] = p;
-                }
-                for (u32 m = type0; m; m &= m - 1) {
-                    const u32 t = v.texmtx[std::countr_zero(m)] & 63;
-                    if (texSlot[t] == 0xFF) {
-                        if (nTex == 10) { fits = false, why = 2; break; }
-                        texSlot[t] = static_cast<u8>(nTex);
-                        texIdx[nTex++] = t;
-                    }
-                }
-                if (!fits) break;
-                if (gpuClip) continue;
-                if (v.pnmtx != lastIdx) {
-                    const u32 b = v.pnmtx * 4u;
-                    for (u32 k = 0; k < 4; k++) m2[k] = st.xfMemF(b + 8 + k);
-                    lastIdx = v.pnmtx;
-                }
-                const f32 vz = m2[0] * v.pos[0] + m2[1] * v.pos[1] + m2[2] * v.pos[2] + m2[3];
-                const f32 cz = p4 * vz + p5, cw = ortho ? 1.0f : -vz;
-                const f32 z = cz * (1.0f - 1e-7f);
-                if (!(cw >= 1e-7f)) {
-                    fits = false, why = 3;
-                    // (stats) a zero position matrix: the whole draw collapsed onto the eye
-                    bool zero = true;
-                    for (u32 k = 0; k < 12 && zero; k++) zero = st.xfMem[(v.pnmtx * 4u + k) & 0xFFF] == 0;
-                    if (zero) cpuXfZeroMtx++;
-                }
-                else if (!(-z >= 0.0f)) fits = false, why = 4;
-                else if (!(z + cw >= 0.0f)) fits = false, why = 5;
-            }
-            if (!fits) {
-                for (u32 i = pos0; i < nPos; i++) posSlot[posIdx[i]] = 0xFF;
-                for (u32 i = tex0; i < nTex; i++) texSlot[texIdx[i]] = 0xFF;
-                nPos = pos0, nTex = tex0;
-                runCount = r;
-                break;
-            }
-            at = end;
-        }
-        if (runCount == 0) {
-            cpuXfWhy[why]++;
-            return 0;
-        }
-        verts = verts.first(at);
-    }
-    const u32 xtier = maxRaw == 0 ? 0 : maxRaw <= 2 ? 1 : maxRaw <= 4 ? 2 : 3;
-    const u32 ntex = xtier == 0 ? 0 : xtier == 1 ? 2 : xtier == 2 ? 4 : 8;
-    const u32 stride = 44 + ntex * 8;
+    const u32 nPos = pl.nPos, nTex = pl.nTex, xtier = pl.xtier, ntex = pl.ntex(), stride = pl.stride();
+    const u32* const posIdx = pl.posIdx;
+    const u32* const texIdx = pl.texIdx;
     u32* cursor = nullptr;
     auto pushRow = [&](const u32* w) { std::memcpy(cursor, w, 16), cursor += 4; };
     auto pushF = [&](f32 a, f32 b, f32 c, f32 e) {
@@ -1663,6 +2276,7 @@ u32 GpuRenderer::drawGpuXf(const GxState& st, const u32* runs, u32 runCount, GxV
     }
 
     d.gpuXf = true;
+    d.inHeap = heapOff != kNoHeap;
     d.pipeKey = (d.pipeKey & ~(3u << 18)) | kGpuXfKey | (xtier << 21);
     static const u32 boundsDbg = std::getenv("G2C_XF_BOUNDS") ? 1u : 0u;
     const u32 hdr[8] = {matRow, nPos, nTex, postRel, mXfRegsRow, matRows, boundsDbg, 0};
@@ -1671,30 +2285,22 @@ u32 GpuRenderer::drawGpuXf(const GxState& st, const u32* runs, u32 runCount, GxV
     // Merge with the previous draw when only the vertices differ.
     Draw* prev = mDraws.empty() ? nullptr : &mDraws.back();
     static const bool noMerge = std::getenv("G2C_XF_NOMERGE") != nullptr;
-    const bool merge = !noMerge && prev && prev->gpuXf && prev->pipeKey == d.pipeKey && prev->uniform == d.uniform && std::memcmp(prev->sc, d.sc, sizeof(d.sc)) == 0 &&
+    const bool merge = !noMerge && prev && prev->gpuXf && !prev->inHeap && !d.inHeap && prev->pipeKey == d.pipeKey && prev->uniform == d.uniform &&
+                       std::memcmp(prev->sc, d.sc, sizeof(d.sc)) == 0 &&
                        std::memcmp(prev->tex, d.tex, sizeof(d.tex)) == 0 && std::memcmp(prev->sampler, d.sampler, sizeof(d.sampler)) == 0 &&
                        std::memcmp(prev->xfHdr, d.xfHdr, sizeof(d.xfHdr)) == 0 && prev->rawOff + prev->vtxCount * stride == rawSize();
     const u32 base = merge ? prev->vtxCount : 0;
 
     // Raw vertices.
+    if (!d.inHeap && !merge && vbOnce()) {  // G2C_VB_ONCE: the first vertex is a whole number of strides into the raw bytes
+        const std::size_t pad = (stride - rawSize() % stride) % stride;
+        if (pad) std::memset(rawAppend(pad), 0, pad);
+    }
     const std::size_t rawStart = rawSize();
-    u8* o = rawAppend(verts.size() * stride);
-    for (const GxVertex& v : verts) {
-        std::memcpy(o, v.pos, 12);
-        std::memcpy(o + 12, v.nrm, 12);
-        std::memcpy(o + 24, v.col[0], 4);
-        std::memcpy(o + 28, v.col[1], 4);
-        o[32] = posSlot[v.pnmtx & 63];
-        o[33] = v.hasNormal ? 1 : 0;
-        o[34] = o[35] = 0;
-        u8 slots[8] = {};  // type0 only has bits below numGens
-        for (u32 m = type0; m; m &= m - 1) {
-            const u32 g = std::countr_zero(m);
-            slots[g] = texSlot[v.texmtx[g] & 63];
-        }
-        std::memcpy(o + 36, slots, 8);
-        if (ntex) std::memcpy(o + 44, v.tex, ntex * 8);
-        o += stride;
+    if (!d.inHeap) {
+        u8* const o = rawAppend(verts.size() * stride);
+        if (packed) std::memcpy(o, packed, verts.size() * stride);
+        else packGpuXf(pl, verts, o);
     }
     // Indices (triangle lists in the same order as the CPU path); no primitive makes more than one
     // triangle per vertex.
@@ -1918,17 +2524,22 @@ u32 GpuRenderer::drawGpuXf(const GxState& st, const u32* runs, u32 runCount, GxV
         log(b2);
     }
     if (merge) {
+        prev->vtxHash = 0;  // more vertices than the variant's
         prev->vtxCount += static_cast<u32>(verts.size());
         prev->idxCount += nIdx;
     } else {
-        d.rawOff = static_cast<u32>(rawStart);
+        d.rawOff = d.inHeap ? heapOff : static_cast<u32>(rawStart);
+        d.vtxHash = packed ? vtxHash : 0;
+        if (mDrawRow) {  // the shader reads these two rows (a merged draw shares its first draw's)
+            d.hdrRow = static_cast<u32>(mXfData.size() / 4);
+            mXfData.insert(mXfData.end(), d.xfHdr, d.xfHdr + 8);
+        }
         d.vtxCount = static_cast<u32>(verts.size());
         d.idxFirst = static_cast<u32>(idxStart);
         d.idxCount = nIdx;
         d.first = 0, d.count = 0;
         mDraws.push_back(d);
     }
-    return runCount;
 }
 
 void GpuRenderer::pushQuad(const Draw& proto, f32 x0, f32 y0, f32 x1, f32 y1, f32 z) {
@@ -1956,6 +2567,8 @@ SDL_GPUCommandBuffer* GpuRenderer::takeCmd() {
         return std::exchange(mPendingCmd, nullptr);
     }
     mPendingBytes = 0;
+    mUpCur = mVboCur = mIboCur = mXfCur = mRawUpCur = mRawVboCur = 0;  // the only place they reset: a fresh command buffer
+    mPendingSerial = ++mCmdSerial;
     return SDL_AcquireGPUCommandBuffer(mDev);
 }
 
@@ -1964,17 +2577,36 @@ void GpuRenderer::submitPending() {
     mPendingFlushes = 0;
 }
 
+namespace {
+u64 gHandTicks = 0, gHandCount = 0;  // command buffers handed to the graphics driver: time inside the call, and how many
+}
+
 void GpuRenderer::submit(SDL_GPUCommandBuffer* cmd) {
     const auto retire = [&] {
         SDL_ReleaseGPUFence(mDev, mInFlight.front().first);
         mInFlightBytes -= mInFlight.front().second;
         mInFlight.pop_front();
+        mGpuDoneSerial = std::max(mGpuDoneSerial, mInFlightSerial.front());
+        mInFlightSerial.pop_front();
     };
     while (!mInFlight.empty() && SDL_QueryGPUFence(mDev, mInFlight.front().first)) retire();
     const std::size_t bytes = std::exchange(mPendingBytes, 0);
+    const u64 handStart = prof::now();
     SDL_GPUFence* f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    gHandTicks += prof::now() - handStart, gHandCount++;  // (the frame rate log: the time inside the graphics driver)
     if (!f) return;
+    // A frame is about 6 command buffers, and each extra picture replays them all: with the limit of one
+    // frame's worth the render thread waited for the GPU inside every frame of two pictures or more
+    // (about 1 ms), and for 5 to 8 ms a frame whenever the GPU was a little slower for a moment (a laptop
+    // GPU's clock goes up and down), which took the extra picture away again every few seconds. So the
+    // limit is a frame's worth for each picture; the bytes held are limited as before.
+    // When pictures are taken away the limit only falls as the queue empties: falling at once made the
+    // render thread wait for a dozen command buffers in the frame that was already too slow (6 to 22 ms).
+    const std::size_t want = mInFlightFixed ? mInFlightMax : mInFlightMax * std::max<u32>(mPictures, 1);
+    mInFlightLimit = want >= mInFlightLimit ? want : std::max(want, std::min(mInFlightLimit, mInFlight.size() + 1));
+    const std::size_t most = mInFlightLimit;
     mInFlight.emplace_back(f, bytes);
+    mInFlightSerial.push_back(mPendingSerial);
     mInFlightBytes += bytes;
     const std::size_t n = mInFlight.size(), mb = mInFlightBytes >> 20;
     if (n > mInFlightPeak || mb >= mHeldPeak + 128) {
@@ -1983,10 +2615,10 @@ void GpuRenderer::submit(SDL_GPUCommandBuffer* cmd) {
         mInFlightPeak = std::max(mInFlightPeak, n), mHeldPeak = std::max(mHeldPeak, mb);
         if (log && more) {
             log("[gpu] " + std::to_string(n) + " command buffers in flight holding " + std::to_string(mb) + " MB (the most so far; the render thread waits past " +
-                (mInFlightMax ? std::to_string(mInFlightMax) : std::string("any number")) + " or " + (mHeldMax ? std::to_string(mHeldMax >> 20) + " MB)" : "any size)"));
+                (most ? std::to_string(most) : std::string("any number")) + " or " + (mHeldMax ? std::to_string(mHeldMax >> 20) + " MB)" : "any size)"));
         }
     }
-    while (!mInFlight.empty() && ((mInFlightMax && mInFlight.size() > mInFlightMax) || (mHeldMax && mInFlightBytes > mHeldMax))) {
+    while (!mInFlight.empty() && ((most && mInFlight.size() > most) || (mHeldMax && mInFlightBytes > mHeldMax))) {
         {
             prof::Scope ps(prof::GpuWait);
             SDL_WaitForGPUFences(mDev, true, &mInFlight.front().first, 1);
@@ -2027,14 +2659,10 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
         drawRecorded();
         job = nullptr;  // done with its pass
     }
-    const u32 carried = mPendingFlushes;
-    SDL_GPUCommandBuffer* cmd = takeCmd();
-    if (!cmd) {
-        if (log) log(std::string("[gpu] SDL_AcquireGPUCommandBuffer: ") + SDL_GetError());
-        return;
-    }
+    std::size_t heapBytes = 0;
+    for (const PackedVariant* v : mHeapUploads) heapBytes += v->raw.size();
     // A segment recorded straight into mRawUp: unmap it; it is copied to mRawVbo below.
-    const std::size_t directBytes = mRawMap ? mRawSize : 0;
+    const std::size_t directBytes = mRawMap ? mRawSize : 0, rawUpBase = mRawBase;
     const bool rawLost = mRawLost;
     if (rawLost) mRawLost = false, mRawSize = 0;
     if (mRawMap) {
@@ -2042,14 +2670,6 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
         mRawMap = nullptr;
         mRawPeak = std::max(mRawPeak, mRawSize);
         mRawSize = 0;
-        if (directBytes > mRawVboSize) {
-            if (mRawVbo) SDL_ReleaseGPUBuffer(mDev, mRawVbo);
-            mRawVboSize = static_cast<u32>(std::max<std::size_t>(directBytes * 2, 4u << 20));
-            SDL_GPUBufferCreateInfo bi{};
-            bi.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
-            bi.size = mRawVboSize;
-            mRawVbo = SDL_CreateGPUBuffer(mDev, &bi);
-        }
     }
     const std::size_t vOff = align512(mStage.size());
     std::size_t vBytes = 0;
@@ -2064,29 +2684,62 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
     const std::size_t vboBytes = rawOff + mRaw.size();
     const std::size_t iOff = align512(vOff + vboBytes), iBytes = mIdx.size() * 4;
     const std::size_t xOff = align512(iOff + iBytes), xBytes = mXfData.size() * 4;
-    const std::size_t total = xBytes ? xOff + xBytes : iBytes ? iOff + iBytes : vOff + vboBytes;
+    const std::size_t segment = xBytes ? xOff + xBytes : iBytes ? iOff + iBytes : vOff + vboBytes;
+    const std::size_t hOff = align512(segment), total = heapBytes ? hOff + heapBytes : segment;
+    // This flush's bytes go after the earlier flushes' in the pending command buffer's copy of each
+    // buffer; when they do not fit, that one is submitted and the buffers grow to hold a whole command
+    // buffer's worth (what the earlier flushes used and this one needs).
+    const auto alignTo = [](std::size_t v, std::size_t a) { return (v + a - 1) & ~(a - 1); };
+    const std::size_t upCum = alignTo(mPendingCmd ? mUpCur : 0, 512) + total, vboCum = alignTo(mPendingCmd ? mVboCur : 0, 16) + vboBytes,
+                      iboCum = alignTo(mPendingCmd ? mIboCur : 0, 4) + iBytes, xfCum = alignTo(mPendingCmd ? mXfCur : 0, 16) + xBytes,
+                      rawVboCum = alignTo(mPendingCmd ? mRawVboCur : 0, 16) + directBytes;
+    const bool spill = mPendingCmd && ((mUpCur && total && upCum > mUpSize) || (mVboCur && vboBytes && vboCum > mVboSize) ||
+                                       (mIboCur && iBytes && iboCum > mIboSize) || (mXfCur && xBytes && xfCum > mXfBufSize) ||
+                                       (mRawVboCur && directBytes && rawVboCum > mRawVboSize));
+    if (spill) submitPending();
+    const u32 carried = mPendingFlushes;
+    SDL_GPUCommandBuffer* cmd = takeCmd();
+    if (!cmd) {
+        if (log) log(std::string("[gpu] SDL_AcquireGPUCommandBuffer: ") + SDL_GetError());
+        return;
+    }
+    // The heap draws recorded since the last flush are in this command buffer.
+    for (PackedVariant* v : mHeapUsed) v->heapSerial = mPendingSerial;
+    mHeapUsed.clear();
+    const std::size_t upBase = alignTo(mUpCur, 512), vboBase = alignTo(mVboCur, 16), iboBase = alignTo(mIboCur, 4), xfBase = alignTo(mXfCur, 16);
+    const u32 xfRow = static_cast<u32>(xfBase / 16);
+    const std::size_t rawVboBase = alignTo(mRawVboCur, 16);
+    if (std::max(directBytes, spill ? rawVboCum : 0) > mRawVboSize) {
+        if (mRawVbo) SDL_ReleaseGPUBuffer(mDev, mRawVbo);
+        mRawVboSize = static_cast<u32>(std::max<std::size_t>(std::max(directBytes, spill ? rawVboCum : 0) * 2, 4u << 20));
+        SDL_GPUBufferCreateInfo bi{};
+        bi.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+        bi.size = mRawVboSize;
+        mRawVbo = SDL_CreateGPUBuffer(mDev, &bi);
+    }
     uploadBytes += total;
+    heapUploadBytes += heapBytes, uploadVertexBytes += heapBytes;
     drawsSubmitted += draws.size();
     uploadVertexBytes += vboBytes + directBytes, uploadIndexBytes += iBytes, uploadXfBytes += xBytes, uploadTextureBytes += mStage.size();
     if (total) {
-        if (total > mUpSize) {
+        if (std::max(total, spill ? upCum : 0) > mUpSize) {
             if (mUp) SDL_ReleaseGPUTransferBuffer(mDev, mUp);
-            mUpSize = static_cast<u32>(std::max<std::size_t>(total * 2, 8u << 20));
+            mUpSize = static_cast<u32>(std::max<std::size_t>(std::max(total, spill ? upCum : 0) * 2, 8u << 20));
             SDL_GPUTransferBufferCreateInfo tb{};
             tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
             tb.size = mUpSize;
             mUp = SDL_CreateGPUTransferBuffer(mDev, &tb);
         }
-        if (vboBytes > mVboSize) {
+        if (std::max(vboBytes, spill ? vboCum : 0) > mVboSize) {
             if (mVbo) SDL_ReleaseGPUBuffer(mDev, mVbo);
-            mVboSize = static_cast<u32>(std::max<std::size_t>(vboBytes * 2, 4u << 20));
+            mVboSize = static_cast<u32>(std::max<std::size_t>(std::max(vboBytes, spill ? vboCum : 0) * 2, 4u << 20));
             SDL_GPUBufferCreateInfo bi{};
             bi.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
             bi.size = mVboSize;
             mVbo = SDL_CreateGPUBuffer(mDev, &bi);
         }
         auto growBuffer = [&](SDL_GPUBuffer*& buf, u32& size, std::size_t need, SDL_GPUBufferUsageFlags usage) {
-            if (need <= size) return;
+            if (need <= size) return;  // (a buffer in use by the pending command buffer is never grown: see spill)
             if (buf) SDL_ReleaseGPUBuffer(mDev, buf);
             static const bool big = std::getenv("G2C_XF_BIGBUF") != nullptr;
             size = static_cast<u32>(std::max<std::size_t>(need * 2, big ? (64u << 20) : (1u << 20)));
@@ -2095,13 +2748,15 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
             bi.size = size;
             buf = SDL_CreateGPUBuffer(mDev, &bi);
         };
-        growBuffer(mIbo, mIboSize, iBytes, SDL_GPU_BUFFERUSAGE_INDEX);
-        growBuffer(mXfBuf, mXfBufSize, xBytes, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ);
-        u8* p = static_cast<u8*>(SDL_MapGPUTransferBuffer(mDev, mUp, true));
+        growBuffer(mIbo, mIboSize, std::max(iBytes, spill ? iboCum : 0), SDL_GPU_BUFFERUSAGE_INDEX);
+        growBuffer(mXfBuf, mXfBufSize, std::max(xBytes, spill ? xfCum : 0), SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ);
+        u8* p = static_cast<u8*>(SDL_MapGPUTransferBuffer(mDev, mUp, upBase == 0)) + upBase;
         if (!mRaw.empty()) std::memcpy(p + vOff + rawOff, mRaw.data(), mRaw.size());
         if (iBytes) std::memcpy(p + iOff, mIdx.data(), iBytes);
         if (xBytes) std::memcpy(p + xOff, mXfData.data(), xBytes);
         if (!mStage.empty()) std::memcpy(p, mStage.data(), mStage.size());
+        std::size_t hAt = hOff;
+        for (const PackedVariant* v : mHeapUploads) std::memcpy(p + hAt, v->raw.data(), v->raw.size()), hAt += v->raw.size();
         for (const Draw& d : mDraws) {
             if (d.gpuXf) continue;
             const u32 tier = (d.pipeKey >> 18) & 3, stride = 48 + (tier == 0 ? 2 : tier == 1 ? 4 : 8) * 12;
@@ -2115,7 +2770,7 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
         SDL_UnmapGPUTransferBuffer(mDev, mUp);
         SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
         for (const Upload& up : mUploads) {
-            SDL_GPUTextureTransferInfo src{mUp, static_cast<Uint32>(up.offset), up.w, up.h};
+            SDL_GPUTextureTransferInfo src{mUp, static_cast<Uint32>(upBase + up.offset), up.w, up.h};
             SDL_GPUTextureRegion dst{};
             dst.texture = up.tex;
             dst.mip_level = up.level;
@@ -2123,29 +2778,43 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
             SDL_UploadToGPUTexture(cp, &src, &dst, false);
         }
         if (vboBytes) {
-            SDL_GPUTransferBufferLocation src{mUp, static_cast<Uint32>(vOff)};
-            SDL_GPUBufferRegion dst{mVbo, 0, static_cast<Uint32>(vboBytes)};
-            SDL_UploadToGPUBuffer(cp, &src, &dst, true);
+            SDL_GPUTransferBufferLocation src{mUp, static_cast<Uint32>(upBase + vOff)};
+            SDL_GPUBufferRegion dst{mVbo, static_cast<Uint32>(vboBase), static_cast<Uint32>(vboBytes)};
+            SDL_UploadToGPUBuffer(cp, &src, &dst, vboBase == 0);
         }
         if (directBytes && mRawVbo) {
-            SDL_GPUTransferBufferLocation src{mRawUp, 0};
-            SDL_GPUBufferRegion dst{mRawVbo, 0, static_cast<Uint32>(directBytes)};
-            SDL_UploadToGPUBuffer(cp, &src, &dst, true);
+            SDL_GPUTransferBufferLocation src{mRawUp, static_cast<Uint32>(rawUpBase)};
+            SDL_GPUBufferRegion dst{mRawVbo, static_cast<Uint32>(rawVboBase), static_cast<Uint32>(directBytes)};
+            SDL_UploadToGPUBuffer(cp, &src, &dst, rawVboBase == 0);
         }
         if (iBytes) {
-            SDL_GPUTransferBufferLocation src{mUp, static_cast<Uint32>(iOff)};
-            SDL_GPUBufferRegion dst{mIbo, 0, static_cast<Uint32>(iBytes)};
-            SDL_UploadToGPUBuffer(cp, &src, &dst, true);
+            SDL_GPUTransferBufferLocation src{mUp, static_cast<Uint32>(upBase + iOff)};
+            SDL_GPUBufferRegion dst{mIbo, static_cast<Uint32>(iboBase), static_cast<Uint32>(iBytes)};
+            SDL_UploadToGPUBuffer(cp, &src, &dst, iboBase == 0);
         }
         if (xBytes) {
-            SDL_GPUTransferBufferLocation src{mUp, static_cast<Uint32>(xOff)};
-            SDL_GPUBufferRegion dst{mXfBuf, 0, static_cast<Uint32>(xBytes)};
-            SDL_UploadToGPUBuffer(cp, &src, &dst, true);
+            SDL_GPUTransferBufferLocation src{mUp, static_cast<Uint32>(upBase + xOff)};
+            SDL_GPUBufferRegion dst{mXfBuf, static_cast<Uint32>(xfBase), static_cast<Uint32>(xBytes)};
+            SDL_UploadToGPUBuffer(cp, &src, &dst, xfBase == 0);
         }
+        hAt = hOff;
+        for (const PackedVariant* v : mHeapUploads) {
+            SDL_GPUTransferBufferLocation src{mUp, static_cast<Uint32>(upBase + hAt)};
+            SDL_GPUBufferRegion dst{mVtxHeap, v->heapOff, static_cast<Uint32>(v->raw.size())};
+            SDL_UploadToGPUBuffer(cp, &src, &dst, false);  // not cycled: a fresh buffer would lose every other block in it
+            hAt += v->raw.size();
+        }
+        mHeapUploads.clear();
         SDL_EndGPUCopyPass(cp);
-        // What this flush keeps until the GPU is done with it: a whole copy of each cycled buffer (see submit).
-        mPendingBytes += mUpSize + (vboBytes ? mVboSize : 0) + (directBytes && mRawVbo ? mRawUpSize + mRawVboSize : 0) + (iBytes ? mIboSize : 0) +
-                         (xBytes ? mXfBufSize : 0);
+        // What the command buffer keeps until the GPU is done with it: a whole copy of each cycled buffer
+        // (see submit), counted at the first write to it.
+        mPendingBytes += (upBase == 0 ? mUpSize : 0) + (vboBytes && vboBase == 0 ? mVboSize : 0) + (directBytes && mRawVbo ? (mRawUpCur == 0 ? mRawUpSize : 0) + (rawVboBase == 0 ? mRawVboSize : 0) : 0) +
+                         (iBytes && iboBase == 0 ? mIboSize : 0) + (xBytes && xfBase == 0 ? mXfBufSize : 0);
+        mUpCur = static_cast<u32>(upBase + total);
+        if (vboBytes) mVboCur = static_cast<u32>(vboBase + vboBytes);
+        if (iBytes) mIboCur = static_cast<u32>(iboBase + iBytes);
+        if (xBytes) mXfCur = static_cast<u32>(xfBase + xBytes);
+        if (directBytes && mRawVbo) mRawUpCur = static_cast<u32>(rawUpBase + directBytes), mRawVboCur = static_cast<u32>(rawVboBase + directBytes);
     }
     if (!draws.empty() || mFirstPass) {
         SDL_GPUColorTargetInfo ct[2]{};
@@ -2153,10 +2822,16 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
         ct[0].load_op = mFirstPass ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
         ct[0].store_op = SDL_GPU_STOREOP_STORE;
         ct[0].clear_color = {0, 0, 0, 0};
-        ct[1].texture = mEfbDepthMirror;
-        ct[1].load_op = ct[0].load_op;
-        ct[1].store_op = SDL_GPU_STOREOP_STORE;
-        ct[1].clear_color = {1, 1, 1, 1};
+        if (mZMirror) {
+            ct[1].texture = mEfbDepthMirror;
+            ct[1].load_op = ct[0].load_op;
+            ct[1].store_op = SDL_GPU_STOREOP_STORE;
+            ct[1].clear_color = {1, 1, 1, 1};
+        }
+        if (!mZLogged && log) {  // (the log callback is set only after create)
+            mZLogged = true;
+            log(mZMirror ? std::string("[gpu] depth: R32F copy in every pass (") + mZWhy + ")" : std::string("[gpu] depth: read from the depth buffer"));
+        }
         SDL_GPUDepthStencilTargetInfo dt{};
         dt.texture = mEfbDepth;
         dt.load_op = ct[0].load_op;
@@ -2164,7 +2839,7 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
         dt.clear_depth = 1.0f;
         dt.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
         dt.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
-        SDL_GPURenderPass* rp = SDL_BeginGPURenderPass(cmd, ct, 2, &dt);
+        SDL_GPURenderPass* rp = SDL_BeginGPURenderPass(cmd, ct, mZMirror ? 2 : 1, &dt);
         mFirstPass = false;
         SDL_GPUViewport vp{0, 0, static_cast<float>(mEfbPW), static_cast<float>(mEfbPH), 0.0f, 1.0f};
         SDL_SetGPUViewport(rp, &vp);
@@ -2172,11 +2847,15 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
         u32 boundOff = ~0u;
         SDL_GPUBuffer* boundBuf = nullptr;
         if (iBytes || (res && mReplayIbo)) {
-            SDL_GPUBufferBinding ib{res ? mReplayIbo : mIbo, res ? res->iboAt : 0u};
+            SDL_GPUBufferBinding ib{res ? mReplayIbo : mIbo, res ? res->iboAt : static_cast<u32>(iboBase)};
             SDL_BindGPUIndexBuffer(rp, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
         }
         if (xBytes) {
             SDL_BindGPUVertexStorageBuffers(rp, 0, &mXfBuf, 1);
+            if (mDrawRow) {
+                const u32 pass[4] = {xfRow, 0, 0, 0};  // this flush's first row in the buffer
+                SDL_PushGPUVertexUniformData(cmd, 0, pass, sizeof(pass));
+            }
         }
         const u32* curHdr = nullptr;
         SDL_GPUGraphicsPipeline* curPipe = nullptr;
@@ -2191,7 +2870,51 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
             mPipeDone.clear();
         }
         u64 uberCount = 0;
+        u64 cnt[8] = {};  // (stats) replay counters: pipelines, sampler sets, scissors, TEV pushes, vertex binds, same-state runs
+        // G2C_REPLAY_LIST: the pass's draws resolved once a frame; a picture makes only the calls that differ.
+        const bool useList = res && mDrawRow && vbOnce() && listOn();
+        if (useList) {
+            if (!res->listBuilt) buildList(*res);
+            uberCount = res->listUber;
+            for (const ListDraw& e : res->list) {
+                const Draw& d = draws[e.draw];
+                if (e.flags & kListBind) SDL_BindGPUGraphicsPipeline(rp, e.pipe), cnt[0]++;
+                if (e.flags & kListScissor) SDL_SetGPUScissor(rp, &e.sc), cnt[2]++;
+                if (e.flags & kListSamplers) {
+                    SDL_GPUTextureSamplerBinding tsb[8];
+                    for (u32 m = 0; m < 8; m++) {
+                        tsb[m].texture = d.tex[m];
+                        tsb[m].sampler = d.sampler[m];
+                    }
+                    SDL_BindGPUFragmentSamplers(rp, 0, tsb, 8);
+                    cnt[1]++;
+                }
+                if (e.flags & kListUniform) SDL_PushGPUFragmentUniformData(cmd, 0, &uniforms[d.uniform], sizeof(TevUniforms)), cnt[3]++;
+                cnt[5] += (e.flags & kListChanged) != 0;
+                if (d.gpuXf) {
+                    if (rawLost && !d.inHeap) continue;
+                    const u32 bindAt = d.inHeap ? 0 : res->rawAt;
+                    SDL_GPUBuffer* const buf = d.inHeap ? mVtxHeap : mReplayVbo;
+                    if (bindAt != boundOff || buf != boundBuf) {
+                        SDL_GPUBufferBinding vbb[2] = {{buf, bindAt}, {mIota, 0}};
+                        SDL_BindGPUVertexBuffers(rp, 0, vbb, 2);
+                        boundOff = bindAt, boundBuf = buf;
+                        cnt[4]++;
+                    }
+                    if (d.hdrRow < kIotaRows) SDL_DrawGPUIndexedPrimitives(rp, d.idxCount, 1, d.idxFirst, e.firstVertex, d.hdrRow);
+                    continue;
+                }
+                const u32 off = res->vboAt + d.byteOff;
+                if (off != boundOff || mReplayVbo != boundBuf) {
+                    SDL_GPUBufferBinding vbb{mReplayVbo, off};
+                    SDL_BindGPUVertexBuffers(rp, 0, &vbb, 1);
+                    boundOff = off, boundBuf = mReplayVbo;
+                }
+                SDL_DrawGPUPrimitives(rp, d.count, 1, 0, 0);
+            }
+        }
         for (const Draw& d : draws) {
+            if (useList) break;
             SDL_GPUGraphicsPipeline* p = nullptr;
             if (d.ps) {
                 const u64 mapKey = d.pipeKey | (u64(d.ps) << 32);
@@ -2208,7 +2931,9 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
             }
             if (!p) p = pipeline(d.pipeKey), uberCount++;
             if (!p) continue;
+            bool changed = p != curPipe;
             if (p != curPipe) {
+                cnt[0]++;
                 SDL_BindGPUGraphicsPipeline(rp, p);
                 curPipe = p;
             }
@@ -2216,6 +2941,7 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
                 const s32 x0 = physX(d.sc[0]), y0 = physY(d.sc[1]);
                 SDL_Rect sc{x0, y0, physX(d.sc[0] + d.sc[2]) - x0, physY(d.sc[1] + d.sc[3]) - y0};
                 SDL_SetGPUScissor(rp, &sc);
+                cnt[2]++, changed = true;
                 std::memcpy(curSc, d.sc, sizeof(curSc));
             }
             if (std::memcmp(curTex, d.tex, sizeof(curTex)) != 0 || std::memcmp(curSampler, d.sampler, sizeof(curSampler)) != 0) {
@@ -2225,21 +2951,38 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
                     tsb[m].sampler = d.sampler[m];
                 }
                 SDL_BindGPUFragmentSamplers(rp, 0, tsb, 8);
+                cnt[1]++, changed = true;
                 std::memcpy(curTex, d.tex, sizeof(curTex));
                 std::memcpy(curSampler, d.sampler, sizeof(curSampler));
             }
             if (d.uniform != curUniform) {
                 SDL_PushGPUFragmentUniformData(cmd, 0, &uniforms[d.uniform], sizeof(TevUniforms));
                 curUniform = d.uniform;
+                cnt[3]++, changed = true;
             }
-            if (d.gpuXf && rawLost) continue;
+            cnt[5] += changed || &d == draws.data();
+            if (d.gpuXf && rawLost && !d.inHeap) continue;
             if (d.gpuXf) {
-                const u32 off = res ? res->rawAt + d.rawOff : directBytes ? d.rawOff : static_cast<u32>(rawOff) + d.rawOff;
-                SDL_GPUBuffer* const buf = res ? mReplayVbo : directBytes ? mRawVbo : mVbo;
-                if (off != boundOff || buf != boundBuf) {
-                    SDL_GPUBufferBinding vbb{buf, off};
-                    SDL_BindGPUVertexBuffers(rp, 0, &vbb, 1);
-                    boundOff = off, boundBuf = buf;
+                const u32 off = d.inHeap ? d.rawOff : res ? res->rawAt + d.rawOff : directBytes ? static_cast<u32>(rawVboBase) + d.rawOff : static_cast<u32>(vboBase + rawOff) + d.rawOff;
+                SDL_GPUBuffer* const buf = d.inHeap ? mVtxHeap : res ? mReplayVbo : directBytes ? mRawVbo : mVbo;
+                // G2C_VB_ONCE: the buffer is bound where the segment starts and the draw starts at its own
+                // vertex (offsets are whole strides), so draws of one segment share one bind.
+                u32 bindAt = off;
+                s32 firstVertex = 0;
+                if (vbOnce()) {
+                    const u32 xt = (d.pipeKey >> 21) & 3, stride = 44 + (xt == 0 ? 0 : xt == 1 ? 2 : xt == 2 ? 4 : 8) * 8;
+                    bindAt = d.inHeap ? 0 : off - d.rawOff;
+                    firstVertex = static_cast<s32>(d.rawOff / stride);
+                }
+                if (bindAt != boundOff || buf != boundBuf) {
+                    SDL_GPUBufferBinding vbb[2] = {{buf, bindAt}, {mIota, 0}};
+                    SDL_BindGPUVertexBuffers(rp, 0, vbb, mDrawRow ? 2 : 1);
+                    boundOff = bindAt, boundBuf = buf;
+                    cnt[4]++;
+                }
+                if (mDrawRow) {
+                    if (d.hdrRow < kIotaRows) SDL_DrawGPUIndexedPrimitives(rp, d.idxCount, 1, d.idxFirst, firstVertex, d.hdrRow);
+                    continue;
                 }
                 // Re-bind the XF storage buffer for every draw: SDL's D3D12 backend can move to
                 // a new descriptor heap between draws (sampler heaps fill quickly) without
@@ -2247,12 +2990,16 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
                 SDL_BindGPUVertexStorageBuffers(rp, 0, &mXfBuf, 1);
                 // Push the 32-byte header for every draw rather than relying on the previous
                 // push staying bound across pipeline changes.
-                SDL_PushGPUVertexUniformData(cmd, 0, d.xfHdr, sizeof(d.xfHdr));
+                // (the header's rows are relative to this flush's XF data; the buffer holds earlier flushes' first)
+                u32 hdr[8];
+                std::memcpy(hdr, d.xfHdr, sizeof(hdr));
+                hdr[0] += xfRow, hdr[4] += xfRow;
+                SDL_PushGPUVertexUniformData(cmd, 0, hdr, sizeof(hdr));
                 curHdr = d.xfHdr;
-                SDL_DrawGPUIndexedPrimitives(rp, d.idxCount, 1, d.idxFirst, 0, 0);
+                SDL_DrawGPUIndexedPrimitives(rp, d.idxCount, 1, d.idxFirst, firstVertex, 0);
                 continue;
             }
-            const u32 off = (res ? res->vboAt : 0u) + d.byteOff;
+            const u32 off = (res ? res->vboAt : static_cast<u32>(vboBase)) + d.byteOff;
             SDL_GPUBuffer* const buf = res ? mReplayVbo : mVbo;
             if (off != boundOff || buf != boundBuf) {
                 SDL_GPUBufferBinding vbb{buf, off};
@@ -2262,12 +3009,19 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
             SDL_DrawGPUPrimitives(rp, d.count, 1, 0, 0);
         }
         SDL_EndGPURenderPass(rp);
+        if (mReplaying) {
+            replayCnt[0]++, replayCnt[1] += draws.size(), replayCnt[8] += xBytes;
+            for (u32 i = 0; i < 6; i++) replayCnt[2 + i] += cnt[i];
+        }
         uberDraws.fetch_add(uberCount, std::memory_order_relaxed);
         allDraws.fetch_add(draws.size(), std::memory_order_relaxed);
     }
     XfbSlot* xfbSlot = nullptr;
     int directPic = -1;
-    if (job) {
+    // An in-between picture may leave out a texture copy nothing reads (replayFrame decides).
+    const bool doCopy = job && !(mSkipCopy && !job->xfb);
+    const u64 copyStart = doCopy ? prof::now() : 0;
+    if (doCopy) {
         struct {
             s32 src[4];
             u32 fmt[4];
@@ -2284,7 +3038,7 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
         SDL_Rect sc{0, 0, static_cast<int>(job->w), static_cast<int>(job->h)};
         SDL_SetGPUScissor(rp, &sc);
         SDL_BindGPUGraphicsPipeline(rp, mCopyPipe);
-        SDL_GPUTextureSamplerBinding tsb[2] = {{mEfbColor, mPointSampler}, {mEfbDepthMirror, mPointSampler}};
+        SDL_GPUTextureSamplerBinding tsb[2] = {{mEfbColor, mPointSampler}, {zSource(), mPointSampler}};
         SDL_BindGPUFragmentSamplers(rp, 0, tsb, 2);
         SDL_PushGPUFragmentUniformData(cmd, 0, &cu, sizeof(cu));
         SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
@@ -2304,6 +3058,9 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
             SDL_EndGPUCopyPass(cp);
         }
     }
+    if (doCopy) copyTicks[job->xfb ? 1 : 0] += prof::now() - copyStart;
+    static const bool batch = [] { const char* e = std::getenv("G2C_GPU_BATCH"); return !e || *e != '0'; }();
+    static const bool batchRaw = [] { const char* e = std::getenv("G2C_GPU_BATCH_RAW"); return !e || *e != '0'; }();
     // G2C_XF_READBACK=1 (debug): read the XF storage buffer back after this flush and compare.
     static const bool xfReadback = std::getenv("G2C_XF_READBACK") != nullptr;
     SDL_GPUTransferBuffer* xfDown = nullptr;
@@ -2313,7 +3070,7 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
         tb.size = static_cast<Uint32>(xBytes);
         xfDown = SDL_CreateGPUTransferBuffer(mDev, &tb);
         SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
-        SDL_GPUBufferRegion src{mXfBuf, 0, static_cast<Uint32>(xBytes)};
+        SDL_GPUBufferRegion src{mXfBuf, static_cast<Uint32>(xfBase), static_cast<Uint32>(xBytes)};
         SDL_GPUTransferBufferLocation dst{xfDown, 0};
         SDL_DownloadFromGPUBuffer(cp, &src, &dst);
         SDL_EndGPUCopyPass(cp);
@@ -2321,13 +3078,14 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
     if (xfDown) {
         SDL_GPUFence* f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
         SDL_WaitForGPUFences(mDev, true, &f, 1);
+        mGpuDoneSerial = std::max(mGpuDoneSerial, mPendingSerial);
         if (xfbSlot) {
             xfbSlot->fence = f;  // already signalled
             mXfbPending++;
         } else {
             SDL_ReleaseGPUFence(mDev, f);
         }
-        const u32* p2 = static_cast<const u32*>(SDL_MapGPUTransferBuffer(mDev, xfDown, false));
+        const u32* p2 = static_cast<const u32*>(SDL_MapGPUTransferBuffer(mDev, xfDown, false));  // (this flush's rows)
         std::size_t bad = 0, firstBad = ~std::size_t(0);
         for (std::size_t k = 0; k < mXfData.size(); k++) {
             if (p2[k] != mXfData[k]) { if (!bad) firstBad = k; bad++; }
@@ -2341,6 +3099,9 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
         }
     } else if (xfbSlot) {
         xfbSlot->fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+        xfbSlot->serial = mPendingSerial;
+        xfbSlot->bytes = std::exchange(mPendingBytes, 0);  // (with the batched flushes before it)
+        mInFlightBytes += xfbSlot->bytes;
         mXfbPending++;
     } else if (rr) {
         const s32 px0 = physX(rr[0]), py0 = physY(rr[1]);
@@ -2352,14 +3113,18 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
         src.w = w, src.h = h, src.d = 1;
         SDL_GPUTextureTransferInfo dst{mDown, 0, w, h};
         SDL_DownloadFromGPUTexture(cp, &src, &dst);
-        src.texture = mEfbDepthMirror;
-        dst.offset = static_cast<Uint32>(align512(w * h * 4));
-        SDL_DownloadFromGPUTexture(cp, &src, &dst);
+        dst.offset = static_cast<Uint32>(align512(w * h * 4));  // depth
+        if (mZMirror) {
+            src.texture = mEfbDepthMirror;
+            SDL_DownloadFromGPUTexture(cp, &src, &dst);
+        }
         SDL_EndGPUCopyPass(cp);
+        const bool haveDepth = mZMirror || readDepth(cmd, px0, py0, w, h, mDown, dst.offset);
         SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
         if (fence) {
             SDL_WaitForGPUFences(mDev, true, &fence, 1);
             SDL_ReleaseGPUFence(mDev, fence);
+            mGpuDoneSerial = std::max(mGpuDoneSerial, mPendingSerial);
         }
         const u8* p = static_cast<const u8*>(SDL_MapGPUTransferBuffer(mDev, mDown, false));
         if (p) {
@@ -2372,12 +3137,12 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
                 unscale(reinterpret_cast<const u32*>(p), w, h, rr, mReadColor);
                 unscale(reinterpret_cast<const f32*>(p + align512(w * h * 4)), w, h, rr, mReadDepth);
             }
+            if (!haveDepth) std::fill(mReadDepth.begin(), mReadDepth.end(), 1.0f);  // far
             SDL_UnmapGPUTransferBuffer(mDev, mDown);
         }
         std::memcpy(mReadRect, rr, sizeof(mReadRect));
         readbacks++;
-    } else if (static const bool batch = [] { const char* e = std::getenv("G2C_GPU_BATCH"); return e && *e == '1'; }();
-               directPic < 0 && batch && carried < 32 && (!mHeldMax || mPendingBytes < mHeldMax / 4)) {
+    } else if (directPic < 0 && (!directBytes || batchRaw) && batch && carried < 8 && (!mHeldMax || mPendingBytes < mHeldMax / 4)) {
         mPendingCmd = cmd;  // goes with the picture (or the next readback)
         mPendingFlushes = carried + 1;
     } else {
@@ -2389,6 +3154,7 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
         std::lock_guard<std::mutex> g(frameLock);
         mPicQueue.push_back({mNextDisplayAt, directPic});
         const u64 arrived = SDL_GetTicksNS(), due = mNextDisplayAt ? mNextDisplayAt : arrived;
+        mPics[directPic].frame = mFrameSerial, mPics[directPic].due = mNextDisplayAt, mPics[directPic].queuedAt = arrived, mPics[directPic].t = mNextT;
         if (mLastArrival && mArrivals.size() < 8192) mArrivals.push_back(static_cast<float>(arrived - mLastArrival) / 1e6f);
         if (mLastDue && mDues.size() < 8192) mDues.push_back(static_cast<float>(static_cast<s64>(due - mLastDue)) / 1e6f);
         mLastArrival = arrived, mLastDue = due;
@@ -2409,6 +3175,125 @@ void GpuRenderer::flush(const s32* rr, const CopyJob* job) {
     mUniforms.clear();
     mUploads.clear();
     mStage.clear();
+}
+
+// Depth of the EFB rectangle (px0, py0, w, h) at the internal resolution, as R32F floats at `offset`
+// in `dst`, pixel for pixel as the depth buffer holds it: a small pass copies it to mDepthRead, which
+// is then downloaded. Recorded into cmd, not submitted. False if mDepthRead can't be made.
+bool GpuRenderer::readDepth(SDL_GPUCommandBuffer* cmd, s32 px0, s32 py0, u32 w, u32 h, SDL_GPUTransferBuffer* dst, u32 offset) {
+    if (w > mDepthReadW || h > mDepthReadH) {
+        if (mDepthRead) mRelease.push_back(mDepthRead);
+        SDL_GPUTextureCreateInfo ti{};
+        ti.type = SDL_GPU_TEXTURETYPE_2D;
+        ti.format = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
+        ti.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        ti.width = std::max(w, mDepthReadW);
+        ti.height = std::max(h, mDepthReadH);
+        ti.layer_count_or_depth = 1;
+        ti.num_levels = 1;
+        mDepthRead = SDL_CreateGPUTexture(mDev, &ti);
+        mDepthReadW = mDepthRead ? ti.width : 0, mDepthReadH = mDepthRead ? ti.height : 0;
+        if (!mDepthRead) {
+            if (log) log(std::string("[gpu] depth read texture: ") + SDL_GetError());
+            return false;
+        }
+    }
+    SDL_GPUColorTargetInfo ct{};
+    ct.texture = mDepthRead;
+    ct.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    ct.store_op = SDL_GPU_STOREOP_STORE;
+    ct.cycle = true;
+    SDL_GPURenderPass* rp = SDL_BeginGPURenderPass(cmd, &ct, 1, nullptr);
+    SDL_GPUViewport vp{0, 0, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f};
+    SDL_SetGPUViewport(rp, &vp);
+    SDL_Rect sc{0, 0, static_cast<int>(w), static_cast<int>(h)};
+    SDL_SetGPUScissor(rp, &sc);
+    SDL_BindGPUGraphicsPipeline(rp, mDepthPipe);
+    const SDL_GPUTextureSamplerBinding tsb{mEfbDepth, mPointSampler};
+    SDL_BindGPUFragmentSamplers(rp, 0, &tsb, 1);
+    const s32 off[4] = {px0, py0, 0, 0};
+    SDL_PushGPUFragmentUniformData(cmd, 0, off, sizeof(off));
+    SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(rp);
+    SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
+    SDL_GPUTextureRegion src{};
+    src.texture = mDepthRead;
+    src.w = w, src.h = h, src.d = 1;
+    SDL_GPUTextureTransferInfo to{dst, offset, w, h};
+    SDL_DownloadFromGPUTexture(cp, &src, &to);
+    SDL_EndGPUCopyPass(cp);
+    return true;
+}
+
+// G2C_GPU_ZVERIFY=1 (testing): the depth of the EFB rectangle (at the internal resolution) read from
+// the depth buffer, as depth-buffer mode reads it, and from the R32F copy, compared bit for bit and
+// as the 24-bit values peeks and copies make of them. Waits for the GPU.
+void GpuRenderer::verifyDepth(int kind, s32 px0, s32 py0, u32 w, u32 h) {
+    if (mFirstPass) return;  // nothing drawn into them yet
+    SDL_GPUCommandBuffer* cmd = takeCmd();  // after the passes so far
+    if (!cmd) return;
+    const u32 half = static_cast<u32>(align512(static_cast<std::size_t>(w) * h * 4));
+    if (2 * half > mZVerifySize) {
+        if (mZVerifyDown) SDL_ReleaseGPUTransferBuffer(mDev, mZVerifyDown);
+        SDL_GPUTransferBufferCreateInfo tb{};
+        tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+        tb.size = 2 * half;
+        mZVerifyDown = SDL_CreateGPUTransferBuffer(mDev, &tb);
+        mZVerifySize = mZVerifyDown ? 2 * half : 0;
+    }
+    const bool read = mZVerifyDown && readDepth(cmd, px0, py0, w, h, mZVerifyDown, 0);
+    if (read) {
+        SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
+        SDL_GPUTextureRegion src{};
+        src.texture = mEfbDepthMirror;
+        src.x = static_cast<Uint32>(px0), src.y = static_cast<Uint32>(py0);
+        src.w = w, src.h = h, src.d = 1;
+        SDL_GPUTextureTransferInfo dst{mZVerifyDown, half, w, h};
+        SDL_DownloadFromGPUTexture(cp, &src, &dst);
+        SDL_EndGPUCopyPass(cp);
+    }
+    SDL_GPUFence* f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    submits++;
+    if (!f) return;
+    SDL_WaitForGPUFences(mDev, true, &f, 1);
+    SDL_ReleaseGPUFence(mDev, f);
+    const u8* p = read ? static_cast<const u8*>(SDL_MapGPUTransferBuffer(mDev, mZVerifyDown, false)) : nullptr;
+    if (!p) {
+        if (log) log("[zverify] could not read the depth back");
+        return;
+    }
+    const auto z24 = [](u32 bits) { return static_cast<u32>(std::clamp(std::lround(std::bit_cast<f32>(bits) * 16777215.0f), 0l, 16777215l)); };
+    for (u32 y = 0; y < h; y++) {
+        for (u32 x = 0; x < w; x++) {
+            const std::size_t at = (static_cast<std::size_t>(y) * w + x) * 4;
+            u32 a, b;  // depth buffer, R32F copy
+            std::memcpy(&a, p + at, 4);
+            std::memcpy(&b, p + half + at, 4);
+            if (a == b) continue;
+            mZVerifyRaw[kind]++;
+            const u32 za = z24(a), zb = z24(b);
+            mZVerifyZ24[kind] += za != zb;
+            // The first differences that are not 24-bit zero on both sides (a denormal or -0.0 may be
+            // flushed in one).
+            if ((za || zb) && mZVerifyListed < 20 && log) {
+                mZVerifyListed++;
+                char s[160];
+                std::snprintf(s, sizeof(s), "[zverify] %s %u,%u: depth buffer %08X (%06X), copy %08X (%06X)", kind ? "copy" : "snapshot",
+                              px0 + x, py0 + y, a, za, b, zb);
+                log(s);
+            }
+        }
+    }
+    SDL_UnmapGPUTransferBuffer(mDev, mZVerifyDown);
+    mZVerifyChecks[kind]++;
+    mZVerifyPixels[kind] += static_cast<u64>(w) * h;
+    if (log && (mZVerifyChecks[kind] == 1 || mZVerifyChecks[kind] % 100 == 0)) {
+        char s[200];
+        std::snprintf(s, sizeof(s), "[zverify] %s: %llu checks, %llu pixels, %llu differ in bits, %llu as 24-bit depth", kind ? "copy" : "snapshot",
+                      static_cast<unsigned long long>(mZVerifyChecks[kind]), static_cast<unsigned long long>(mZVerifyPixels[kind]),
+                      static_cast<unsigned long long>(mZVerifyRaw[kind]), static_cast<unsigned long long>(mZVerifyZ24[kind]));
+        log(s);
+    }
 }
 
 // ------------------------------------------------------------------ EFB access and copies
@@ -2440,10 +3325,16 @@ void GpuRenderer::completeSnapshotLocked(bool wait) {
         }();
         // Bounded wait: SDL has no timed fence wait, so poll.
         const Uint64 t0 = SDL_GetTicksNS();
+        const u64 tick0 = prof::now();
+        peekWaits++;
         while (!SDL_QueryGPUFence(mDev, mSnapFence)) {
-            if (SDL_GetTicksNS() - t0 > waitNs) return;
+            if (SDL_GetTicksNS() - t0 > waitNs) {
+                peekTimeouts++, peekWaitTicks += prof::now() - tick0;
+                return;
+            }
             SDL_DelayNS(100000);
         }
+        peekWaitTicks += prof::now() - tick0;
     }
     SDL_ReleaseGPUFence(mDev, mSnapFence);
     mSnapFence = nullptr;
@@ -2474,13 +3365,18 @@ void GpuRenderer::unmapSnapshotLocked() {
 
 void GpuRenderer::snapshotForPeeks() {
     std::lock_guard<std::mutex> g(mSnapLock);
-    if (mPeekFrames.load(std::memory_order_relaxed) <= 0) {
+    if (mPeekFrames.load(std::memory_order_relaxed) <= 0 && !peekForce()) {
         mSnapValid = false;  // too old to answer the next peek
         return;
     }
-    mPeekFrames.fetch_sub(1, std::memory_order_relaxed);
-    // At a scaled internal resolution the EFB is point-sampled down to 640x528 first (on the GPU).
-    const bool onGpu = (mEfbPW != EFB_W || mEfbPH != EFB_H) && mUnscalePipe && mSnapColorTex && mSnapDepthTex;
+    if (mZVerify) {
+        verifyDepth(0, 0, 0, mEfbPW, mEfbPH);  // (no count down: snapshots all along)
+    } else {
+        mPeekFrames.fetch_sub(1, std::memory_order_relaxed);
+    }
+    // At a scaled internal resolution the EFB is point-sampled down to 640x528 first (on the GPU); and
+    // always when depth comes from the depth buffer, which can't be downloaded (at 1x an exact copy).
+    const bool onGpu = mUnscalePipe && mSnapColorTex && mSnapDepthTex && (!mZMirror || mEfbPW != EFB_W || mEfbPH != EFB_H);
     const u32 w = onGpu ? EFB_W : mEfbPW, h = onGpu ? EFB_H : mEfbPH;
     const std::size_t colorBytes = align512(static_cast<std::size_t>(w) * h * 4);
     completeSnapshotLocked(false);
@@ -2505,7 +3401,7 @@ void GpuRenderer::snapshotForPeeks() {
         SDL_GPUViewport vp{0, 0, static_cast<float>(EFB_W), static_cast<float>(EFB_H), 0.0f, 1.0f};
         SDL_SetGPUViewport(rp, &vp);
         SDL_BindGPUGraphicsPipeline(rp, mUnscalePipe);
-        SDL_GPUTextureSamplerBinding tsb[2] = {{mEfbColor, mPointSampler}, {mEfbDepthMirror, mPointSampler}};
+        SDL_GPUTextureSamplerBinding tsb[2] = {{mEfbColor, mPointSampler}, {zSource(), mPointSampler}};
         SDL_BindGPUFragmentSamplers(rp, 0, tsb, 2);
         const f32 u[4] = {mScaleX, mScaleY, static_cast<f32>(mEfbPW - 1), static_cast<f32>(mEfbPH - 1)};
         SDL_PushGPUFragmentUniformData(cmd, 0, u, sizeof(u));
@@ -2521,7 +3417,7 @@ void GpuRenderer::snapshotForPeeks() {
     // something asks for a colour peek.
     mSnapPendingColor = mPeekWantColor.load(std::memory_order_relaxed);
     if (mSnapPendingColor) SDL_DownloadFromGPUTexture(cp, &src, &dst);
-    src.texture = onGpu ? mSnapDepthTex : mEfbDepthMirror;
+    src.texture = onGpu ? mSnapDepthTex : mEfbDepthMirror;  // (not on the GPU: mirror mode only)
     dst.offset = static_cast<Uint32>(colorBytes);
     SDL_DownloadFromGPUTexture(cp, &src, &dst);
     SDL_EndGPUCopyPass(cp);
@@ -2553,6 +3449,7 @@ bool GpuRenderer::peekCached(u32 x, u32 y, bool z, u32& out) {
     if (!mSnapValid) return false;
     const std::size_t i = static_cast<std::size_t>(y) * EFB_W + x;
     if (z) {
+        peekReads++, peekAge[std::min<u32>(mSnapSeqIssued - mSnapSeqDone, 3)]++;
         f32 d;
         if (mSnapMapped) std::memcpy(&d, mSnapMapped + mSnapDepthAt + i * 4, 4);
         else d = mSnapDepth[i];
@@ -2673,7 +3570,7 @@ void GpuRenderer::bpWritten(const GxState& st, u32 reg) {
         efbCopy(st);
     } else if (reg == kNativeSpriteBp) {
         drawNativeSprites(st, st.bp[kNativeSpriteBp] & 0xFFFFFF);
-    } else if (reg == 0x48 && mPeekFrames.load(std::memory_order_relaxed) > 0 && !mReplaying) {
+    } else if (reg == 0x48 && (mPeekFrames.load(std::memory_order_relaxed) > 0 || peekForce()) && !mReplaying) {
         // A draw-sync token with an interrupt (GXSetDrawSync): the game's CPU reads of the EFB
         // follow one (StarPointerPeekZ reads the depth under the pointer right after the 3D scene,
         // before the frame is copied to a texture with a clear and composited). The snapshot that
@@ -2687,6 +3584,60 @@ void GpuRenderer::bpWritten(const GxState& st, u32 reg) {
 }
 
 // ------------------------------------------------------------------ interpolated rendering
+// G2C_REPLAY_LIST: resolves a pass's draws once (as flush's draw loop does for each one) and notes which of
+// pipeline, scissor, samplers and TEV constants each draw changes against the draw before it. A draw
+// with no pipeline is left out.
+void GpuRenderer::buildList(const ReplayPass& pass) {
+    pass.list.clear();
+    pass.list.reserve(pass.draws.size());
+    pass.listUber = 0;
+    SDL_GPUGraphicsPipeline* curPipe = nullptr;
+    u32 curUniform = ~0u;
+    s32 curSc[4] = {-1, -1, -1, -1};
+    SDL_GPUTexture* curTex[8] = {};
+    SDL_GPUSampler* curSampler[8] = {};
+    for (u32 i = 0; i < pass.draws.size(); i++) {
+        const Draw& d = pass.draws[i];
+        SDL_GPUGraphicsPipeline* p = nullptr;
+        if (d.ps) {
+            const u64 mapKey = d.pipeKey | (u64(d.ps) << 32);
+            auto known = mPipelines.find(mapKey);
+            if (known != mPipelines.end()) {
+                p = known->second;
+            } else if (mPipeQueued.insert(mapKey).second) {
+                {
+                    std::lock_guard<std::mutex> g(mPipeLock);
+                    mPipeJobs.push_back({d.pipeKey, d.ps, mSpecShaders[d.ps - 1].shader});
+                }
+                mPipeWake.notify_one();
+            }
+        }
+        if (!p) p = pipeline(d.pipeKey), pass.listUber++;
+        if (!p) continue;
+        ListDraw e{};
+        e.pipe = p, e.draw = i;
+        if (p != curPipe) e.flags |= kListBind | kListChanged, curPipe = p;
+        if (std::memcmp(curSc, d.sc, sizeof(curSc)) != 0) {
+            const s32 x0 = physX(d.sc[0]), y0 = physY(d.sc[1]);
+            e.sc = SDL_Rect{x0, y0, physX(d.sc[0] + d.sc[2]) - x0, physY(d.sc[1] + d.sc[3]) - y0};
+            e.flags |= kListScissor | kListChanged;
+            std::memcpy(curSc, d.sc, sizeof(curSc));
+        }
+        if (std::memcmp(curTex, d.tex, sizeof(curTex)) != 0 || std::memcmp(curSampler, d.sampler, sizeof(curSampler)) != 0) {
+            e.flags |= kListSamplers | kListChanged;
+            std::memcpy(curTex, d.tex, sizeof(curTex));
+            std::memcpy(curSampler, d.sampler, sizeof(curSampler));
+        }
+        if (d.uniform != curUniform) e.flags |= kListUniform | kListChanged, curUniform = d.uniform;
+        if (d.gpuXf) {
+            const u32 xt = (d.pipeKey >> 21) & 3, stride = 44 + (xt == 0 ? 0 : xt == 1 ? 2 : xt == 2 ? 4 : 8) * 8;
+            e.firstVertex = static_cast<s32>(d.rawOff / stride);
+        }
+        pass.list.push_back(e);
+    }
+    pass.listBuilt = true;
+}
+
 void GpuRenderer::capturePass(const CopyJob* job) {
     // The recorded vectors move into the pass, and recording goes on in a spare pass's (emptied, their
     // room kept) instead of growing new ones every frame.
@@ -2699,7 +3650,9 @@ void GpuRenderer::capturePass(const CopyJob* job) {
     p.cpuPathMats.swap(mCpuPathMats);
     mDraws.clear(), mVerts.clear(), mRaw.clear(), mIdx.clear(), mXfData.clear(), mUniforms.clear(), mCpuPathMats.clear();
     p.keys.clear();
+    p.list.clear(), p.listBuilt = false;
     p.drawn = false;
+    p.copyClass = kCopyMade;
     p.hasJob = job != nullptr;
     if (job) p.job = *job;
     mCurFrame.push_back(std::move(p));
@@ -2709,108 +3662,173 @@ void GpuRenderer::capturePass(const CopyJob* job) {
 // read (a readback, a peek snapshot) needs it on the GPU: the passes so far are drawn then, as recorded.
 void GpuRenderer::drawRecorded() {
     if (!mCapturing || mReplaying) return;
+    bool any = false;
+    for (const ReplayPass& p : mCurFrame) any = any || !p.drawn;
+    if (!any) return;
     const bool hold = mHoldXfb;
     mReplaying = mHoldXfb = true;  // flush() draws the pass, and shows no picture
+    // From the buffers the replays will draw from (uploadFrame), so its vertices go to the GPU once.
+    const bool resident = !replayOld() && !earlyCopy() && uploadFrame();
     for (ReplayPass& p : mCurFrame) {
         if (p.drawn) continue;
         p.drawn = true;
-        mDraws = p.draws, mVerts = p.verts, mRaw = p.raw, mIdx = p.idx, mUniforms = p.uniforms, mXfData = p.xf;
+        if (resident) mXfData = p.xf, mResident = &p;
+        else mDraws = p.draws, mVerts = p.verts, mRaw = p.raw, mIdx = p.idx, mUniforms = p.uniforms, mXfData = p.xf;
         flush(nullptr, p.hasJob ? &p.job : nullptr);
+        mResident = nullptr;
     }
     mReplaying = false, mHoldXfb = hold;
 }
 
 // The recorded frame's vertices (CPU-path and raw GPU-XF ones) and indices, uploaded once for all its
 // replays: each picture then sends only its XF data. False when the buffers could not be made.
+// Called again in the same frame it uploads only the passes recorded since, after the others': the
+// passes an EFB read needs drawn early (drawRecorded) are drawn from the same buffers as the replays,
+// instead of going to the GPU twice.
 bool GpuRenderer::uploadFrame() {
     auto align = [](std::size_t v, std::size_t a) { return (v + a - 1) & ~(a - 1); };
-    std::size_t vbo = 0, ibo = 0;
-    for (ReplayPass& p : mCurFrame) {
-        std::size_t v = 0;
-        for (Draw& d : p.draws) {
-            if (d.gpuXf) continue;
-            const u32 tier = (d.pipeKey >> 18) & 3, stride = 48 + (tier == 0 ? 2 : tier == 1 ? 4 : 8) * 12;
-            d.byteOff = static_cast<u32>(v);
-            v += static_cast<std::size_t>(d.count) * stride;
-        }
-        p.vboAt = static_cast<u32>(vbo);
-        p.rawAt = static_cast<u32>(vbo + align(v, 16));
-        vbo = align(p.rawAt + p.raw.size(), 256);
-        p.iboAt = static_cast<u32>(ibo);
-        ibo = align(ibo + p.idx.size() * 4, 256);
-    }
-    if (vbo + ibo > 0xFFFFFFFFull) return false;
-    if (vbo + ibo == 0) return true;
-    auto grow = [&](SDL_GPUBuffer*& buf, u32& size, std::size_t need, SDL_GPUBufferUsageFlags usage) {
-        if (!need || (buf && need <= size)) return;
-        if (buf) SDL_ReleaseGPUBuffer(mDev, buf);
-        size = static_cast<u32>(std::min<std::size_t>(std::max<std::size_t>(need + need / 2, 4u << 20), 0xFFFFFFFFull));
-        SDL_GPUBufferCreateInfo bi{};
-        bi.usage = usage;
-        bi.size = size;
-        buf = SDL_CreateGPUBuffer(mDev, &bi);
-        if (!buf) size = 0;
-    };
-    grow(mReplayVbo, mReplayVboSize, vbo, SDL_GPU_BUFFERUSAGE_VERTEX);
-    grow(mReplayIbo, mReplayIboSize, ibo, SDL_GPU_BUFFERUSAGE_INDEX);
-    if (vbo + ibo > mReplayUpSize || !mReplayUp) {
-        if (mReplayUp) SDL_ReleaseGPUTransferBuffer(mDev, mReplayUp);
-        mReplayUpSize = static_cast<u32>(std::min<std::size_t>(std::max<std::size_t>((vbo + ibo) * 3 / 2, 8u << 20), 0xFFFFFFFFull));
-        SDL_GPUTransferBufferCreateInfo tb{};
-        tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        tb.size = mReplayUpSize;
-        mReplayUp = SDL_CreateGPUTransferBuffer(mDev, &tb);
-        if (!mReplayUp) mReplayUpSize = 0;
-    }
-    if ((vbo && !mReplayVbo) || (ibo && !mReplayIbo) || !mReplayUp) return false;
-    u8* const m = static_cast<u8*>(SDL_MapGPUTransferBuffer(mDev, mReplayUp, true));
-    if (!m) return false;
-    for (const ReplayPass& p : mCurFrame) {
-        for (const Draw& d : p.draws) {
-            if (d.gpuXf) continue;
-            const u32 tier = (d.pipeKey >> 18) & 3, stride = 48 + (tier == 0 ? 2 : tier == 1 ? 4 : 8) * 12;
-            u8* o = m + p.vboAt + d.byteOff;
-            if (stride == sizeof(Vertex)) {
-                std::memcpy(o, &p.verts[d.first], static_cast<std::size_t>(d.count) * stride);
-            } else {
-                for (u32 k = 0; k < d.count; k++, o += stride) std::memcpy(o, &p.verts[d.first + k], stride);
+    if (mResPasses > mCurFrame.size()) mResPasses = 0;
+    if (mResPasses == 0) mResVbo = mResIbo = 0;
+    for (int attempt = 0;; attempt++) {
+        std::size_t vbo = mResVbo, ibo = mResIbo;
+        for (std::size_t i = mResPasses; i < mCurFrame.size(); i++) {
+            ReplayPass& p = mCurFrame[i];
+            std::size_t v = 0;
+            for (Draw& d : p.draws) {
+                if (d.gpuXf) continue;
+                const u32 tier = (d.pipeKey >> 18) & 3, stride = 48 + (tier == 0 ? 2 : tier == 1 ? 4 : 8) * 12;
+                d.byteOff = static_cast<u32>(v);
+                v += static_cast<std::size_t>(d.count) * stride;
             }
+            p.vboAt = static_cast<u32>(vbo);
+            p.rawAt = static_cast<u32>(vbo + align(v, 16));
+            vbo = align(p.rawAt + p.raw.size(), 256);
+            p.iboAt = static_cast<u32>(ibo);
+            ibo = align(ibo + p.idx.size() * 4, 256);
         }
-        if (!p.raw.empty()) std::memcpy(m + p.rawAt, p.raw.data(), p.raw.size());
-        if (!p.idx.empty()) std::memcpy(m + vbo + p.iboAt, p.idx.data(), p.idx.size() * 4);
+        if (vbo + ibo > 0xFFFFFFFFull) return false;
+        const std::size_t newVbo = vbo - mResVbo, newIbo = ibo - mResIbo;
+        if (newVbo + newIbo == 0) {
+            mResPasses = mCurFrame.size();
+            return true;
+        }
+        // A buffer too small for the rest, with passes already in it: everything again, into a bigger one.
+        if (mResPasses > 0 && attempt == 0 && ((newVbo && vbo > mReplayVboSize) || (newIbo && ibo > mReplayIboSize))) {
+            mResPasses = 0, mResVbo = mResIbo = 0;
+            continue;
+        }
+        auto grow = [&](SDL_GPUBuffer*& buf, u32& size, std::size_t need, std::size_t last, SDL_GPUBufferUsageFlags usage) {
+            if (!need || (buf && need <= size)) return;
+            if (buf) SDL_ReleaseGPUBuffer(mDev, buf);
+            // (room for a whole frame like the last, when this is only the frame's first part)
+            need = std::max(need, last);
+            size = static_cast<u32>(std::min<std::size_t>(std::max<std::size_t>(need + need / 2, 4u << 20), 0xFFFFFFFFull));
+            SDL_GPUBufferCreateInfo bi{};
+            bi.usage = usage;
+            bi.size = size;
+            buf = SDL_CreateGPUBuffer(mDev, &bi);
+            if (!buf) size = 0;
+        };
+        grow(mReplayVbo, mReplayVboSize, newVbo ? vbo : 0, mResVboLast, SDL_GPU_BUFFERUSAGE_VERTEX);
+        grow(mReplayIbo, mReplayIboSize, newIbo ? ibo : 0, mResIboLast, SDL_GPU_BUFFERUSAGE_INDEX);
+        if (newVbo + newIbo > mReplayUpSize || !mReplayUp) {
+            if (mReplayUp) SDL_ReleaseGPUTransferBuffer(mDev, mReplayUp);
+            const std::size_t want = std::max(newVbo + newIbo, mResVboLast + mResIboLast);
+            mReplayUpSize = static_cast<u32>(std::min<std::size_t>(std::max<std::size_t>(want * 3 / 2, 8u << 20), 0xFFFFFFFFull));
+            SDL_GPUTransferBufferCreateInfo tb{};
+            tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+            tb.size = mReplayUpSize;
+            mReplayUp = SDL_CreateGPUTransferBuffer(mDev, &tb);
+            if (!mReplayUp) mReplayUpSize = 0;
+        }
+        if ((newVbo && !mReplayVbo) || (newIbo && !mReplayIbo) || !mReplayUp) return false;
+        u8* const m = static_cast<u8*>(SDL_MapGPUTransferBuffer(mDev, mReplayUp, true));
+        if (!m) return false;
+        // In the transfer buffer: the new vertices, then the new indices.
+        for (std::size_t i = mResPasses; i < mCurFrame.size(); i++) {
+            const ReplayPass& p = mCurFrame[i];
+            for (const Draw& d : p.draws) {
+                if (d.gpuXf) continue;
+                const u32 tier = (d.pipeKey >> 18) & 3, stride = 48 + (tier == 0 ? 2 : tier == 1 ? 4 : 8) * 12;
+                u8* o = m + (p.vboAt - mResVbo) + d.byteOff;
+                if (stride == sizeof(Vertex)) {
+                    std::memcpy(o, &p.verts[d.first], static_cast<std::size_t>(d.count) * stride);
+                } else {
+                    for (u32 k = 0; k < d.count; k++, o += stride) std::memcpy(o, &p.verts[d.first + k], stride);
+                }
+            }
+            if (!p.raw.empty()) std::memcpy(m + (p.rawAt - mResVbo), p.raw.data(), p.raw.size());
+            if (!p.idx.empty()) std::memcpy(m + newVbo + (p.iboAt - mResIbo), p.idx.data(), p.idx.size() * 4);
+        }
+        SDL_UnmapGPUTransferBuffer(mDev, mReplayUp);
+        const u32 carried = mPendingFlushes;
+        SDL_GPUCommandBuffer* cmd = takeCmd();
+        if (!cmd) return false;
+        // The frame's first part gets a buffer nothing on the GPU still reads (cycled); the rest goes
+        // after it in the same one, which draws already recorded read the first part of.
+        SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
+        if (newVbo) {
+            SDL_GPUTransferBufferLocation src{mReplayUp, 0};
+            SDL_GPUBufferRegion dst{mReplayVbo, static_cast<Uint32>(mResVbo), static_cast<Uint32>(newVbo)};
+            SDL_UploadToGPUBuffer(cp, &src, &dst, mResVbo == 0);
+        }
+        if (newIbo) {
+            SDL_GPUTransferBufferLocation src{mReplayUp, static_cast<Uint32>(newVbo)};
+            SDL_GPUBufferRegion dst{mReplayIbo, static_cast<Uint32>(mResIbo), static_cast<Uint32>(newIbo)};
+            SDL_UploadToGPUBuffer(cp, &src, &dst, mResIbo == 0);
+        }
+        SDL_EndGPUCopyPass(cp);
+        mPendingBytes += mReplayUpSize + (newVbo ? mReplayVboSize : 0) + (newIbo ? mReplayIboSize : 0);  // held until the GPU is done (see submit)
+        mPendingCmd = cmd;  // goes with the next draws
+        mPendingFlushes = carried;
+        uploadBytes += newVbo + newIbo, uploadVertexBytes += newVbo, uploadIndexBytes += newIbo;
+        mResPasses = mCurFrame.size(), mResVbo = vbo, mResIbo = ibo;
+        return true;
     }
-    SDL_UnmapGPUTransferBuffer(mDev, mReplayUp);
-    const u32 carried = mPendingFlushes;
-    SDL_GPUCommandBuffer* cmd = takeCmd();
-    if (!cmd) return false;
-    SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
-    if (vbo) {
-        SDL_GPUTransferBufferLocation src{mReplayUp, 0};
-        SDL_GPUBufferRegion dst{mReplayVbo, 0, static_cast<Uint32>(vbo)};
-        SDL_UploadToGPUBuffer(cp, &src, &dst, true);
-    }
-    if (ibo) {
-        SDL_GPUTransferBufferLocation src{mReplayUp, static_cast<Uint32>(vbo)};
-        SDL_GPUBufferRegion dst{mReplayIbo, 0, static_cast<Uint32>(ibo)};
-        SDL_UploadToGPUBuffer(cp, &src, &dst, true);
-    }
-    SDL_EndGPUCopyPass(cp);
-    mPendingBytes += mReplayUpSize + (vbo ? mReplayVboSize : 0) + (ibo ? mReplayIboSize : 0);  // held until the GPU is done (see submit)
-    mPendingCmd = cmd;  // goes with the first replay's draws
-    mPendingFlushes = carried;
-    uploadBytes += vbo + ibo, uploadVertexBytes += vbo, uploadIndexBytes += ibo;
-    return true;
 }
 
-u64 GpuRenderer::drawKey(const Draw& d, const std::vector<u8, NoInitAllocator<u8>>& raw) {
-    const u32 xtier = (d.pipeKey >> 21) & 3, ntex = xtier == 0 ? 0 : xtier == 1 ? 2 : xtier == 2 ? 4 : 8;
-    u64 h = 1469598103934665603ull;
-    auto mix = [&](u64 v) { h = (h ^ v) * 1099511628211ull; };
-    mix(d.vtxCount), mix(d.idxCount), mix(d.pipeKey), mix(d.xfHdr[1]), mix(d.xfHdr[2]);
-    // The vertices in four lanes: one chain of multiplies waits for each one in turn.
-    const u8* const v = raw.data() + d.rawOff;
-    const std::size_t n = (44 + ntex * 8) * static_cast<std::size_t>(d.vtxCount);
-    u64 lane[4] = {h, h + 1, h + 2, h + 3};
+// G2C_S19=0 turns every step 19 switch off at once (for the tests).
+static bool vbOnce() {
+    static const bool on = [] {
+        const char* e = std::getenv("G2C_VB_ONCE");
+        return s19On() && !(e && e[0] == '0');
+    }();
+    return on;
+}
+
+// G2C_REPLAY_LIST=0: every picture resolves and compares each draw's state itself, as before.
+static bool listOn() {
+    static const bool on = [] {
+        const char* e = std::getenv("G2C_REPLAY_LIST");
+        return s19On() && !(e && e[0] == '0');
+    }();
+    return on;
+}
+
+// G2C_REPLAY_HEAP=0: the vertices of a recorded frame's draws are copied into its passes' raw bytes (as the
+// match key's G2C_MATCH_FAST needs, since the key then reads no vertices; G2C_MATCH_VERIFY reads them).
+static bool heapRecOn() {
+    static const bool on = [] {
+        const char* e = std::getenv("G2C_REPLAY_HEAP");
+        const char* f = std::getenv("G2C_MATCH_FAST");
+        return s19On() && !(e && e[0] == '0') && !(f && f[0] == '0') && !std::getenv("G2C_MATCH_VERIFY");
+    }();
+    return on;
+}
+
+static bool s19On() {
+    static const bool on = [] {
+        const char* e = std::getenv("G2C_S19");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
+// The hash of a draw's packed vertices. The vertices in four lanes: one chain of multiplies waits for
+// each one in turn.
+static u64 hashVerts(const u8* v, std::size_t n) {
+    const u64 seed = 1469598103934665603ull;
+    u64 lane[4] = {seed, seed + 1, seed + 2, seed + 3};
     std::size_t i = 0;
     for (; i + 32 <= n; i += 32) {
         u64 w[4];
@@ -2822,7 +3840,26 @@ u64 GpuRenderer::drawKey(const Draw& d, const std::vector<u8, NoInitAllocator<u8
         std::memcpy(&w, v + i, 8);
         lane[0] = (lane[0] ^ w) * 1099511628211ull;
     }
-    for (u64 l : lane) mix(l);
+    u64 h = seed ^ n;
+    for (u64 l : lane) h = (h ^ l) * 1099511628211ull;
+    return h;
+}
+
+u64 GpuRenderer::drawKey(const Draw& d, const std::vector<u8, NoInitAllocator<u8>>& raw) {
+    static const bool fast = s19On() && !(std::getenv("G2C_MATCH_FAST") && std::getenv("G2C_MATCH_FAST")[0] == '0');
+    static const bool verify = std::getenv("G2C_MATCH_VERIFY") != nullptr;
+    const u32 xtier = (d.pipeKey >> 21) & 3, ntex = xtier == 0 ? 0 : xtier == 1 ? 2 : xtier == 2 ? 4 : 8;
+    u64 h = 1469598103934665603ull;
+    auto mix = [&](u64 v) { h = (h ^ v) * 1099511628211ull; };
+    const std::size_t n = (44 + ntex * 8) * static_cast<std::size_t>(d.vtxCount);
+    u64 vh;
+    if (fast && d.vtxHash) {
+        vh = d.vtxHash, matchFast++;
+        if (verify && hashVerts(raw.data() + d.rawOff, n) != vh) matchMismatch++;
+    } else {
+        vh = hashVerts(raw.data() + d.rawOff, n);
+    }
+    mix(d.vtxCount), mix(d.idxCount), mix(d.pipeKey), mix(d.xfHdr[1]), mix(d.xfHdr[2]), mix(vh);
     return h;
 }
 
@@ -2830,6 +3867,103 @@ u64 GpuRenderer::drawKey(const Draw& d, const std::vector<u8, NoInitAllocator<u8
 // layout, same model-space vertices. Copies of one model pair with the nearest copy left over, since
 // blending two different copies would shear the mesh; anything unmatched
 // (particles, new objects) simply keeps its latest matrices.
+// Whether the pictures in between would change this pair's matrices: any word the interpolation writes
+// differs between the two frames (a texture matrix that wrapped keeps the newest, so it never moves).
+static bool xfMoved(u32 curRow, u32 prevRow, u32 nPos, u32 nTex, const std::vector<u32>& cur, const std::vector<u32>& old) {
+    for (u32 w = 0; w < nPos * 6 * 4; w++) {
+        if (cur[curRow * 4 + w] != old[prevRow * 4 + w]) return true;
+    }
+    const u32 tb = curRow * 4 + nPos * 6 * 4, ta = prevRow * 4 + nPos * 6 * 4;
+    for (u32 j = 0; j < nTex; j++) {
+        const u32 tj = tb + j * 12, aj = ta + j * 12;
+        bool wrapped = false, differs = false;
+        for (u32 w = 0; w < 12 && !wrapped; w++) {
+            wrapped = std::fabs(asFloat(cur[tj + w]) - asFloat(old[aj + w])) >= 0.25f;
+            differs = differs || cur[tj + w] != old[aj + w];
+        }
+        if (!wrapped && differs) return true;
+    }
+    return false;
+}
+
+const char* GpuRenderer::copyKindName(u32 k) {
+    static const char* const names[24] = {"R4", "R8a", "RA4", "RA8", "RGB565", "RGB5A3", "RGBA8", "A8", "R8", "G8", "B8", "RG8", "GB8", "", "", "",
+                                          "I4", "I8", "IA4", "IA8", "", "", "", "Z"};
+    return k < 24 ? names[k] : "";
+}
+
+// Which of the frame's texture copies an in-between picture needs. A copy's texture is seen only by
+// draws that sample it before it is copied again; for the frame's last copy into a texture, also by
+// those before the frame's first copy into it (they show what the last picture left). A copy no draw
+// sees is unread: leaving it out changes no picture. Textures are told apart by the pointer in
+// Draw::tex (a texture replaced during the frame lives until its replays end: mFrameRelease).
+// kCopySame (stats only for now): the copy's window, from the last full clear covering its rectangle,
+// holds no pair of matrices that moves and samples no copy texture, so the picture before made the same.
+void GpuRenderer::classifyCopies(const std::vector<std::vector<XfMatch>>& matches, bool lerp) {
+    copyFrames++;
+    const u32 n = static_cast<u32>(mCurFrame.size());
+    std::unordered_map<SDL_GPUTexture*, u32> id;
+    for (const ReplayPass& p : mCurFrame) {
+        if (p.hasJob && !p.job.xfb && p.job.tex) id.emplace(p.job.tex, static_cast<u32>(id.size()));
+    }
+    if (id.empty()) return;
+    std::vector<std::vector<u32>> copyAt(id.size()), readAt(id.size());  // per texture: the passes that copy into it / draw with it
+    std::vector<std::vector<std::array<s32, 4>>> clears(n);              // per pass: its full clears (colour, alpha and depth)
+    std::vector<char> moved(n, 0), samples(n, 0);                        // per pass: a pair of matrices moves / a draw samples a copy
+    for (u32 i = 0; i < n; i++) {
+        const ReplayPass& p = mCurFrame[i];
+        for (const Draw& d : p.draws) {
+            for (u32 m = 0; m < 8; m++) {
+                const auto it = id.find(d.tex[m]);
+                if (it == id.end()) continue;
+                samples[i] = 1;
+                if (readAt[it->second].empty() || readAt[it->second].back() != i) readAt[it->second].push_back(i);
+            }
+            constexpr u32 kFull = kColorW | kAlphaW | kZWrite;
+            if ((d.pipeKey & kFull) == kFull && d.uniform < p.uniforms.size() && p.uniforms[d.uniform].gen[2] == 1) {
+                clears[i].push_back({d.sc[0], d.sc[1], d.sc[2], d.sc[3]});
+            }
+        }
+        if (p.hasJob && !p.job.xfb && p.job.tex) copyAt[id[p.job.tex]].push_back(i);
+        if (lerp) {
+            for (const XfMatch& m : matches[i]) moved[i] = moved[i] || m.moved;
+        }
+    }
+    for (u32 i = 0; i < n; i++) {
+        ReplayPass& p = mCurFrame[i];
+        if (!p.hasJob || p.job.xfb || !p.job.tex) continue;
+        const CopyJob& job = p.job;
+        const u32 t = id[job.tex];
+        const std::vector<u32>&cp = copyAt[t], &rd = readAt[t];
+        auto readIn = [&](u32 from, u32 to) {
+            const auto it = std::lower_bound(rd.begin(), rd.end(), from);
+            return it != rd.end() && *it <= to;
+        };
+        const auto next = std::upper_bound(cp.begin(), cp.end(), i);
+        const bool feedback = readIn(0, cp.front());
+        const bool seen = next != cp.end() ? readIn(i + 1, *next) : readIn(i + 1, n - 1) || feedback;
+        u8 cls = kCopyMade;
+        if (!seen) {
+            cls = kCopyUnread;
+        } else if (feedback) {
+            cls = kCopyFeedback;
+        } else if (lerp && cp.size() == 1) {
+            u32 c0 = ~0u;
+            for (u32 k = i + 1; k-- > 0 && c0 == ~0u;) {
+                for (const auto& c : clears[k]) {
+                    if (c[0] <= job.rect[0] && c[1] <= job.rect[1] && c[0] + c[2] >= job.rect[0] + job.rect[2] && c[1] + c[3] >= job.rect[1] + job.rect[3]) c0 = k;
+                }
+            }
+            bool same = c0 != ~0u;
+            for (u32 k = same ? c0 : 0; same && k <= i; k++) same = !moved[k] && !samples[k];
+            if (same) cls = kCopySame;
+        }
+        p.copyClass = cls;
+        copyTex++, copyPixels += static_cast<u64>(job.w) * job.h, copyDepth += job.depth ? 1 : 0, copyByClass[cls]++;
+        copyByKind[job.depth ? 23 : job.fmt >= 0x100 ? 16 + (job.fmt & 0xFF) : std::min(job.fmt, 15u)]++;
+    }
+}
+
 void GpuRenderer::matchPass(const std::unordered_map<u64, std::vector<std::pair<u32, u32>>>& table, std::unordered_map<u64, std::vector<char>>& used, const ReplayPass& cur, std::vector<XfMatch>& out) const {
     const std::unordered_set<u32> cpuPath(cur.cpuPathMats.begin(), cur.cpuPathMats.end());
     for (u32 di = 0; di < cur.draws.size(); di++) {
@@ -2891,11 +4025,33 @@ void GpuRenderer::updatePictures() {
     static const bool fixedPictures = std::getenv("G2C_DUMP_FRAMES") != nullptr;
     if (mPictures == 0 || fixedPictures) mPictures = mFrameMultiple;
     if (fixedPictures || mFrameMultiple <= 1) return;
+    // No more pictures a frame than window frames in 1/60 s (a 60 Hz screen: one, nothing recorded).
+    // Not when the count is fixed (dumps, G2C_INTERP, G2C_XFB_SYNC, G2C_PRESENT_ASAP). G2C_PACE_CAP=0: off.
+    static const bool capOn = (!std::getenv("G2C_PACE_CAP") || std::atoi(std::getenv("G2C_PACE_CAP")) != 0) && !std::getenv("G2C_INTERP") &&
+                              !std::getenv("G2C_XFB_SYNC") && !std::getenv("G2C_PRESENT_ASAP");
+    u32 maxPictures = mFrameMultiple;
+    if (capOn) {
+        u64 phase = 0, period = 0;
+        windowClock(phase, period);
+        // Variable refresh: the rate is the screen's (0.97 x), held to the setting's cap.
+        if (const double vrr = mVrrHz.load()) {
+            const u32 cap = mFrameRateCap;
+            maxPictures = std::clamp(static_cast<u32>(std::ceil((cap ? std::min(vrr, static_cast<double>(cap)) : vrr) / 60.0 - 0.05)), 1u, maxPictures);
+        }
+        if (period) maxPictures = std::clamp(static_cast<u32>(std::ceil(1e9 / 60.0 / static_cast<double>(period) - 0.05)), 1u, mFrameMultiple);
+        // The setting's cap in Hz is a bound on the count too (144: 3 a frame, 120: 2).
+        if (const u32 cap = mFrameRateCap) maxPictures = std::clamp(static_cast<u32>(std::ceil(cap / 60.0 - 0.05)), 1u, maxPictures);
+    }
+    mPictures = std::min(mPictures, maxPictures);
     static constexpr double kBudgetMs = 14.5, kRoomMs = 13.0;
     const u64 busy = prof::ticks(prof::GxWorker);
-    const double busyMs = static_cast<double>(busy - mBusyMark) * prof::secondsPerTick() * 1000.0;
+    double busyMs = static_cast<double>(busy - mBusyMark) * prof::secondsPerTick() * 1000.0;
     mBusyMark = busy;
+    // (tests) G2C_TEST_PICTURE_COST_MS=<ms>: as if every picture cost the render thread that much more
+    static const double testCost = std::getenv("G2C_TEST_PICTURE_COST_MS") ? std::atof(std::getenv("G2C_TEST_PICTURE_COST_MS")) : 0.0;
+    busyMs += testCost * mPictures;
     mBusyAvg = mBusyAvg == 0.0 ? busyMs : mBusyAvg * 0.9 + busyMs * 0.1;
+    mBusyBefore = mBusyAvg;  // before a change below rescales it (the log)
     if (mPictureHold > 0) mPictureHold--;
     if (mPictureDropHold > 0) mPictureDropHold--;
     // mPictureHold only delays adding pictures. Dropping waits just mPictureDropHold, so a picture
@@ -2904,22 +4060,126 @@ void GpuRenderer::updatePictures() {
     // A scene that suddenly gets heavier (a stage entrance) shows up in single frames long before
     // the average: two frames in a row 20% over the budget go straight to one picture, which also
     // stops recording frames for interpolation (the costly part). Pictures come back as usual.
-    mOverBudget = busyMs > kBudgetMs * 1.2 ? mOverBudget + 1 : 0;
+    // Not in the first frames after a picture was added, though: starting to record frames again costs
+    // 20 to 25 ms for a frame or two by itself, which took the picture straight back every time (the
+    // game stayed at 60 with room to spare). A picture that really is too much still goes by the average.
+    static u32 addedGrace = 0;
+    if (addedGrace > 0) addedGrace--;
+    // A picture count that was added and taken away again within ten seconds didn't fit: the estimate
+    // below was too low for this scene on this machine (a player's log: one picture 7 ms, two 14.5, so
+    // 120, 60, 120, 60 every few seconds, which looks worse than a steady 60). It isn't tried again
+    // until the scene costs 15% less than when it failed, or a while has passed (a minute, then two,
+    // up to five). A count that holds for thirty seconds is forgiven.
+    // Only a drop by the average counts as that. A pair of slow frames says nothing about the estimate:
+    // a player's log had 17 to 37 ms frames every few seconds in a scene averaging 5 to 8 ms, and each
+    // one that came within ten seconds of an added picture barred that count for one to five minutes
+    // ("2 pictures didn't fit, tried at 5.0 ms for 1"), so the game sat at 60 with room to spare.
+    const u32 before = mPictures;
+    bool spiked = false;
+    if (mAddAt != 0 && mFrameSerial - mAddAt == 1800 && mPictures >= mAddCount) mFailBase[mAddCount] = 0.0, mFailWait[mAddCount] = 1800;
+    static u64 last[6] = {};
+    // [2] is the whole efbCopy call (the picture policy's input); [5] is the copy passes alone, which the log names
+    const u64 cur[6] = {prof::ticks(prof::GpuWait), prof::ticks(prof::GpuFlush), prof::ticks(prof::EfbCopy), replayTicks[0], replayTicks[4], copyTicks[0] + copyTicks[1]};
+    const double ms = prof::secondsPerTick() * 1000.0;
+    // A slow frame only counts when at least half of it went into drawing (sending and picture copies,
+    // which overlap, and waiting for the graphics card): that is what fewer pictures make shorter. A
+    // player's log had a slow frame every 13 seconds with most of the time in none of those (45 of
+    // 72: 29 ms with 3 ms of sending), and each one took a picture away for nothing.
+    const double drawMs = static_cast<double>(std::max(cur[1] - last[1], cur[2] - last[2]) + (cur[0] - last[0])) * ms + testCost * mPictures;
+    const bool slowFrame = busyMs > kBudgetMs * 1.2;
+    mOverBudget = addedGrace == 0 && slowFrame && drawMs * 2.0 >= busyMs ? mOverBudget + 1 : 0;
+    // (said in the log, at most once every five seconds, so the next log shows what such frames were doing)
+    static u64 saidElse = 0;
+    const bool elsewhere = addedGrace == 0 && slowFrame && drawMs * 2.0 < busyMs && mPictures > 1 && mFrameSerial - saidElse > 300;
+    if (elsewhere) saidElse = mFrameSerial;
     if (mOverBudget >= 2 && mPictures > 1) {
         mOverBudget = 0;
-        mBusyAvg = std::min(mBusyAvg, busyMs) / mPictures;
+        // The first time one picture goes, and only a second pair of slow frames within two seconds
+        // goes to one picture: a short hitch in a scene with room (a player's log: 240, one pair of
+        // slow frames, 60, then twelve seconds climbing back, over and over) costs one step, and a
+        // scene that really got heavier is still at one picture four frames in.
+        static u64 lastSpike = 0;
+        const bool again = lastSpike != 0 && mFrameSerial - lastSpike < 120;
+        lastSpike = mFrameSerial;
+        const u32 to = again || mPictures == 2 ? 1 : mPictures - 1;
+        mBusyAvg = std::min(mBusyAvg, busyMs) * to / mPictures;
         // A fixed wait before trying again: these spikes come with loading and scene changes, and
         // doubling the back-off for each would keep the pictures away for minutes.
-        mPictures = 1, mPictureDropHold = 15, mPictureHold = 240;
+        mPictures = to, mPictureDropHold = 15, mPictureHold = 240;
+        mDropWhy = "two slow frames in a row";
+        spiked = true;
     } else if (mPictureDropHold == 0 && mBusyAvg > kBudgetMs && mPictures > 1) {
         mBusyAvg *= static_cast<double>(mPictures - 1) / mPictures;
         mPictures--, mPictureHold = 15, mPictureDropHold = 15;
+        mDropWhy = "the average is over the budget";
         if (mPictures == 1) {  // each time it falls back this far, wait longer before trying again
             mPictureHold = mPictureBackoff;
             mPictureBackoff = std::min(mPictureBackoff * 2, 3600u);
         }
-    } else if (mPictureHold == 0 && mPictures < mFrameMultiple && mBusyAvg * (1.0 + 0.6 / mPictures) < kRoomMs) {
-        mPictures++, mPictureHold = 240, mPictureDropHold = 0;
+    } else if (mPictureHold == 0 && mPictures < maxPictures && mBusyAvg * (1.0 + 0.6 / mPictures) < kRoomMs &&
+               !(mFailBase[mPictures + 1] > 0.0 && mFrameSerial - mFailAt[mPictures + 1] < mFailWait[mPictures + 1] && mBusyAvg > mFailBase[mPictures + 1] * 0.85)) {
+        mAddBase = mBusyAvg, mAddAt = mFrameSerial, mAddCount = mPictures + 1;
+        mPictures++, mPictureHold = 240, mPictureDropHold = 0, addedGrace = 12;
+        mDropWhy = "";
+    }
+    if (mPictures < before && !spiked && mAddAt != 0 && before == mAddCount && mFrameSerial - mAddAt < 600) {
+        mFailBase[before] = mAddBase, mFailAt[before] = mFrameSerial;
+        mFailWait[before] = std::min(mFailWait[before] * 2, 18000u);
+        mAddAt = 0;
+        char b[200];
+        std::snprintf(b, sizeof b, "[gx] frame rate: %u pictures a frame didn't fit here (tried at %.1f ms a frame for %u); not tried again for %u s unless the scene gets lighter",
+                      before, mAddBase, before - 1, mFailWait[before] / 60);
+        if (log) log(b);
+    }
+    // (tests) G2C_PICTURE_TRACE=1: every frame's render-thread time and where it went.
+    static const bool trace = std::getenv("G2C_PICTURE_TRACE") != nullptr;
+    // Where the time goes, averaged like the busy time: a player's log names it with each change.
+    static double part[6] = {};
+    for (int i = 0; i < 6; i++) part[i] = part[i] * 0.9 + static_cast<double>(cur[i] - last[i]) * ms * 0.1;
+    if (trace && log) {
+        char b[200];
+        std::snprintf(b, sizeof b, "[trace] f%llu pictures %u busy %.1f avg %.1f: gpuwait %.1f flush %.1f efb %.1f record %.1f replaydraw %.1f copies %.1f grace %u over %u",
+                      static_cast<unsigned long long>(mFrameSerial), mPictures, busyMs, mBusyAvg, (cur[0] - last[0]) * ms, (cur[1] - last[1]) * ms,
+                      (cur[2] - last[2]) * ms, (cur[3] - last[3]) * ms, (cur[4] - last[4]) * ms, (cur[5] - last[5]) * ms, addedGrace, mOverBudget);
+        log(b);
+    }
+    // Of "sending": the part spent inside the graphics driver taking the command buffers, and how many
+    // there were (a player's log: sending cost three times what it does elsewhere, with no wait for the
+    // graphics card; this tells a slow driver call, an overlay or recorder hooked into it included,
+    // from the renderer's own work).
+    static u64 lastHand[2] = {};
+    static double hand[2] = {};
+    hand[0] = hand[0] * 0.9 + static_cast<double>(gHandTicks - lastHand[0]) * ms * 0.1;
+    hand[1] = hand[1] * 0.9 + static_cast<double>(gHandCount - lastHand[1]) * 0.1;
+    // A pair of slow frames that took pictures away: where the second one's time went, not averaged
+    // (the line further down can come two seconds later, with that moment's numbers).
+    // (and the work that is in none of those: new pipelines and shaders, reading the game's draw
+    // commands, decoding textures. A player's log had most slow frames with little time in the rest.)
+    static u64 lastOther[4] = {};
+    const u64 other[4] = {gMadeTicks, gMadeCount, prof::ticks(prof::GxConsume), prof::ticks(prof::GxTexture)};
+    if ((spiked || elsewhere) && log) {
+        char b[560];
+        std::snprintf(b, sizeof b, "[gx] frame rate: a slow frame%s, %.1f ms at %u pictures: waiting for the graphics card %.1f, sending %.1f (%.1f inside the graphics driver for %llu command buffers), EFB copies (own) %.1f, recording %.1f, extra pictures %.1f; %llu new pipelines or shaders %.1f, reading draw commands %.1f, of that textures %.1f; per-material shaders so far: %llu compiled, %llu from disk",
+                      elsewhere ? " (not from drawing: the pictures stay)" : "", busyMs, before, (cur[0] - last[0]) * ms, (cur[1] - last[1]) * ms, static_cast<double>(gHandTicks - lastHand[0]) * ms,
+                      static_cast<unsigned long long>(gHandCount - lastHand[1]), (cur[5] - last[5]) * ms, (cur[3] - last[3]) * ms, (cur[4] - last[4]) * ms,
+                      static_cast<unsigned long long>(other[1] - lastOther[1]), static_cast<double>(other[0] - lastOther[0]) * ms,
+                      static_cast<double>(other[2] - lastOther[2]) * ms, static_cast<double>(other[3] - lastOther[3]) * ms,
+                      static_cast<unsigned long long>(mSpec ? mSpec->compiled : 0), static_cast<unsigned long long>(mSpec ? mSpec->fromDisk : 0));
+        log(b);
+    }
+    std::copy(other, other + 4, lastOther);
+    lastHand[0] = gHandTicks, lastHand[1] = gHandCount;
+    std::copy(cur, cur + 6, last);
+    // Said in the log (at most every two seconds), so a player's log shows why the frame rate fell to 60.
+    static u32 said = 0;
+    static u64 saidAt = 0;
+    if (mPictures != said && (saidAt == 0 || busy - saidAt > static_cast<u64>(2.0 / prof::secondsPerTick()))) {
+        char b[520];
+        std::snprintf(b, sizeof b, "[gx] frame rate, %llu s in: %u of %u pictures a frame (%u FPS); the render thread is busy %.1f ms a frame, average %.1f (room for more under %.1f)%s%s; before this, of %.1f ms: waiting for the graphics card %.1f, sending %.1f, EFB copies (own) %.1f, recording %.1f, extra pictures %.1f; of the sending, %.1f ms inside the graphics driver for %.0f command buffers",
+                      static_cast<unsigned long long>(mFrameSerial / 60), mPictures, mFrameMultiple, mPictures * 60, busyMs, mBusyAvg, kRoomMs,
+                      mPictures < said && *mDropWhy ? "; dropped: " : "", mPictures < said ? mDropWhy : "", mBusyBefore, part[0], part[1], part[5], part[3], part[4], hand[0], hand[1]);
+        if (log) log(b);
+        said = mPictures, saidAt = busy;
     }
 }
 
@@ -2967,7 +4227,8 @@ u64 GpuRenderer::displayBase() {
 
 void GpuRenderer::windowClock(u64& phase, u64& period) const {
     phase = mWinPhaseNs.load(std::memory_order_relaxed), period = mWinPeriodNs.load(std::memory_order_relaxed);
-    if (period < 3000000 || period > 34000000 || SDL_GetTicksNS() > phase + 200000000) period = 0;
+    if (mVrrHz.load(std::memory_order_relaxed) > 0.0) period = 0;  // variable refresh: no window clock
+    if (period < 1500000 || period > 34000000 || SDL_GetTicksNS() > phase + 200000000) period = 0;
 }
 
 // The first middle of a window frame at or after `at`. A picture due there is shown by the call that
@@ -2989,7 +4250,21 @@ u64 GpuRenderer::snapToWindow(u64 at) {
 
 void GpuRenderer::replayFrame() {
     static constexpr u64 kPeriodNs = 1000000000ull / 60;
+    static const bool tlog = std::getenv("G2C_REPLAY_TLOG") != nullptr;
+    const u64 copies0 = gpuCopies;
+    u64 mtick = prof::now();
+    auto mlap = [&](u32 part) {  // (stats) matching's parts: keys, table, pairing
+        const u64 t = prof::now();
+        matchTicks[part] += t - mtick;
+        mtick = t;
+    };
     static const bool immediate = std::getenv("G2C_DUMP_FRAMES") != nullptr || std::getenv("G2C_XFB_SYNC") != nullptr || std::getenv("G2C_INTERP") != nullptr;
+    // (tests) G2C_COPY_SKIP_ALL=1: in-between pictures leave out every texture copy, wrong pictures and
+    // all: the most that skipping copies could save.
+    static const bool copySkipAll = [] { const char* e = std::getenv("G2C_COPY_SKIP_ALL"); return e && *e == '1'; }();
+    // G2C_COPY_SKIP=0: in-between pictures make every texture copy again (otherwise they leave out the
+    // ones no draw reads, classifyCopies' kCopyUnread: no picture can tell).
+    static const bool copySkipUnread = [] { const char* e = std::getenv("G2C_COPY_SKIP"); return !e || *e != '0'; }();
     const bool lerp = !mPrevFrame.empty();
     u64 tick = prof::now();
     auto lap = [&](u32 bucket) {  // (stats) the time since the last lap goes to replayTicks[bucket]
@@ -3001,8 +4276,12 @@ void GpuRenderer::replayFrame() {
     // This frame's draw keys, made once: they are looked up again as the previous frame's.
     for (ReplayPass& p : mCurFrame) {
         p.keys.resize(p.draws.size());
-        for (std::size_t k = 0; k < p.draws.size(); k++) p.keys[k] = p.draws[k].gpuXf ? drawKey(p.draws[k], p.raw) : 0;
+        for (std::size_t k = 0; k < p.draws.size(); k++) {
+            p.keys[k] = p.draws[k].gpuXf ? drawKey(p.draws[k], p.raw) : 0;
+            matchKeyed += p.draws[k].gpuXf;
+        }
     }
+    mlap(0);
     std::vector<std::vector<XfMatch>> matches(mCurFrame.size());
     std::vector<std::vector<char>> inside(mCurFrame.size());  // per draw: needs no near/far check (below)
     if (lerp) {
@@ -3015,11 +4294,13 @@ void GpuRenderer::replayFrame() {
                 if (pp.draws[k].gpuXf) table[pp.keys[k]].push_back({i, k});
             }
         }
+        mlap(1);
         std::unordered_map<u64, std::vector<char>> used;
         std::vector<u32> rowFirst;
         for (std::size_t i = 0; i < mCurFrame.size(); i++) {
             const ReplayPass& p = mCurFrame[i];
             matchPass(table, used, p, matches[i]);
+            for (XfMatch& m : matches[i]) m.moved = xfMoved(m.curRow, m.prevRow, m.nPos, m.nTex, p.xf, mPrevFrame[m.prevPass].xf);
             // Every vertex of a GPU-XF draw was between the near and far planes in both frames (or it
             // would have taken the CPU path), and a vertex's depth in a pose between two is between its
             // depths in those two. So a matched draw stays inside when its matrices are blended from its
@@ -3040,6 +4321,8 @@ void GpuRenderer::replayFrame() {
             }
         }
     }
+    classifyCopies(matches, lerp);
+    mlap(2);
     const u32 pictures = mPictures;
     const PaceKnobs& pace = paceKnobs();
     // The pictures: when each is due and where it falls between the last frame (0) and this one (1).
@@ -3047,37 +4330,62 @@ void GpuRenderer::replayFrame() {
         u64 at;
         f32 t;
     };
-    std::array<Shot, 8> plan{};
+    std::array<Shot, 9> plan{};
     u32 shots = 0;
     displayBase();
     u64 phase = 0, period = 0;
     if (!immediate && !pace.asap) windowClock(phase, period);
-    if (period && period < kPeriodNs) {
+    // (tests) G2C_TEST_VCLOCK=<Hz>: under frame dumps, a virtual window (phase 0, period 1/Hz) and the
+    // frame's place = its number x 1/60 s, so dumps plan on the window branch with repeatable t values.
+    static const double vHz = std::getenv("G2C_TEST_VCLOCK") ? std::atof(std::getenv("G2C_TEST_VCLOCK")) : 0.0;
+    const bool vclock = immediate && vHz > 0.0;
+    if (vclock) phase = 0, period = static_cast<u64>(1e9 / vHz);
+    const double vrrHz = mVrrHz.load();
+    if (vrrHz > 0.0 && !vclock && !immediate && !pace.asap) {
+        // Variable refresh: the slots are a lattice of 1e9 / rate, kept across guest frames (reset when it is a frame away from
+        // this one's), and the window thread shows each picture at its own time: no window clock. The same t formula.
+        const u64 from = mDisplayBase + pace.aheadNs, to = from + kPeriodNs;
+        const u32 cap = mFrameRateCap.load();
+        const double rate = std::min({60.0 * pictures, cap ? static_cast<double>(cap) : 1e9, vrrHz});
+        const u64 step = static_cast<u64>(1e9 / rate);
+        if (mVrrNext == 0 || mVrrNext + kPeriodNs < from || mVrrNext > from + kPeriodNs + step) mVrrNext = from + step;
+        while (mVrrNext <= from) mVrrNext += step;
+        for (; mVrrNext <= to && shots < plan.size(); mVrrNext += step) {
+            plan[shots++] = {mVrrNext, static_cast<f32>(static_cast<double>(mVrrNext - from) / static_cast<double>(kPeriodNs))};
+        }
+        if (shots == 0) plan[shots++] = {to, 1.0f};
+        if (!lerp) plan[0] = {plan[shots - 1].at, 1.0f}, shots = 1;
+        mLastSlot = 0;
+    } else if (period && period < kPeriodNs) {
         // One picture for each window frame whose middle falls in this frame's 1/60 s on the schedule
         // (which starts a little after its place, so the first has time to be drawn), showing that
         // moment: the motion is even on screen at any refresh rate, with no picture drawn and never
         // shown. The real frame is the last 1/60 s later, the next frame is needed to interpolate.
-        const u64 from = mDisplayBase + pace.aheadNs, to = from + kPeriodNs;
+        const u64 from = (vclock ? replayFrames * kPeriodNs : mDisplayBase) + pace.aheadNs, to = from + kPeriodNs;
         u64 mid = nextWindowMid(from + 1, phase, period);
         if (mLastSlot && mid < mLastSlot + period / 2) mid += ((mLastSlot + period / 2 - mid) / period + 1) * period;
+        // Which window frames get a picture: an accumulator over the window-frame sequence (kept across
+        // guest frames), so at a rate under the screen's the frames left out are spread evenly. Each
+        // picture shows the moment of its own window frame.
+        // The rate is the policy's pictures a frame, held to the setting's cap in Hz (144 with 3 pictures a frame: 144 of the screen's 165).
+        const u32 cap = immediate ? 0 : mFrameRateCap.load();
+        const double screenHz = 1e9 / static_cast<double>(period), rate = cap ? std::min(60.0 * pictures, static_cast<double>(cap)) : 60.0 * pictures;
+        const bool every = rate >= screenHz * 0.995;
+        if (every) mSlotAcc = 0.0;
         for (; mid <= to && shots < plan.size(); mid += period) {
+            if (!every) {
+                mSlotAcc += rate / screenHz;
+                if (mSlotAcc < 1.0 - 1e-9) continue;
+                mSlotAcc -= 1.0;
+            }
             plan[shots++] = {mid, static_cast<f32>(static_cast<double>(mid - from) / static_cast<double>(kPeriodNs))};
         }
-        // At a whole multiple of 60 Hz (60, 120, 240) the window frames keep their place against the
-        // guest's frames: the moments shift so the last picture is the real frame. The motion stays
-        // as even (each picture's moment is still its window frame's, one place earlier for all), and
-        // the last replay is exact, with no interpolating to pay for (about 1 ms of the render
-        // thread a picture in Haunty Halls). The same while the render thread can't make a picture
-        // for every window frame (fewer pictures than the rate asks for): the motion is uneven then
-        // anyway, and the cheaper replay keeps it from dropping to one picture more often.
+        // At a whole multiple of 60 Hz (120, 180, 240) with a picture for every window frame, the window
+        // frames keep their place against the guest's: the last picture is the real frame (no
+        // interpolating to pay for), and t is exactly the evenly spaced plan's k / n.
         const double perFrame = static_cast<double>(kPeriodNs) / static_cast<double>(period);
-        if (shots && (std::fabs(perFrame - std::round(perFrame)) < 0.01 || pictures < mFrameMultiple)) {
-            const f32 slip = static_cast<f32>(static_cast<double>(to - plan[shots - 1].at) / static_cast<double>(kPeriodNs));
-            for (u32 s = 0; s < shots; s++) plan[s].t = std::min(plan[s].t + slip, 1.0f);
-        }
-        if (shots > pictures) {  // fewer pictures than window frames (the render thread is busy): the latest
-            std::copy(plan.begin() + (shots - pictures), plan.begin() + shots, plan.begin());
-            shots = pictures;
+        if (every && shots && shots == static_cast<u32>(std::lround(perFrame)) && std::fabs(perFrame - std::round(perFrame)) < 0.01) {
+            for (u32 k = 0; k < shots; k++) plan[k].t = static_cast<f32>(k + 1) / static_cast<f32>(shots);
         }
         if (shots == 0) plan[shots++] = {std::max(to, mLastSlot), 1.0f};
         if (!lerp) plan[0] = {plan[shots - 1].at, 1.0f}, shots = 1;
@@ -3091,14 +4399,18 @@ void GpuRenderer::replayFrame() {
         mLastSlot = 0;
     }
     lap(1);
+    matchTicks[3] += prof::now() - mtick;
     const bool resident = !replayOld() && uploadFrame();
     lap(5);
     mReplaying = true;
     for (u32 s = 0; s < shots; s++) {
-        mNextDisplayAt = plan[s].at;
+        mNextDisplayAt = vclock ? 0 : plan[s].at;
         const f32 t = plan[s].t;
+        mNextT = t;
+        if (vclock && std::getenv("G2C_PICTURE_TIMES")) std::printf("[pic] frame %llu shot %u/%u t %.7f\n", static_cast<unsigned long long>(mFrameSerial), s + 1, shots, static_cast<double>(t));
         const bool between = lerp && t < 0.9999f;
         replayPictures++, replayBetween += between ? 1 : 0;
+        if (tlog) std::printf("[replay] frame %llu picture %u of %u t %.3f\n", static_cast<unsigned long long>(replayFrames), s + 1, shots, t);
         for (std::size_t i = 0; i < mCurFrame.size(); i++) {
             const ReplayPass& p = mCurFrame[i];
             if (resident) mXfData = p.xf, mResident = &p;
@@ -3106,10 +4418,12 @@ void GpuRenderer::replayFrame() {
             replayDraws += p.draws.size();
             lap(6);
             if (between) {
+                replayCnt[11] += mXfData.size() / 4;
                 mRowSeen.assign(mXfData.size() / 4, 0);
                 for (const XfMatch& m : matches[i]) {
                     if (mRowSeen[m.curRow]) continue;
                     mRowSeen[m.curRow] = 1;
+                    replayCnt[10] += m.nPos * 6 + m.nTex * 3;
                     const std::vector<u32>& old = mPrevFrame[m.prevPass].xf;
                     // position + normal matrices
                     for (u32 w = 0; w < m.nPos * 6 * 4; w++) {
@@ -3133,7 +4447,8 @@ void GpuRenderer::replayFrame() {
                 // Real draws that cross the near/far planes take the CPU clipping path. An
                 // interpolated pose may cross them where neither real frame does: such a draw
                 // keeps its real matrices.
-                for (std::size_t k = 0; k < p.draws.size(); k++) {
+                // (With clipping on the GPU there is no such path: it cuts the pose between as well.)
+                for (std::size_t k = 0; k < p.draws.size() && !gpuClipOn(); k++) {
                     const Draw& d = p.draws[k];
                     if (!d.gpuXf || !mRowSeen[d.xfHdr[0]] || (inside[i][k] && !replayOld())) continue;
                     const u32 xtier = (d.pipeKey >> 21) & 3, stride = 44 + (xtier == 0 ? 0 : xtier == 1 ? 2 : xtier == 2 ? 4 : 8) * 8;
@@ -3156,15 +4471,23 @@ void GpuRenderer::replayFrame() {
                 }
                 lap(3);
             }
+            // The frame's last picture makes every copy, so the next frame starts from the real textures.
+            if (between && s + 1 < shots && p.hasJob && !p.job.xfb) {
+                copiesWouldSkip[p.copyClass]++;
+                mSkipCopy = copySkipAll || (copySkipUnread && p.copyClass == kCopyUnread);
+                if (mSkipCopy) copiesSkipped[p.copyClass]++;
+            }
             flush(nullptr, p.hasJob ? &p.job : nullptr);
+            mSkipCopy = false;
             mResident = nullptr;
             lap(4);
         }
         pollXfb(false);
         lap(4);
     }
+    replayCnt[9] += gpuCopies - copies0;
     mReplaying = false;
-    mNextDisplayAt = 0;
+    mNextDisplayAt = 0, mNextT = 1.0f;
     mDisplayBase += kPeriodNs;
     for (SDL_GPUTexture* t : mFrameRelease) SDL_ReleaseGPUTexture(mDev, t);
     mFrameRelease.clear();
@@ -3174,10 +4497,22 @@ void GpuRenderer::replayFrame() {
     }
     mPrevFrame.clear();
     mPrevFrame.swap(mCurFrame);
+    mResVboLast = mResVbo, mResIboLast = mResIbo;
+    mResPasses = 0, mResVbo = mResIbo = 0;
+}
+
+void GpuRenderer::tracePicture(const char* what, const Picture& p, u64 now) {
+    static const bool on = std::getenv("G2C_PICTURE_TIMES") != nullptr;
+    if (on) {
+        std::printf("[pic] frame %llu due %.3f t %.5f queued %.3f %s %.3f\n", static_cast<unsigned long long>(p.frame), static_cast<double>(p.due) / 1e6,
+                    static_cast<double>(p.t), static_cast<double>(p.queuedAt) / 1e6, what, static_cast<double>(now) / 1e6);
+    }
 }
 
 int GpuRenderer::acquirePicture(u32 w, u32 h) {
-    static constexpr u32 kPictures = 12;  // on screen, queued (up to a guest frame ahead) and in flight
+    // On screen, queued (up to a guest frame ahead) and in flight: 12, more only when the multiple needs it
+    // (each is a full-size texture: 8 MB at 1080p).
+    const u32 kPictures = std::max<u32>(12, 2 * mFrameMultiple + 3);
     std::lock_guard<std::mutex> g(frameLock);
     if (mPics.size() < kPictures) mPics.resize(kPictures);
     int pick = -1;
@@ -3188,6 +4523,8 @@ int GpuRenderer::acquirePicture(u32 w, u32 h) {
     if (pick < 0) {  // all queued: the oldest waiting one is dropped
         pick = mPicQueue.front().second;
         mPicQueue.pop_front();
+        screenPoolFull++;
+        tracePicture("dropped", mPics[pick], SDL_GetTicksNS());
     }
     mPicNext = (static_cast<u32>(pick) + 1) % kPictures;
     Picture& p = mPics[pick];
@@ -3223,9 +4560,17 @@ std::vector<float> GpuRenderer::takeArrivals(std::vector<float>* due) {
     return std::exchange(mArrivals, {});
 }
 
+u64 GpuRenderer::nextDueNs() {
+    std::lock_guard<std::mutex> g(frameLock);
+    u64 due = mPicQueue.empty() ? 0 : mPicQueue.front().first;
+    if (!mPresent.empty() && (due == 0 || mPresent.front().at < due)) due = mPresent.front().at;
+    return due;
+}
+
 void GpuRenderer::presentDue(u64 nowNs) {
     std::lock_guard<std::mutex> g(frameLock);
     u32 shown = 0;
+    int lastPic = -1;
     screenFrames++;
     // The window's frame clock (see windowClock). The calls come a little after the compositor's
     // frames, later when the window thread was held up: the phase follows them slowly, so one late
@@ -3251,10 +4596,15 @@ void GpuRenderer::presentDue(u64 nowNs) {
     mWinPhaseNs.store(mWinPhase, std::memory_order_relaxed);
     while (!mPicQueue.empty() && mPicQueue.front().first <= nowNs) {
         shown++;
+        if (shown > 1) {  // another picture was due in this call: the one it replaces was never shown
+            const Picture& r = mPics[mPicCurrent];
+            (r.due && r.queuedAt > r.due ? screenLateRender : screenLateWindow)++;
+            tracePicture("replaced", r, nowNs);
+        }
         // The one shown until now is free once the window's next frame no longer draws it; its
         // command buffers were submitted before the render thread can submit a new copy into it.
         if (mPicCurrent >= 0) mPics[mPicCurrent].busy = false;
-        mPicCurrent = mPicQueue.front().second;
+        mPicCurrent = lastPic = mPicQueue.front().second;
         mPicQueue.pop_front();
         frameCount++;
     }
@@ -3267,6 +4617,7 @@ void GpuRenderer::presentDue(u64 nowNs) {
         shown++;
     }
     if (shown) {
+        if (lastPic >= 0) tracePicture("shown", mPics[lastPic], nowNs);
         if (mPicHeld) screenHeld[std::min(mPicHeld, 5u) - 1]++;
         mPicHeld = 1, screenNew++, screenSkipped += shown - 1;
     } else if (mPicHeld) {
@@ -3285,6 +4636,8 @@ void GpuRenderer::pollXfb(bool wait) {
             }
             SDL_ReleaseGPUFence(mDev, x.fence);
             x.fence = nullptr;
+            mInFlightBytes -= std::exchange(x.bytes, 0);
+            mGpuDoneSerial = std::max(mGpuDoneSerial, x.serial);  // (one queue: everything before it too)
         }
         const u8* p = static_cast<const u8*>(SDL_MapGPUTransferBuffer(mDev, x.buf, false));
         if (p) {
@@ -3334,6 +4687,7 @@ void GpuRenderer::efbCopy(const GxState& st) {
     const u32 pw = static_cast<u32>(physX(rect[0] + rect[2]) - job.sx), ph = static_cast<u32>(physY(rect[1] + rect[3]) - job.sy);
     job.depth = (st.bp[0x43] & 7) == 3;
     job.xfb = xfb;
+    std::copy(rect, rect + 4, job.rect);
     if (xfb) {
         job.w = mScaleX == 1.0f ? std::min(w, 1024u) : std::min(pw, mXfbTexW);
         job.h = mScaleY == 1.0f ? std::min(h, 1024u) : std::min(ph, mXfbTexH);
@@ -3360,6 +4714,7 @@ void GpuRenderer::efbCopy(const GxState& st) {
         if (!captured && !asap) mNextDisplayAt = 0, mDisplayBase += 1000000000ull / 60;
         mHoldXfb = false;
         if (captured) replayFrame();
+        heapFrameEnd();
         mCapturing = mFrameMultiple > 1 && mPictures > 1;
         if (!mCapturing && !mPrevFrame.empty()) {
             // Recording again later must not blend from this frame, seconds old by then.
@@ -3439,6 +4794,7 @@ void GpuRenderer::efbCopy(const GxState& st) {
             }
         }
         if (job.tex) flush(nullptr, &job);
+        if (mZVerify && job.depth && !mCapturing) verifyDepth(1, job.sx, job.sy, pw, ph);  // (not while recording for replays)
     }
     if ((ctl >> 11) & 1) {  // clear the source rectangle
         const u32 ar = st.bp[0x4F], gb = st.bp[0x50];

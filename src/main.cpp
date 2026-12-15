@@ -11,12 +11,16 @@
 #include "png.hpp"
 #include "title_menu.hpp"
 #include "crash_report.hpp"
+#include "critical.hpp"
 #include "coop_panel.hpp"
+#include "powerup_bar.hpp"
+#include "item_icons.hpp"
 #include "first_run.hpp"
 #include "join_screen.hpp"
 #include "logo_resource.hpp"
 #include "layout/nw4r_layout.hpp"
 #include "gx/gpu_renderer.hpp"
+#include "gx/hash.hpp"
 #include "coop_yoshi_patch.hpp"
 #include "gpu_canvas.hpp"
 #include "profile.hpp"
@@ -29,6 +33,7 @@
 #include "save_profiles.hpp"
 #include "hle/ios.hpp"
 #include "button_prompts.hpp"
+#include "party_board.hpp"
 #include "party_clock.hpp"
 #include "party_result.hpp"
 #include "discord_presence.hpp"
@@ -46,6 +51,7 @@ namespace g2c { extern u64 gJitFallbackHist[65536]; extern u64 gXfVerts, gXfLigh
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -55,6 +61,7 @@ namespace g2c { extern u64 gJitFallbackHist[65536]; extern u64 gXfVerts, gXfLigh
 #include <vector>
 
 #include "updater.hpp"
+#include "wii_remote.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -124,12 +131,64 @@ void bootGame(BootState& st, const fs::path& gameData) {
 }
 
 // Runs the game under the interpreter on a worker thread; the UI polls the log and counters.
+// The log goes to log.txt next to the game (this run's; a player with a problem sends that file), or
+// to G2C_LOG_FILE=<path> (debugging): every line, not just the last 4000. log.txt stops at 16 MB, so
+// hours of play can't fill a disk; critical lines (runtime/critical.hpp) are still written after that.
+FILE* gameLogFile() {
+    static FILE* const file = [] {
+        const char* e = std::getenv("G2C_LOG_FILE");
+        FILE* f = e ? std::fopen(e, "w") : std::fopen((exeDir() / "log.txt").string().c_str(), "w");
+        if (f && !e) {
+            const std::time_t now = std::time(nullptr);
+            char when[32] = "";
+            std::strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", std::localtime(&now));
+            std::fprintf(f, "Cosmic Co-op %s, started %s\n", g2c::buildLabel(), when);
+            std::fputs(g2c::systemInfo().c_str(), f);  // the machine: a log sent in names its CPU and graphics card
+        }
+        return f;
+    }();
+    return file;
+}
+std::mutex gGameLogLock;
+long long gGameLogBytes = 0;  // -1 once the cap is reached
+void writeGameLog(const std::vector<std::string>& lines) {
+    FILE* f = gameLogFile();
+    if (!f || lines.empty()) return;
+    static const bool capped = std::getenv("G2C_LOG_FILE") == nullptr;
+    std::lock_guard<std::mutex> g(gGameLogLock);
+    if (gGameLogBytes < 0) return;
+    for (const auto& l : lines) gGameLogBytes += std::fprintf(f, "%s\n", l.c_str());
+    if (capped && gGameLogBytes > (16ll << 20)) std::fprintf(f, "(the log stops here: 16 MB)\n"), gGameLogBytes = -1;
+    std::fflush(f);
+}
+// A critical line: written at once, past the cap too, and without waiting for a lock a crashed thread
+// may hold (the C library keeps one line whole).
+void writeCriticalLine(const std::string& line) {
+    if (FILE* f = gameLogFile()) {
+        std::fprintf(f, "%s\n", line.c_str());
+        std::fflush(f);
+    }
+    g2c::crashLogLine(line, true);
+}
+// An error that stops the game from starting: in the log, and in a box, since there is no window to
+// show it in (G2C_NO_CRASH_BOX=1, tests: no box).
+int startupError(const std::string& where, const std::string& what, int code) {
+    g2c::logCritical(where, what);
+    const char* noBox = std::getenv("G2C_NO_CRASH_BOX");
+    if (!(noBox && std::string(noBox) != "0"))
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Cosmic Co-op can't start", (where + ":\n" + what + "\n\nThe details are in log.txt next to the game.").c_str(), nullptr);
+    return code;
+}
+
 struct GuestRun {
     std::unique_ptr<g2c::Machine> machine;
     g2c::u64 generation = 0;  // counts start()s: a picture from an earlier run is gone (its renderer with it)
     std::thread worker;
     std::atomic<bool> stop{false};
     std::atomic<bool> running{false};
+    std::atomic<bool> held{false};  // the window in the background in solo play (Pause in background): the game waits
+    double vrrHz = 0.0;         // the most pictures a second when they are presented at their own times (variable refresh, or a frame rate above the display's); 0 = paced to the display
+    g2c::u32 frameRateCap = 0;  // the frame rate setting in Hz for the next start(); 0 = Monitor (no cap beyond the picture multiple)
     std::atomic<g2c::u64> insns{0};
     std::atomic<g2c::u64> frames{0};
     std::mutex lock;
@@ -156,6 +215,8 @@ struct GuestRun {
         machine->limitSpeed = true;
         machine->playAudio = true;
         machine->frameMultiple = frameMultiple;
+        machine->renderer().setFrameRateCap(frameRateCap);
+        machine->renderer().setVariableRefresh(vrrHz);
         machine->setQol(qol);
         machine->nandFileWritten = [m = machine.get(), cb = nandFileWritten, saved = nandSaved](const fs::path& p) {
             if (saved) saved(p);
@@ -195,9 +256,13 @@ struct GuestRun {
         stop = false;
         running = true;
         status = "Running";
-        worker = std::thread([this] {
+        worker = std::thread([this] { g2c::guardedThread("the game thread", [this] {
             auto st = g2c::Interpreter::Stop::Budget;
             while (!stop && st == g2c::Interpreter::Stop::Budget) {
+                if (held) {
+                    SDL_Delay(20);
+                    continue;
+                }
                 // FPSCR NI (set by OSInit): the Wii rounds would-be tiny (denormal) float results to 0.
                 // Without it, e.g. a rock boulder's near-zero spin made its rotation NaN (invisible).
                 const unsigned csr = _mm_getcsr() & ~0x8040u;
@@ -206,12 +271,7 @@ struct GuestRun {
                 insns = machine->cpu().insns;
                 frames = machine->mmio().viFrames();
                 std::vector<std::string> taken = machine->takeLog();
-                // G2C_LOG_FILE=<path> (debugging): keep every log line, not just the last 4000.
-                static FILE* const logFile = [] { const char* e = std::getenv("G2C_LOG_FILE"); return e ? std::fopen(e, "w") : nullptr; }();
-                if (logFile && !taken.empty()) {
-                    for (const auto& l : taken) std::fprintf(logFile, "%s\n", l.c_str());
-                    std::fflush(logFile);
-                }
+                writeGameLog(taken);
                 for (const auto& l : taken) g2c::crashLogLine(l);  // (the last ones go in a crash report)
                 std::lock_guard<std::mutex> g(lock);
                 for (auto& l : taken) {
@@ -229,6 +289,7 @@ struct GuestRun {
             if (st != g2c::Interpreter::Stop::Budget) {
                 const std::string stack = machine->backtrace(16);
                 std::fprintf(stderr, "[guest] %s\n[guest] call stack:\n%s", status.c_str(), stack.c_str());
+                g2c::logCritical("the game's CPU", status);
                 // a report for the tester to send: where the game's CPU stopped, its registers and calls
                 for (const auto& l : machine->takeLog()) g2c::crashLogLine(l);
                 const g2c::CpuContext& c = machine->cpu();
@@ -248,7 +309,7 @@ struct GuestRun {
                 if (!report.empty() && !(noBox && std::string(noBox) != "0")) g2c::showCrashReportMessage("Cosmic Co-op stopped: the game's CPU halted.", report);
             }
             running = false;
-        });
+        }); });
     }
     void halt() {
         stop = true;
@@ -311,14 +372,20 @@ float viewAspect(const g2c::LauncherSettings& settings, int ww, int wh) {
     return std::clamp(a, 4.0f / 3.0f, 32.0f / 9.0f);
 }
 
+// The "<N> FPS" counter: pictures put on the window, counted per second.
+int gFpsPresented = 0, gFpsShown = 0;
+Uint64 gFpsSince = 0;
+
 // Keyboard / gamepad / mouse -> Wii Remote + Nunchuk (channel 0), through the player's binds.
 // Mouse over the game view = pointer. In the game's menus (pause, yes/no, file select...) left
-// click is A and right click B; in play they swap: left click B (Star Bits, Yoshi's tongue), right
-// click A (Pull Stars, and whatever else takes A at the pointer). Esc is a second Pause (+) key
+// click is A and right click B; in play the mouse buttons press what the binds say (by default
+// left click B: Star Bits, Yoshi's tongue; right click A: Pull Stars, and whatever else takes A at
+// the pointer). Esc is a second Pause (+) key
 // unless an action is bound to it.
-// Gamepad left stick = Nunchuk stick, right stick or gyro = pointer (the free camera turns with the D-Pad).
+// Gamepad left stick = Nunchuk stick, right stick or gyro = pointer (the free camera turns with the D-Pad);
+// with rightStickCamera the right stick presses the D-Pad instead.
 void updatePad(g2c::PadInput& pad, SDL_Gamepad* gp, GyroAim& aim, bool viewHovered, float mx, float my, const g2c::InputBinds& binds, const bool* keys,
-               g2c::Machine* machine = nullptr) {
+               bool rightStickCamera, bool rumble, g2c::Machine* machine = nullptr) {
     using B = g2c::InputBinds;
     auto held = [&](int action) {
         const int k = binds.key[action];
@@ -330,6 +397,7 @@ void updatePad(g2c::PadInput& pad, SDL_Gamepad* gp, GyroAim& aim, bool viewHover
         return c != B::kNoPad && SDL_GetGamepadButton(gp, static_cast<SDL_GamepadButton>(c));
     };
     g2c::u32 b = 0;
+    bool mouseSpin = false;
     auto on = [&](int action, g2c::u32 bit) { if (held(action)) b |= bit; };
     on(B::A, 0x800), on(B::B, 0x400), on(B::Z, 0x2000), on(B::C, 0x4000);
     on(B::Plus, 0x10), on(B::Minus, 0x1000), on(B::Home, 0x8000), on(B::One, 0x200), on(B::Two, 0x100);
@@ -337,13 +405,36 @@ void updatePad(g2c::PadInput& pad, SDL_Gamepad* gp, GyroAim& aim, bool viewHover
     if (viewHovered) {
         const SDL_MouseButtonFlags mouse = SDL_GetMouseState(nullptr, nullptr);
         const bool play = machine && g2c::Machine::pointerModeIsPlay(machine->pointerMode.load(std::memory_order_relaxed));
-        if (mouse & SDL_BUTTON_LMASK) b |= play ? 0x400 : 0x800;
-        if (mouse & SDL_BUTTON_RMASK) b |= play ? 0x800 : 0x400;
+        if (!play) {
+            if (mouse & SDL_BUTTON_LMASK) b |= 0x800;
+            if (mouse & SDL_BUTTON_RMASK) b |= 0x400;
+        } else {
+            const SDL_MouseButtonFlags masks[B::kMouseButtons] = {SDL_BUTTON_LMASK, SDL_BUTTON_RMASK, SDL_BUTTON_MMASK, SDL_BUTTON_X1MASK, SDL_BUTTON_X2MASK};
+            for (int i = 0; i < B::kMouseButtons; i++) {
+                if (!(mouse & masks[i])) continue;
+                switch (binds.mouse[i]) {
+                case B::A: b |= 0x800; break;
+                case B::B: b |= 0x400; break;
+                case B::Z: b |= 0x2000; break;
+                case B::C: b |= 0x4000; break;
+                case B::Spin: mouseSpin = true; break;
+                case B::Plus: b |= 0x10; break;
+                case B::Minus: b |= 0x1000; break;
+                case B::One: b |= 0x200; break;
+                case B::Two: b |= 0x100; break;
+                case B::DpadUp: b |= 0x8; break;
+                case B::DpadDown: b |= 0x4; break;
+                case B::DpadLeft: b |= 0x1; break;
+                case B::DpadRight: b |= 0x2; break;
+                default: break;
+                }
+            }
+        }
     }
     if (keys[SDL_SCANCODE_ESCAPE] && std::find(std::begin(binds.key), std::end(binds.key), SDL_SCANCODE_ESCAPE) == std::end(binds.key)) b |= 0x10;
     float sx = (held(B::StickRight) ? 1.0f : 0.0f) - (held(B::StickLeft) ? 1.0f : 0.0f);
     float sy = (held(B::StickUp) ? 1.0f : 0.0f) - (held(B::StickDown) ? 1.0f : 0.0f);
-    bool shake = held(B::Spin);
+    bool shake = held(B::Spin) || mouseSpin;
     float px = viewHovered ? mx : 0.0f, py = viewHovered ? my : 0.0f;
     if (gp) {
         auto axis = [&](SDL_GamepadAxis a) { return SDL_GetGamepadAxis(gp, a) / 32767.0f; };
@@ -410,7 +501,14 @@ void updatePad(g2c::PadInput& pad, SDL_Gamepad* gp, GyroAim& aim, bool viewHover
         const float rx = axis(SDL_GAMEPAD_AXIS_RIGHTX), ry = axis(SDL_GAMEPAD_AXIS_RIGHTY);
         // (the free camera turns with the D-Pad, not this stick: qol_hooks.cpp)
         pad.camX = pad.camY = 0.0f;
-        const float tilt = std::sqrt(rx * rx + ry * ry);
+        // (as the camera stick it presses the D-Pad instead, past half way, and leaves the pointer alone)
+        if (rightStickCamera) {
+            if (rx < -0.5f) b |= 0x1;
+            if (rx > 0.5f) b |= 0x2;
+            if (ry > 0.5f) b |= 0x4;
+            if (ry < -0.5f) b |= 0x8;
+        }
+        const float tilt = rightStickCamera ? 0.0f : std::sqrt(rx * rx + ry * ry);
         constexpr float kStickDeadzone = 0.2f, kStickSpeed = 2.2f;
         if (tilt > kStickDeadzone) {
             takeOver();
@@ -447,7 +545,8 @@ void updatePad(g2c::PadInput& pad, SDL_Gamepad* gp, GyroAim& aim, bool viewHover
         if (machine) machine->aimAssistArmed = false;
     }
     if (gp) {
-        SDL_RumbleGamepad(gp, pad.rumble ? 0x6000 : 0, pad.rumble ? 0x6000 : 0, 100);
+        const Uint16 strength = pad.rumble && rumble ? 0x6000 : 0;
+        SDL_RumbleGamepad(gp, strength, strength, 100);
     }
     pad.buttons = b;
     pad.stickX = sx;
@@ -455,6 +554,28 @@ void updatePad(g2c::PadInput& pad, SDL_Gamepad* gp, GyroAim& aim, bool viewHover
     pad.shake = shake;
     pad.pointerX = px;
     pad.pointerY = py;
+}
+
+g2c::WiiRemoteSettings wiiRemoteSettings(const g2c::LauncherSettings& s) {
+    g2c::WiiRemoteSettings w;
+    w.enabled = s.wiimote || std::getenv("G2C_WIIMOTE_SIM");
+    w.pointer = s.wiimotePointer, w.sensitivity = s.wiimoteSensitivity, w.barAbove = s.wiimoteBarAbove;
+    w.invertX = s.wiimoteInvertX, w.invertY = s.wiimoteInvertY, w.rumble = s.wiimoteRumble && s.rumble;
+    return w;
+}
+
+// A real Wii Remote, on top of what updatePad made from the keyboard, mouse and gamepad: its buttons
+// add to theirs, its Nunchuk's stick wins while it is pushed, its pointer wins while it has one (a
+// remote pointed away from the sensor bar leaves the mouse's), and its acceleration goes to the game.
+void mergeWiiRemote(g2c::PadInput& pad, const g2c::WiiRemoteState& r, bool tilt) {
+    pad.remote = r.connected, pad.remoteTilt = r.connected && tilt, pad.remoteNunchuk = r.connected && r.nunchuk;
+    if (!r.connected) return;
+    pad.buttons = pad.buttons.load() | r.buttons;
+    if (r.nunchuk && (r.stickX != 0.0f || r.stickY != 0.0f)) pad.stickX = r.stickX, pad.stickY = r.stickY;
+    if (r.pointerValid) pad.pointerX = r.pointerX, pad.pointerY = r.pointerY;
+    pad.accX = r.acc[0], pad.accY = r.acc[1], pad.accZ = r.acc[2];
+    pad.nunAccX = r.nunchukAcc[0], pad.nunAccY = r.nunchukAcc[1], pad.nunAccZ = r.nunchukAcc[2];
+    pad.horizonX = r.horizonX, pad.horizonY = r.horizonY, pad.dist = r.dist;
 }
 
 // G2C_VPAD=t:cmd,... (testing): a virtual gamepad, driven at t seconds after gameplay starts.
@@ -551,7 +672,7 @@ int runHeadlessSmoke(const char* dolPath) {
     g2c::DolImage dol;
     std::string err;
     if (!g2c::read_file(dolPath, bytes) || !g2c::parse_dol(bytes, dol, err)) {
-        std::fprintf(stderr, "cannot load %s %s\n", dolPath, err.c_str());
+        g2c::logCritical("loading the game", std::string("cannot load ") + dolPath + " " + err);
         return 2;
     }
     const std::string hash = g2c::sha1_of_file(dolPath);
@@ -640,7 +761,7 @@ int runHeadlessBoot(const char* dataDir, double millions) {
         }
     }
     if (!m.boot(dataDir, exeDir() / "data" / "sb4e01_symbols.txt", err)) {
-        std::fprintf(stderr, "boot failed: %s\n", err.c_str());
+        g2c::logCritical("booting the game", err);
         return 2;
     }
     const auto budget = static_cast<g2c::u64>(millions * 1e6);
@@ -903,7 +1024,7 @@ static void printPerfStats(g2c::Machine& m) {
     top(ps.fallbacks, "interpreter fallbacks by instruction", 12, false);
 }
 
-int main(int argc, char** argv) {
+static int runMain(int argc, char** argv) {
     // --net-lag <ms>, --net-loss <percent> (testing): an internet connection simulated in co-op (what this
     // copy receives held, and lost; CoopNet::setNetSim), as G2C_NET_LAG / G2C_NET_LOSS
     for (int i = 1; i + 1 < argc; i++) {
@@ -939,6 +1060,9 @@ int main(int argc, char** argv) {
     if (argc >= 7 && std::string(argv[1]) == "--render-party-result") {
         return runRenderPartyResult(argv);
     }
+    if (argc >= 6 && std::string(argv[1]) == "--render-party-board") {
+        return g2c::runRenderPartyBoard(argv);
+    }
     // --make-logo <game_data dir> <patch root> [preview.png]: build the Cosmic Co-op logo patch.
     if ((argc == 4 || argc == 5) && std::string(argv[1]) == "--make-logo") {
         std::string err;
@@ -952,7 +1076,45 @@ int main(int argc, char** argv) {
     if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--boot") {
         return runHeadlessBoot(argv[2], argc == 4 ? std::atof(argv[3]) : 200.0);
     }
+    // --diagnose (Diagnose.bat): writes diagnose.txt next to the game, for a player whose game
+    // misbehaves on their machine: the machine, the CPU code check (the game's translated code
+    // against its reference, on this CPU) and whether each graphics mode starts here. No game data needed.
+    if (argc == 2 && std::string(argv[1]) == "--diagnose") {
+        const fs::path out = exeDir() / "diagnose.txt";
+        if (!std::freopen(out.string().c_str(), "w", stdout)) return 1;
+        std::printf("Cosmic Co-op %s diagnosis\n%s\n", g2c::buildLabel(), g2c::systemInfo().c_str());
+        int problems = 0;
+        std::printf("CPU code check:\n");
+        std::fflush(stdout);
+        const int jit = g2c::runJitSelfTest(20000);
+        std::printf("CPU code check: %s\n\n", jit ? "PROBLEM (the lines above say where)" : "OK");
+        problems += jit ? 1 : 0;
+        if (!SDL_Init(SDL_INIT_VIDEO)) {
+            std::printf("Graphics: PROBLEM, the video system didn't start (%s)\n", SDL_GetError());
+            problems++;
+        } else {
+            int started = 0;
+            for (const char* want : {"vulkan", "direct3d12"}) {
+                g2c::GpuRenderer::setPreferredDriver(want);
+                std::string got, err;
+                SDL_GPUDevice* dev = g2c::GpuRenderer::openDevice(got, err);
+                const bool ok = dev && got == want;
+                std::printf("Graphics mode %s: %s%s%s\n", want, ok ? "OK" : "did not start", !ok && !err.empty() ? ": " : "", !ok ? err.c_str() : "");
+                started += ok ? 1 : 0;
+                if (dev) SDL_DestroyGPUDevice(dev);
+            }
+            if (!started) std::printf("Graphics: PROBLEM, no graphics mode starts on this machine (update the graphics driver)\n"), problems++;
+            SDL_Quit();
+        }
+        std::printf("\nResult: %s\n", problems ? "PROBLEMS FOUND. Please send this file to the developers." : "no problem found. If the game still misbehaves, send this file and log.txt.");
+        std::fflush(stdout);
+        return problems ? 1 : 0;
+    }
     if (argc >= 2 && std::string(argv[1]) == "--jit-selftest") {
+        if (!g2c::hashSelfCheck()) {
+            std::fprintf(stderr, "hashBytes64 self-check failed\n");
+            return 1;
+        }
         return g2c::runJitSelfTest(argc >= 3 ? static_cast<g2c::u32>(std::atoi(argv[2])) : 200000);
     }
     if (argc == 3 && std::string(argv[1]) == "--smoke") {
@@ -967,6 +1129,16 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::printf("extracted %zu files\n", files);
+        return 0;
+    }
+    // --dump-item-icons <folder> (testing): the power-up bar's item pictures, rendered from the disc, as PNGs.
+    if (argc >= 3 && std::string(argv[1]) == "--dump-item-icons") {
+        for (const auto& [name, tint] : g2c::kItemIconModels) {
+            std::string log;
+            const g2c::ItemIcon icon = g2c::renderItemIcon(exeDir() / "game_data" / "files", name, 128, tint, &log);
+            std::printf("%s\n", log.c_str());
+            if (!icon.rgba.empty()) g2c::writePng((fs::path(argv[2]) / (std::string(name) + std::to_string(tint) + ".png")).string(), icon.w, icon.h, icon.rgba);
+        }
         return 0;
     }
     // Save profiles from the command line (scripts, tests): --new-profile <name> [--skip-prologue]
@@ -1024,9 +1196,10 @@ int main(int argc, char** argv) {
         std::printf("%s\n", importer.message().c_str());
         return importer.state() == g2c::GameDataImporter::State::Done && importer.hasValidGameData() ? 0 : 1;
     }
+    // A paired Wii Remote is read by wii_remote.cpp: SDL's own driver would set its reporting mode too
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_WII, "0");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
-        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
-        return 1;
+        return startupError("starting SDL", SDL_GetError(), 1);
     }
     int winW = 1280, winH = 720;
     if (const char* e = std::getenv("G2C_WINDOW_SIZE")) std::sscanf(e, "%dx%d", &winW, &winH);  // testing
@@ -1036,8 +1209,7 @@ int main(int argc, char** argv) {
     if (winPos) SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
     SDL_Window* window = SDL_CreateWindow("Cosmic Co-op", winW, winH, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (winPos ? SDL_WINDOW_HIDDEN : 0));
     if (window == nullptr) {
-        std::fprintf(stderr, "window creation failed: %s\n", SDL_GetError());
-        return 1;
+        return startupError("making the window", SDL_GetError(), 1);
     }
     if (winPos) {
         int x = 0, y = 0;
@@ -1064,6 +1236,9 @@ int main(int argc, char** argv) {
     // "in a session, in the game"); chatSwallow is the key that opened or closed it, ignored until it comes up.
     bool chatOpen = false, chatAllowed = false;
     int chatSwallow = SDL_SCANCODE_UNKNOWN;
+    // The power-up bar (the solo switcher's picker): Plus opens it, and it takes A, B and Plus while open.
+    bool powerBar = false, powerBarPlusDown = false, powerBarBDown = false, powerBarClick = false;  // (the click kept for the next drawn frame)
+    bool powerBarToggle = false;  // the Power-up bar control was pressed (key, gamepad button or mouse button)
     static const bool showPlayers = std::getenv("G2C_SHOW_PLAYERS") != nullptr;
     float pointerX = 0, pointerY = 0;
     MouseCam mouseCam;  // the free camera's middle-button drag
@@ -1081,8 +1256,41 @@ int main(int argc, char** argv) {
     g2c::LauncherSettings settings;
     const fs::path settingsPath = g2c::LauncherSettings::defaultPath();
     g2c::installCrashReport(settingsPath.parent_path() / "crashes");  // crash-<time>.txt and .dmp
+    // Critical errors (runtime/critical.hpp) go to log.txt and the crash report's last lines. An exception
+    // nothing caught, or one that ends a thread the game needs, gets a crash report naming it.
+    g2c::setCriticalSink(writeCriticalLine);
+    g2c::setFatalHandler([](const std::string& where, const std::string& what) {
+        const fs::path report = g2c::writeCrashReport("Cosmic Co-op stopped: an error in " + where, "An exception ended " + where + ":\n" + what + "\n");
+        const char* noBox = std::getenv("G2C_NO_CRASH_BOX");
+        if (!report.empty() && !(noBox && std::string(noBox) != "0")) g2c::showCrashReportMessage("Cosmic Co-op stopped: an error in " + where + ".", report);
+    });
+    g2c::installTerminateHandler();
     if (std::getenv("G2C_CRASH_TEST")) *static_cast<volatile int*>(nullptr) = 1;  // testing the crash report
+    // G2C_THROW_TEST=main|thread|job (testing): an exception on the main thread, on a thread the game
+    // needs, or in an optional job
+    if (const char* e = std::getenv("G2C_THROW_TEST")) {
+        const std::string k = e;
+        if (k == "main") throw std::runtime_error("G2C_THROW_TEST on the main thread");
+        if (k == "thread") std::thread([] { g2c::guardedThread("a test thread", [] { throw std::out_of_range("G2C_THROW_TEST on a needed thread"); }); }).join();
+        if (k == "job") std::thread([] { g2c::guarded("a test job", [] { throw std::runtime_error("G2C_THROW_TEST in an optional job"); }); }).join();
+    }
+    // G2C_WIIMOTE_SELFTEST=1 (testing): the Wii Remote's report parsing and pointer, on made-up reports
+    if (std::getenv("G2C_WIIMOTE_SELFTEST")) {
+        std::string report;
+        const bool ok = g2c::WiiRemote::selfTest(report);
+        std::printf("%s%s\n", report.c_str(), ok ? "Wii Remote self-test: all passed" : "Wii Remote self-test: FAILED");
+        std::fflush(stdout);
+        return ok ? 0 : 1;
+    }
     settings.load(settingsPath);
+    g2c::WiiRemote wiiRemote;
+    g2c::WiiRemoteSettings wiiSettings = wiiRemoteSettings(settings);
+    bool rumbleWas = settings.rumble;
+    Uint64 rumbleTestUntil = 0;
+    wiiRemote.start(wiiSettings, [](const std::string& line) {
+        std::printf("%s\n", line.c_str());
+        std::fflush(stdout);
+    });
     g2c::updateCleanup(exeDir());  // what the last update left behind
     if (settings.checkUpdates) g2c::updateCheck();
     // the repository's room-server list, unless the player set their own server
@@ -1104,7 +1312,7 @@ int main(int argc, char** argv) {
         // Green Stars from the disc's ScenarioData: before the first start's migration, else in the background
         const fs::path files = importer.gameDataDir() / "files";
         if (haveData && firstTime) g2c::SaveProfiles::loadGreenStars(files);
-        else if (haveData) std::thread([files] { g2c::SaveProfiles::loadGreenStars(files); }).detach();
+        else if (haveData) std::thread([files] { g2c::guarded("reading the Green Stars", [&] { g2c::SaveProfiles::loadGreenStars(files); }); }).detach();
         std::vector<std::string> log;
         const fs::path old = oldGameData(savesDir, settings.saveProfile);
         profiles.migrateOnce(old, log);
@@ -1169,14 +1377,22 @@ int main(int argc, char** argv) {
     g2c::discord::start();
     g2c::CoopPanel coopPanel;
     g2c::GpuRenderer::setPreferredDriver(settings.gpuBackend);
+    g2c::GpuRenderer::setGpuClip(settings.gpuClipping);
     // One GPU device for the window and the game: pictures go from the EFB copy to the screen
     // without leaving the GPU.
     std::string gpuDriver, gpuErr;
     SDL_GPUDevice* gpuDev = g2c::GpuRenderer::openDevice(gpuDriver, gpuErr);
     auto canvas = std::make_unique<g2c::GpuCanvas>();
+    // Variable refresh (vrr=1 in settings.ini, G2C_PACE_VRR=1/0 overrides): at most 0.97 x the screen's refresh rate, so presents stay
+    // inside a VRR range. G2C_TEST_VRR_HZ=<Hz> (tests): as if the display ran at that rate.
+    const bool vrrOn = std::getenv("G2C_PACE_VRR") ? std::atoi(std::getenv("G2C_PACE_VRR")) != 0 : settings.vrr;
+    double vrrRefresh = 60.0;
+    if (const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window))) vrrRefresh = dm->refresh_rate > 0.0f ? dm->refresh_rate : 60.0;
+    if (const char* e = std::getenv("G2C_TEST_VRR_HZ")) vrrRefresh = std::max(24.0, std::atof(e));
+    const double vrrMaxHz = vrrOn ? std::floor(vrrRefresh * 0.97) : 0.0;
+    canvas->setVariableRefresh(vrrOn, vrrRefresh);
     if (!gpuDev || !canvas->init(gpuDev, window, gpuDriver == "vulkan" && (SDL_GetGPUShaderFormats(gpuDev) & SDL_GPU_SHADERFORMAT_SPIRV), gpuErr)) {
-        std::fprintf(stderr, "GPU setup failed: %s\n", gpuErr.c_str());
-        return 1;
+        return startupError("setting up the graphics card (" + gpuDriver + ")", gpuErr, 1);
     }
     g2c::GpuRenderer::setSharedDevice(gpuDev, gpuDriver);
     IMGUI_CHECKVERSION();
@@ -1210,6 +1426,7 @@ int main(int argc, char** argv) {
     g2c::TitleMenu menu;
     g2c::PartyClock partyClock;  // Hide and Seek's clock, in the game's comet-timer look
     g2c::PartyResult partyResult;  // ... and its round's end, in a race's
+    g2c::PartyBoard partyBoard;    // ... and the scoreboard under it
     menu.hostQol = [net = guest.coopNet](int i) { return net->hostQol(i); };
     menu.inSession = [net = guest.coopNet] { return net->active(); };
     {
@@ -1218,12 +1435,19 @@ int main(int argc, char** argv) {
         if (!menu.initLayouts(menuData, canvas.get())) std::fprintf(stderr, "[menu] game layouts unavailable; using the fallback menu\n");
         if (!partyClock.init(menuData, canvas.get())) std::fprintf(stderr, "[party] the game's timer layout unavailable: the clock is drawn plainly\n");
         if (!partyResult.init(menuData, canvas.get())) std::fprintf(stderr, "[party] the game's race layout unavailable: the round's end is drawn plainly\n");
+        if (!partyBoard.init(menuData, canvas.get())) std::fprintf(stderr, "[party] the game's window layout unavailable: the scoreboard is drawn plainly\n");
     }
     bool menuOpen = false;
     // In play: Settings opened from the pause screen (its button, Y or F2) over the paused game, and
     // the buttons held when it closes, hidden from the game until released (Esc or Start must not
     // also reach the pause menu).
     bool settingsOverlay = false;
+    // On the pause screen a stick or D-pad push puts the pointer on Settings (1) or Character (2) until
+    // the pointer itself moves: `from` is where the pointer was then, `src` where it is now
+    struct PauseSnap {
+        int button = 0, lastDir = 0;
+        float x = 0, y = 0, fromX = 0, fromY = 0, srcX = 0, srcY = 0;
+    } pauseSnap;
     g2c::u32 suppressButtons = 0;
     g2c::u64 guiLoops = 0;  // window frames (G2C_GUI_STATS)
     bool keysDown[SDL_SCANCODE_COUNT] = {};  // updated from key events
@@ -1301,10 +1525,6 @@ int main(int argc, char** argv) {
                 logoStatus = "Cosmic Co-op logo unavailable: " + logoStatus;
             }
         }
-        // The main menu replaces the title's "Press (A) and (B)." prompt.
-        std::string promptErr;
-        const fs::path menuRoot = g2c::LogoResourceManager::menuPatchRoot();
-        if (g2c::LogoResourceManager::ensurePromptHidden(dir, menuRoot, promptErr)) roots.push_back(menuRoot);
         // Online co-op: Yoshi in each colour, for other players' Yoshi puppets.
         std::string yoshiErr;
         const fs::path yoshiRoot = g2c::coopYoshiPatchRoot();
@@ -1322,11 +1542,18 @@ int main(int argc, char** argv) {
         if (!mods.empty() && !g2c::ensureCoopCostumes(mods, yoshiRoot, yoshiErr))
             std::fprintf(stderr, "[coop] costume copies unavailable: %s\n", yoshiErr.c_str());
         roots.insert(roots.end(), mods.begin(), mods.end());
+        // The main menu replaces the title's "Press (A) and (B)." prompt: hidden in the PressStart.arc that would be
+        // served (a mod's own too: it showed behind Settings and Exit), and served over the mods.
+        std::string promptErr;
+        const fs::path menuRoot = g2c::LogoResourceManager::menuPatchRoot();
+        if (g2c::LogoResourceManager::ensurePromptHidden(dir, menuRoot, promptErr, mods)) roots.push_back(menuRoot);
+        else std::printf("[title] Press A prompt left showing: %s\n", promptErr.c_str());
         menu.setModsFolder(exeDir() / "mods");
-        // Frame rate "Monitor": pictures per guest frame from the display's refresh rate, at most (a
-        // picture for each window frame: 3 at 144 or 165 Hz, 2 at 75 or 120 Hz).
-        g2c::u32 multiple = 1;
-        if (settings.smoothFrames) {
+        // The frame rate setting is a cap in Hz: at most ceil(cap / 60) pictures per guest frame (the renderer also holds the rate to the cap).
+        // "Monitor": pictures per guest frame from the display's refresh rate, up to 240 Hz (a picture for each window frame: 3 at 144 or 165 Hz,
+        // 2 at 75 or 120 Hz).
+        g2c::u32 multiple = static_cast<g2c::u32>(std::clamp(static_cast<int>(std::ceil(settings.frameRate / 60.0 - 0.05)), 1, 8));
+        if (settings.frameRate == 0) {
             if (const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window))) {
                 const float perFrame = dm->refresh_rate / 60.0f;
                 const bool before = std::getenv("G2C_PRESENT_ASAP") || std::getenv("G2C_DUMP_FRAMES");  // as before (tests)
@@ -1334,7 +1561,33 @@ int main(int argc, char** argv) {
                 multiple = static_cast<g2c::u32>(std::clamp(m, 1, 4));
             }
         }
-        if (const char* e = std::getenv("G2C_SMOOTH_MULTIPLE")) multiple = static_cast<g2c::u32>(std::atoi(e));  // tests
+        if (const char* e = std::getenv("G2C_SMOOTH_MULTIPLE")) multiple = static_cast<g2c::u32>(std::clamp(std::atoi(e), 1, 8));  // tests
+        // A rate set above the display's: pictures are presented at their own times, as with variable refresh, and the
+        // display shows what it can of them. Mailbox only (it never tears); not when tests fix the picture count.
+        const bool aboveDisplay = !vrrOn && settings.frameRate > vrrRefresh * 1.03 && canvas && std::string(canvas->presentMode) == "mailbox" &&
+                                  !std::getenv("G2C_SMOOTH_MULTIPLE") && !std::getenv("G2C_DUMP_FRAMES") && !std::getenv("G2C_INTERP") &&
+                                  !std::getenv("G2C_XFB_SYNC") && !std::getenv("G2C_PRESENT_ASAP");
+        {
+            const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
+            const std::string name = settings.frameRate > 0 ? std::to_string(settings.frameRate) : "Monitor";
+            char b[240];
+            std::snprintf(b, sizeof b, "[gx] Frame rate setting %s: up to %u pictures a frame (%u FPS); the display is %dx%d at %.0f Hz, window mode %s, present mode %s",
+                          name.c_str(), multiple, multiple * 60, dm ? dm->w : 0, dm ? dm->h : 0, dm ? dm->refresh_rate : 0.0f,
+                          (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) ? "fullscreen" : "windowed", canvas ? canvas->presentMode : "none");
+            std::puts(b);
+            writeGameLog({b});  // log.txt gets the game's own lines only, so this one is written to it here
+            if (vrrOn) {
+                const double limit = settings.frameRate > 0 && !std::getenv("G2C_SMOOTH_MULTIPLE") ? std::min<double>(multiple * 60.0, settings.frameRate) : multiple * 60.0;
+                std::snprintf(b, sizeof b, "[gx] variable refresh: on, up to %.0f pictures a second", std::min(vrrMaxHz, limit));
+            } else if (aboveDisplay) {
+                std::snprintf(b, sizeof b, "[gx] variable refresh: off; %d pictures a second, above the display's %.0f Hz, each presented at its own time",
+                              settings.frameRate, vrrRefresh);
+            } else {
+                std::snprintf(b, sizeof b, "[gx] variable refresh: off");
+            }
+            std::puts(b);
+            writeGameLog({b});
+        }
         {
             int ww = 0, wh = 0;
             SDL_GetWindowSizeInPixels(window, &ww, &wh);
@@ -1386,6 +1639,8 @@ int main(int argc, char** argv) {
                 };
             }
             guest.qol = settings.qol;
+            guest.vrrHz = vrrOn ? vrrMaxHz : aboveDisplay ? settings.frameRate : 0.0;
+            guest.frameRateCap = std::getenv("G2C_SMOOTH_MULTIPLE") ? 0 : static_cast<g2c::u32>(settings.frameRate);  // (tests set the multiple themselves: no cap)
             guest.start(dir, roots, multiple, viewAspect(settings, ww, wh), settings.tiltStickOverride, settings.skipRideTutorials, nand,
                         m.kind == Mount::Kind::Classic ? std::shared_ptr<g2c::MemoryNand>() : m.nand);
             mounted = m;
@@ -1596,6 +1851,17 @@ int main(int argc, char** argv) {
         bool settingsKey = false;  // F2 or gamepad Y: Settings from the pause screen
         int centerPointer = 0;     // Center pointer was pressed: 1 its key, 2 its gamepad button
         bool aPress = false;       // the Jump (A) key or button went down: a click for the pause screen's buttons
+        // A Wii Remote works the menus as a gamepad does: the D-pad moves, A or + picks, B goes back
+        {
+            static g2c::u32 remoteWas = 0;
+            const g2c::WiiRemoteState remote = wiiRemote.state();
+            const g2c::u32 now = remote.connected ? remote.buttons : 0, pressed = now & ~remoteWas;
+            remoteWas = now;
+            mi.up = pressed & 0x8, mi.down = pressed & 0x4, mi.left = pressed & 0x1, mi.right = pressed & 0x2;
+            if (pressed & (0x800 | 0x10)) mi.confirm = true, skipPressed = true;
+            if (pressed & 0x400) mi.back = true;
+            if (pressed & 0x800) aPress = true;
+        }
         // G2C_CHAT_TEST="<seconds after start, as the key script's a<s>>:<text>;..." (testing): text typed into the chat box (as text input events)
         {
             static std::vector<std::pair<double, std::string>> typed;
@@ -1624,7 +1890,9 @@ int main(int argc, char** argv) {
             // before comes off the game's pad.
             const bool keyEvent = e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP;
             if (keyEvent && !chatOpen && static_cast<int>(e.key.scancode) == chatSwallow) {
-                if (e.type == SDL_EVENT_KEY_UP) chatSwallow = SDL_SCANCODE_UNKNOWN;
+                // (its release still reaches ImGui: the Enter that sent a message stayed held there, and the
+                // next box took it as Enter at once and closed, until a focus change let go of the keys)
+                if (e.type == SDL_EVENT_KEY_UP) chatSwallow = SDL_SCANCODE_UNKNOWN, ImGui_ImplSDL3_ProcessEvent(&e);
                 keysDown[e.key.scancode] = false;
                 continue;
             }
@@ -1681,6 +1949,7 @@ int main(int argc, char** argv) {
             // held: fast-forward (not in co-op: one player would run the shared world fast)
             if (hot(Bind::FastForward) && guest.machine && !guest.coopNet->active()) guest.machine->limitSpeed = !hotDown;
             if (hot(Bind::CenterPointer) && hotDown) centerPointer = hotKey ? 1 : 2;
+            if (hot(Bind::PowerUpBar) && hotDown) powerBarToggle = true;
             if (hot(Bind::PlayerList)) {
                 playerListHeld = hotDown;  // held: the co-op player list
                 // pressed while watching a teammate: back to this player's Mario
@@ -1722,6 +1991,12 @@ int main(int argc, char** argv) {
                 if (b == SDL_GAMEPAD_BUTTON_NORTH) settingsKey = true;
                 if (b == settings.binds.pad[g2c::InputBinds::A]) aPress = true;
             }
+            if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                const int mb = e.button.button == SDL_BUTTON_LEFT ? 0 : e.button.button == SDL_BUTTON_RIGHT ? 1 : e.button.button == SDL_BUTTON_MIDDLE ? 2
+                             : e.button.button == SDL_BUTTON_X1 ? 3 : e.button.button == SDL_BUTTON_X2 ? 4 : -1;
+                mi.rawMouse = mb;  // (the Controls page: a mouse button for an action)
+                if (mb >= 0 && settings.binds.mouse[mb] == g2c::InputBinds::PowerUpBar && viewHovered && !menu.capturing()) powerBarToggle = true;
+            }
             if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) {
                 mi.mouseClicked = true;
                 aim.active = false;  // a click aims with the mouse again
@@ -1729,7 +2004,7 @@ int main(int argc, char** argv) {
             if (e.type == SDL_EVENT_MOUSE_WHEEL) mi.wheel += e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
             // the free camera: a middle-button drag over the picture turns it
             if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_MIDDLE && viewHovered && !mouseCam.dragging &&
-                freeCamTakesTurns(guest.machine.get())) {
+                settings.binds.mouse[2] < 0 && freeCamTakesTurns(guest.machine.get())) {
                 mouseCam.dragging = true, mouseCam.startX = e.button.x, mouseCam.startY = e.button.y;
                 mouseCam.px = pointerX, mouseCam.py = pointerY;
                 SDL_SetWindowRelativeMouseMode(window, true);
@@ -1820,6 +2095,7 @@ int main(int argc, char** argv) {
             if (!menu.initLayouts(importer.gameDataDir(), canvas.get())) std::fprintf(stderr, "[menu] game layouts unavailable; using the fallback menu\n");
             if (!partyClock.ready()) partyClock.init(importer.gameDataDir(), canvas.get());
             if (!partyResult.ready()) partyResult.init(importer.gameDataDir(), canvas.get());
+            if (!partyBoard.ready()) partyBoard.init(importer.gameDataDir(), canvas.get());
             if (boot.loaded && !noAutoboot) startGame(importer.gameDataDir());
         }
 
@@ -2010,6 +2286,14 @@ int main(int argc, char** argv) {
                 if (menuOpenedAt < 0) menuOpenedAt = SDL_GetTicks() / 1000.0;
             }
             menuOpen = menuActive;
+            // Pause in background (Settings > Gameplay): another window in front mutes the game, and in
+            // solo play stops it too (in co-op the others keep playing)
+            {
+                const bool background = !(SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) &&
+                                        settings.qol[static_cast<int>(g2c::Qol::PauseUnfocused)] != 0;
+                guest.held = background && !guest.coopNet->active();
+                if (guest.machine) guest.machine->silenced = background;
+            }
             // Button icons (Settings > Gameplay): the game's Wii button glyphs redrawn for the device
             // in use, rebuilt when the style or the binds change.
             if (guest.machine) {
@@ -2037,9 +2321,17 @@ int main(int argc, char** argv) {
                 key += static_cast<char>(style);
                 if (guest.machine.get() != builtFor || key != builtKey) {
                     builtFor = guest.machine.get(), builtKey = key;
+                    // With a gamepad and the keyboard or mouse used in turn the style goes back and forth:
+                    // each style's sheets are built once and kept (until the binds change)
+                    static std::map<std::string, std::shared_ptr<const g2c::GxBackend::TextureReplacements>> built;
+                    static std::string builtBinds;
+                    const std::string bindsKey = key.substr(0, sizeof(settings.binds));
+                    if (bindsKey != builtBinds) built.clear(), builtBinds = bindsKey;
                     std::vector<std::string> log;
-                    auto sheets = std::make_shared<const g2c::GxBackend::TextureReplacements>(
-                        g2c::buildPromptSheets(guest.machine->gameData / "files", style, settings.binds, &log));
+                    auto& sheets = built[key];
+                    if (!sheets)
+                        sheets = std::make_shared<const g2c::GxBackend::TextureReplacements>(
+                            g2c::buildPromptSheets(guest.machine->gameData / "files", style, settings.binds, &log));
                     guest.machine->renderer().setTextureReplacements(sheets);
                     if (const char* dumpDir = std::getenv("G2C_PROMPT_DUMP")) {  // tests: the built sheets as PNGs
                         int n = 0;
@@ -2049,7 +2341,12 @@ int main(int argc, char** argv) {
                             g2c::writePng(out.string(), w, static_cast<g2c::u32>(px.size() / w), px);
                         }
                     }
-                    for (const std::string& l : log) std::printf("%s\n", l.c_str());
+                    // (said when the style changes, not at every rebind: each one builds the sheets again)
+                    // (and each style once: a gamepad and the keyboard taking turns filled the console)
+                    static std::set<int> loggedStyles;
+                    if (loggedStyles.insert(static_cast<int>(style)).second) {
+                        for (const std::string& l : log) std::printf("%s\n", l.c_str());
+                    }
                 }
             }
             {
@@ -2064,14 +2361,43 @@ int main(int argc, char** argv) {
             if (mouseCam.dragging && (menuActive || appState != g2c::AppState::Game || !freeCamTakesTurns(guest.machine.get()) ||
                                       !(SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)))
                 endMouseCam();
+            if (const g2c::WiiRemoteSettings w = wiiRemoteSettings(settings); w != wiiSettings) wiiSettings = w, wiiRemote.setSettings(w);
+            // switching Rumble on buzzes once, so the setting can be tried from the menu (which never rumbles)
+            if (settings.rumble != rumbleWas) {
+                rumbleWas = settings.rumble;
+                if (settings.rumble) {
+                    rumbleTestUntil = SDL_GetTicks() + 300;
+                    if (gamepad) SDL_RumbleGamepad(gamepad, 0x6000, 0x6000, 300);
+                }
+            }
+            if (menuActive) wiiRemote.setRumble(SDL_GetTicks() < rumbleTestUntil);
             if (!menuActive && (appState == g2c::AppState::Game || settings.debugPanel)) {
                 // (while the mouse turns the camera, the pointer stays where the drag began)
                 updatePad(guest.machine->pad, gamepad, aim, viewHovered || mouseCam.dragging, mouseCam.dragging ? mouseCam.px : pointerX,
-                          mouseCam.dragging ? mouseCam.py : pointerY, settings.binds, keysDown, guest.machine.get());
+                          mouseCam.dragging ? mouseCam.py : pointerY, settings.binds, keysDown, settings.rightStickCamera, settings.rumble, guest.machine.get());
+                mergeWiiRemote(guest.machine->pad, wiiRemote.state(), settings.wiimoteTilt);
+                pauseSnap.srcX = guest.machine->pad.pointerX.load(), pauseSnap.srcY = guest.machine->pad.pointerY.load();
+                if (pauseSnap.button) guest.machine->pad.pointerX = pauseSnap.x, guest.machine->pad.pointerY = pauseSnap.y;
+                wiiRemote.setRumble(guest.machine->pad.rumble.load());
                 if (guest.machine->coopSpectating.load() >= 0) {
                     // watching a teammate: this player's Mario stands still (the camera isn't his)
                     guest.machine->pad.buttons.store(0), guest.machine->pad.stickX.store(0), guest.machine->pad.stickY.store(0);
                     guest.machine->pad.shake.store(false);
+                }
+                {
+                    const bool usable = g2c::kPowerUpSwitcher && appState == g2c::AppState::Game && g2c::gPowerUpModes.load() != 0 &&
+                                        guest.machine->mmio().viFrames() <= g2c::gPowerUpTick.load() + 10;
+                    if (usable) g2c::preparePowerUpBar(importer.gameDataDir() / "files");  // (the items' pictures, ready before the bar opens)
+                    g2c::u32 held = guest.machine->pad.buttons.load();
+                    const bool plusDown = (held & 0x10) != 0;
+                    if (!usable) powerBar = false;
+                    else if (powerBarToggle) powerBar = !powerBar;  // the Power-up bar control (Controls page) opens and closes it
+                    else if (powerBar && plusDown && !powerBarPlusDown) powerBar = false;  // (Pause closes it and goes on to pause)
+                    else if (powerBar && (held & 0x400) && !(powerBarBDown)) powerBar = false, suppressButtons |= 0x400;
+                    powerBarToggle = false;
+                    powerBarPlusDown = plusDown, powerBarBDown = (held & 0x400) != 0;
+                    powerBarClick = powerBar && (powerBarClick || aPress || mi.mouseClicked);
+                    if (powerBar) held &= ~0xC10u, guest.machine->pad.buttons.store(held);  // (A, B and Plus: Mario doesn't jump or shoot)
                 }
                 if (suppressButtons) {
                     const g2c::u32 held = guest.machine->pad.buttons.load();
@@ -2121,8 +2447,9 @@ int main(int argc, char** argv) {
                     // Frame pacing as the window saw it: pictures that went up, how many window frames
                     // each stayed, pictures never shown; and how evenly they came from the render thread
                     // and were due (ms between pictures: average, 1% and 0.1% longest, longest).
-                    static g2c::u64 lastS[8] = {};
-                    const g2c::u64 s[8] = {gr->screenFrames, gr->screenNew, gr->screenSkipped, gr->screenHeld[0], gr->screenHeld[1], gr->screenHeld[2], gr->screenHeld[3], gr->screenHeld[4]};
+                    static g2c::u64 lastS[11] = {};
+                    const g2c::u64 s[11] = {gr->screenFrames, gr->screenNew, gr->screenSkipped, gr->screenHeld[0], gr->screenHeld[1], gr->screenHeld[2], gr->screenHeld[3], gr->screenHeld[4],
+                                            gr->screenLateRender, gr->screenLateWindow, gr->screenPoolFull};
                     std::vector<float> due, arrived = gr->takeArrivals(&due);
                     auto spread = [](std::vector<float>& v, char* out, std::size_t n) {
                         if (v.empty()) return void(std::snprintf(out, n, "-"));
@@ -2134,12 +2461,13 @@ int main(int argc, char** argv) {
                     };
                     char a[96], d[96];
                     spread(arrived, a, sizeof(a)), spread(due, d, sizeof(d));
-                    std::printf("[gui] screen: %.1f new pictures/s in %.0f window frames/s; up for 1/2/3/4/5+ window frames: %llu %llu %llu %llu %llu; %llu never shown; "
+                    std::printf("[gui] screen: %.1f new pictures/s in %.0f window frames/s; up for 1/2/3/4/5+ window frames: %llu %llu %llu %llu %llu; %llu never shown (late at the render thread %llu, late at the window %llu, pool full %llu); "
                                 "pictures done every %s ms; due every %s ms\n",
                                 static_cast<double>(s[1] - lastS[1]) / secs, static_cast<double>(s[0] - lastS[0]) / secs, static_cast<unsigned long long>(s[3] - lastS[3]),
                                 static_cast<unsigned long long>(s[4] - lastS[4]), static_cast<unsigned long long>(s[5] - lastS[5]), static_cast<unsigned long long>(s[6] - lastS[6]),
-                                static_cast<unsigned long long>(s[7] - lastS[7]), static_cast<unsigned long long>(s[2] - lastS[2]), a, d);
-                    std::copy(s, s + 8, lastS);
+                                static_cast<unsigned long long>(s[7] - lastS[7]), static_cast<unsigned long long>(s[8] - lastS[8] + s[9] - lastS[9] + s[10] - lastS[10]),
+                                static_cast<unsigned long long>(s[8] - lastS[8]), static_cast<unsigned long long>(s[9] - lastS[9]), static_cast<unsigned long long>(s[10] - lastS[10]), a, d);
+                    std::copy(s, s + 11, lastS);
                 }
                 {
                     // Where each thread's time went in this window, in ms per second.
@@ -2178,6 +2506,26 @@ int main(int argc, char** argv) {
                                     (x[9] - lastX[9]) / frames, (x[4] - lastX[4]) / frames / 1024.0, (x[5] - lastX[5]) / frames / 1024.0, (x[6] - lastX[6]) / frames / 1024.0,
                                     (x[10] - lastX[10]) / frames, (x[11] - lastX[11]) / frames / 1024.0);
                         std::copy(x, x + 12, lastX);
+                        {
+                            // The display-list vertex cache, a frame (its own line: scripts read the others).
+                            static g2c::GxFifo::VtxCacheStats lastV{};
+                            static g2c::u64 lastK[6] = {};
+                            const g2c::u64 pk[6] = {gr->packHits, gr->packFallSlots, gr->packFallDepth, gr->boxSure, gr->boxTests, gr->heapUploadBytes};
+                            const g2c::GxFifo& gx = guest.machine->mmio().gx();
+                            const g2c::GxFifo::VtxCacheStats v = gx.vtxStats;
+                            std::printf("[gui] a frame, vertex cache: %.0f sequences, %.0f hits (%.0f vertices), %.0f misses (%.0f vertices), %.0f not kept, "
+                                        "%.0f vertices drawn outside display lists, %.0f KB hashed, %.1f MB held; packed: %.0f hits, %.0f fallbacks "
+                                        "(%.0f slots, %.0f near/far), %.0f of %.0f box tests sure; heap %.0f KB uploaded, %.1f MB resident; verify mismatches %llu\n",
+                                        (v.sequences - lastV.sequences) / frames, (v.hits - lastV.hits) / frames, (v.hitVerts - lastV.hitVerts) / frames,
+                                        (v.misses - lastV.misses) / frames, (v.missVerts - lastV.missVerts) / frames, (v.notKept - lastV.notKept) / frames,
+                                        (v.immediateVerts - lastV.immediateVerts) / frames, (v.hashedBytes - lastV.hashedBytes) / frames / 1024.0,
+                                        gx.vtxCacheBytes() / 1048576.0, (pk[0] - lastK[0]) / frames, (pk[1] + pk[2] - lastK[1] - lastK[2]) / frames,
+                                        (pk[1] - lastK[1]) / frames, (pk[2] - lastK[2]) / frames, (pk[3] - lastK[3]) / frames, (pk[4] - lastK[4]) / frames,
+                                        (pk[5] - lastK[5]) / frames / 1024.0, gr->heapResident() / 1048576.0,
+                                        static_cast<unsigned long long>(v.mismatches + gr->packMismatches));
+                            std::copy(pk, pk + 6, lastK);
+                            lastV = v;
+                        }
                         static g2c::u64 lastW[6] = {}, lastZ = 0;
                         std::printf("[gui] a frame, turned down by the GPU transform: %.0f over 10 matrices, %.0f over 10 texture matrices, %.0f at or behind the eye (%.0f of them a zero matrix), %.0f past far, %.0f before near\n",
                                     (gr->cpuXfWhy[1] - lastW[1]) / frames, (gr->cpuXfWhy[2] - lastW[2]) / frames, (gr->cpuXfWhy[3] - lastW[3]) / frames,
@@ -2197,13 +2545,67 @@ int main(int argc, char** argv) {
                                         "set-up %.2f, interpolate %.2f, near/far %.2f, draw %.2f (%.0f draws)\n",
                                         (r[1] - lastR[1]) / rf, (r[2] - lastR[2]) / rf, d(4) / rf, d(5) / rf, d(6) / rf, (d(7) + d(8) + d(9) + d(10)) / rp, d(7) / rp,
                                         d(8) / rp, d(9) / rp, d(10) / rp, (r[3] - lastR[3]) / rp);
+                            // The EFB copies (its own line, so scripts reading the others still work): the recorded
+                            // frames' texture copies by kind and class, what the pictures made and left out, the time.
+                            static g2c::u64 lastCp[42] = {};
+                            g2c::u64 cp[42];
+                            std::copy(gr->copyByKind, gr->copyByKind + 24, cp);
+                            std::copy(gr->copyByClass, gr->copyByClass + 4, cp + 24);
+                            std::copy(gr->copiesSkipped, gr->copiesSkipped + 4, cp + 28);
+                            std::copy(gr->copiesWouldSkip, gr->copiesWouldSkip + 4, cp + 32);
+                            const g2c::u64 more[6] = {gr->copyTex, gr->copyPixels, gr->copyDepth, gr->copyTicks[0], gr->copyTicks[1], gr->replayCnt[9]};
+                            std::copy(more, more + 6, cp + 36);
+                            auto c = [&](int i) { return static_cast<double>(cp[i] - lastCp[i]); };
+                            std::string kinds;
+                            for (int k = 0; k < 24; k++) {
+                                if (cp[k] == lastCp[k]) continue;
+                                char t[48];
+                                std::snprintf(t, sizeof t, "%s%s %.1f", kinds.empty() ? "" : ", ", g2c::GpuRenderer::copyKindName(k), c(k) / rf);
+                                kinds += t;
+                            }
+                            std::printf("[gui] copies, a frame: %.1f texture copies (%.2f Mpx, %.1f depth; %s), by class: %.1f read, %.1f unread, %.1f same inputs, %.1f feedback; "
+                                        "a picture makes %.1f copies (its own included); in-between pictures, a frame: %.1f copies would be left out (unread %.1f, same inputs %.1f), %.1f were; "
+                                        "copy time a frame %.3f ms (texture copies %.3f, the picture's own %.3f)\n",
+                                        c(36) / rf, c(37) / rf / 1e6, c(38) / rf, kinds.c_str(), c(24) / rf, c(25) / rf, c(26) / rf, c(27) / rf, c(41) / rp,
+                                        (c(33) + c(34)) / rf, c(33) / rf, c(34) / rf, (c(28) + c(29) + c(30) + c(31)) / rf, (c(39) + c(40)) * ms / rf, c(39) * ms / rf, c(40) * ms / rf);
+                            std::copy(cp, cp + 42, lastCp);
+                        }
+                        static const bool tlog = std::getenv("G2C_REPLAY_TLOG") != nullptr;
+                        static g2c::u64 lastC[12] = {}, lastM[4] = {}, lastKey[2] = {}, lastRP = 0, lastRF = 0;
+                        if (tlog && r[1] > lastRP) {
+                            const double rp = static_cast<double>(r[1] - lastRP), rf = std::max(1.0, static_cast<double>(r[0] - lastRF));
+                            const double ms = g2c::prof::secondsPerTick() * 1000.0;
+                            double c[12];
+                            for (int i = 0; i < 12; i++) c[i] = static_cast<double>(gr->replayCnt[i] - lastC[i]);
+                            std::printf("[gui] replay counts, a picture: %.1f passes, %.1f EFB copies, %.0f draws, %.0f pipeline binds, %.0f sampler sets, %.0f scissors, %.0f TEV pushes, "
+                                        "%.0f vertex binds, mean same-state run %.2f, XF %.0f KB; blended XF rows %.0f%% of the in-between pictures' image\n",
+                                        c[0] / rp, c[9] / rp, c[1] / rp, c[2] / rp, c[3] / rp, c[4] / rp, c[5] / rp, c[6] / rp, c[7] > 0 ? c[1] / c[7] : 0.0, c[8] / rp / 1024.0,
+                                        c[11] > 0 ? 100.0 * c[10] / c[11] : 0.0);
+                            const double keyed = static_cast<double>(gr->matchKeyed - lastKey[0]);
+                            std::printf("[gui] matching, a frame: keys %.3f ms, table %.3f, pairing %.3f, plan %.3f; %.0f draws keyed (%.0f%% from the vertex cache), %llu key mismatches in all\n",
+                                        (gr->matchTicks[0] - lastM[0]) * ms / rf, (gr->matchTicks[1] - lastM[1]) * ms / rf, (gr->matchTicks[2] - lastM[2]) * ms / rf,
+                                        (gr->matchTicks[3] - lastM[3]) * ms / rf, keyed / rf, keyed > 0 ? 100.0 * (gr->matchFast - lastKey[1]) / keyed : 0.0,
+                                        static_cast<unsigned long long>(gr->matchMismatch));
+                            std::copy(gr->replayCnt, gr->replayCnt + 12, lastC);
+                            std::copy(gr->matchTicks, gr->matchTicks + 4, lastM);
+                            lastKey[0] = gr->matchKeyed, lastKey[1] = gr->matchFast, lastRP = r[1], lastRF = r[0];
                         }
                         std::copy(r, r + 11, lastR);
+                        static g2c::u64 lastP[8] = {};
+                        const g2c::u64 pk[8] = {gr->peekReads, gr->peekAge[0], gr->peekAge[1], gr->peekAge[2], gr->peekAge[3], gr->peekWaits, gr->peekTimeouts, gr->peekWaitTicks};
+                        if (pk[0] > lastP[0]) {
+                            const double n = static_cast<double>(pk[0] - lastP[0]);
+                            std::printf("[gui] depth reads: %.1f a frame; snapshot age 0: %.0f%%, 1: %.0f%%, 2: %.0f%%, 3+: %.0f%%; waits %.2f a frame (%.2f timed out), %.0f ms a second\n",
+                                        n / frames, 100.0 * (pk[1] - lastP[1]) / n, 100.0 * (pk[2] - lastP[2]) / n, 100.0 * (pk[3] - lastP[3]) / n, 100.0 * (pk[4] - lastP[4]) / n,
+                                        (pk[5] - lastP[5]) / frames, (pk[6] - lastP[6]) / frames, (pk[7] - lastP[7]) * k);
+                        }
+                        std::copy(pk, pk + 8, lastP);
                         if (g2c::prof::gFine) {
-                            static g2c::u64 lastF[6] = {};
-                            const g2c::prof::Bucket fb[6] = {g2c::prof::GxTexture, g2c::prof::GxDecode, g2c::prof::GxXform, g2c::prof::GxAssemble, g2c::prof::GxState, g2c::prof::GxDraw};
+                            static g2c::u64 lastF[7] = {};
+                            const g2c::prof::Bucket fb[7] = {g2c::prof::GxTexture, g2c::prof::GxDecode, g2c::prof::GxXform, g2c::prof::GxAssemble, g2c::prof::GxState, g2c::prof::GxDraw,
+                                                             g2c::prof::GxVtxCache};
                             std::string line = "[gui] parse, ms a second:";
-                            for (int i = 0; i < 6; i++) {
+                            for (int i = 0; i < 7; i++) {
                                 const g2c::u64 v = g2c::prof::ticks(fb[i]);
                                 char t[64];
                                 std::snprintf(t, sizeof t, " %s %.0f;", g2c::prof::kNames[fb[i]], (v - lastF[i]) * k);
@@ -2224,6 +2626,8 @@ int main(int argc, char** argv) {
             }
         }
         // Latest guest frame -> SDL texture.
+        // Pictures with their own times (variable refresh, or a frame rate above the display's): wait for the earliest queued one (at most one refresh) instead of the compositor's frame.
+        if (guest.machine && guest.vrrHz > 0.0) canvas->waitForPicture(guest.machine->renderer().nextDueNs());
         if (guest.machine) guest.machine->renderer().presentDue(SDL_GetTicksNS());
         // The game's current picture: on the GPU already, or uploaded from `frame`.
         SDL_GPUTexture* picture = nullptr;
@@ -2318,17 +2722,47 @@ int main(int argc, char** argv) {
                 const g2c::u64 pauseVi = guest.machine ? guest.machine->pauseMenuVi.load() : 0;
                 const bool pauseUp = guest.machine && appState == g2c::AppState::Game && !settingsOverlay && pauseVi != 0 &&
                                      guest.machine->mmio().viFrames() <= pauseVi + 3;
-                // The pause screen's buttons follow the game's own pointer (the mouse, or the gamepad's
-                // aim), and Jump (A) clicks them as well as the mouse button.
+                // The pause screen's buttons follow the game's own pointer (the mouse, the gamepad's
+                // aim or a Wii Remote), and Jump (A) clicks them as well as the mouse button.
+                const g2c::u8 partyPhase = guest.machine ? guest.machine->coopPartyView().phase : 0;
+                const bool withCharacter = !(partyPhase >= 2 && partyPhase <= 4);
+                // Right puts the pointer on Character (Settings when it isn't there), down and up go
+                // between the two, left lets the pointer go, as moving the pointer itself does
+                if (guest.machine) {
+                    auto& p = guest.machine->pad;
+                    const g2c::u32 b = p.buttons.load();
+                    const float sx = p.stickX.load(), sy = p.stickY.load();
+                    const int stickDir = std::max(std::fabs(sx), std::fabs(sy)) < 0.6f ? 0 : std::fabs(sx) > std::fabs(sy) ? (sx > 0 ? 4 : 3) : (sy > 0 ? 1 : 2);
+                    const int dir = (b & 0x2) ? 4 : (b & 0x1) ? 3 : (b & 0x4) ? 2 : (b & 0x8) ? 1 : stickDir;
+                    if (!pauseUp) {
+                        pauseSnap.button = 0;
+                    } else if (dir && dir != pauseSnap.lastDir) {
+                        int to = pauseSnap.button;
+                        if (dir == 4 && !to) to = withCharacter ? 2 : 1;
+                        else if (dir == 2 && to == 2) to = 1;
+                        else if (dir == 1 && to == 1 && withCharacter) to = 2;
+                        else if (dir == 3) to = 0;
+                        if (to && !pauseSnap.button) pauseSnap.fromX = pauseSnap.srcX, pauseSnap.fromY = pauseSnap.srcY;
+                        pauseSnap.button = to;
+                    }
+                    pauseSnap.lastDir = dir;
+                    if (pauseSnap.button && std::hypot(pauseSnap.srcX - pauseSnap.fromX, pauseSnap.srcY - pauseSnap.fromY) > 0.15f) pauseSnap.button = 0;
+                    if (pauseSnap.button) {
+                        const SDL_FPoint at = menu.pauseButtonAt(pauseSnap.button);
+                        pauseSnap.x = (at.x - gameRect.x) / gameRect.w * 2.0f - 1.0f, pauseSnap.y = (at.y - gameRect.y) / gameRect.h * 2.0f - 1.0f;
+                        p.pointerX = pauseSnap.x, p.pointerY = pauseSnap.y;
+                    }
+                    p.pauseDirectionsHidden = !pauseUp ? 0 : pauseSnap.button ? 2 : 1;
+                }
                 g2c::MenuInput pmi = mi;
                 if (guest.machine) {
                     const float gx = guest.machine->pad.pointerX.load(), gy = guest.machine->pad.pointerY.load();
-                    pmi.mouseValid = (aim.active || !ignoreBackMouse) && gx >= -1.0f && gx <= 1.0f && gy >= -1.0f && gy <= 1.0f;
+                    pmi.mouseValid = (aim.active || pauseSnap.button || !ignoreBackMouse) && gx >= -1.0f && gx <= 1.0f && gy >= -1.0f && gy <= 1.0f;
                     pmi.mouseX = gameRect.x + (gx + 1.0f) * 0.5f * gameRect.w;
                     pmi.mouseY = gameRect.y + (gy + 1.0f) * 0.5f * gameRect.h;
                     pmi.mouseClicked = mi.mouseClicked || aPress;
                 }
-                const int pick = menu.updatePauseButtons(pauseUp, pmi, gameRect, frameDt);
+                const int pick = menu.updatePauseButtons(pauseUp, withCharacter, pmi, gameRect, frameDt);
                 if (pick == 1 || (pauseUp && settingsKey)) {
                     settingsOverlay = true;
                     menu.openOverlay(settings);
@@ -2367,6 +2801,23 @@ int main(int argc, char** argv) {
             }
             if (!menuOpen) coopPanel.close(), savePicker.close();
             if (menuOpen) {
+                // A stick (a gamepad's left one, or the Nunchuk's) moves through the menus as the D-pad does, repeating while held
+                {
+                    float sx = 0, sy = 0;  // +y up
+                    if (gamepad) sx = SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTX) / 32767.0f, sy = -SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTY) / 32767.0f;
+                    const g2c::WiiRemoteState remote = wiiRemote.state();
+                    if (remote.connected && remote.nunchuk && std::max(std::fabs(remote.stickX), std::fabs(remote.stickY)) > std::max(std::fabs(sx), std::fabs(sy)))
+                        sx = remote.stickX, sy = remote.stickY;
+                    const int dir = std::max(std::fabs(sx), std::fabs(sy)) < 0.5f ? 0 : std::fabs(sx) > std::fabs(sy) ? (sx > 0 ? 4 : 3) : (sy > 0 ? 1 : 2);
+                    static int stickDir = 0;
+                    static Uint64 stickNext = 0;
+                    const Uint64 now = SDL_GetTicks();
+                    const bool step = dir != 0 && (dir != stickDir || now >= stickNext);
+                    if (dir != stickDir) stickNext = now + 400;
+                    else if (step) stickNext = now + 120;
+                    stickDir = dir;
+                    if (step) (dir == 1 ? mi.up : dir == 2 ? mi.down : dir == 3 ? mi.left : mi.right) = true;
+                }
                 static const bool ignoreMouse = std::getenv("G2C_IGNORE_MOUSE") != nullptr;  // tests
                 mi.mouseValid = viewHovered && !ignoreMouse;
                 g2c::MenuAction act;
@@ -2433,6 +2884,32 @@ int main(int argc, char** argv) {
             chatAllowed = appState == g2c::AppState::Game && !menuOpen && picture && !cover.on && !joinWait.on && !settings.debugPanel && guest.coopNet->active();
             if (!chatAllowed) chatOpen = false;
             if (appState == g2c::AppState::Game && !menuOpen && picture) {
+                if (settings.showFps) {
+                    const Uint64 nowNs = SDL_GetTicksNS();
+                    if (nowNs - gFpsSince >= 1000000000ull) {
+                        gFpsShown = static_cast<int>(std::lround(gFpsPresented * 1e9 / static_cast<double>(nowNs - gFpsSince)));
+                        gFpsPresented = 0, gFpsSince = nowNs;
+                    }
+                    const std::string txt = std::to_string(gFpsShown) + " FPS";
+                    const float ui = std::clamp((g1.y - g0.y) / 456.0f, 0.75f, 3.0f);
+                    ImDrawList* fl = ImGui::GetForegroundDrawList();
+                    const ImVec2 pos(g0.x + 8 * ui, g0.y + 6 * ui);
+                    // A translucent dark box so the counter stays readable over bright ground.
+                    const ImVec2 textSize = ImGui::GetFont()->CalcTextSizeA(16 * ui, FLT_MAX, 0.0f, txt.c_str());
+                    const ImVec2 pad(4 * ui, 2 * ui);
+                    fl->AddRectFilled(ImVec2(pos.x - pad.x, pos.y - pad.y), ImVec2(pos.x + textSize.x + pad.x, pos.y + textSize.y + pad.y), IM_COL32(0, 0, 0, 110), 4 * ui);
+                    fl->AddText(ImGui::GetFont(), 16 * ui, ImVec2(pos.x + 1, pos.y + 1), IM_COL32(0, 0, 0, 200), txt.c_str());
+                    fl->AddText(ImGui::GetFont(), 16 * ui, pos, IM_COL32(255, 255, 255, 235), txt.c_str());
+                }
+                if (guest.held) {
+                    const float ui = std::clamp((g1.y - g0.y) / 456.0f, 0.75f, 3.0f);
+                    const char* txt = "Paused";
+                    const ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(28 * ui, FLT_MAX, 0.0f, txt);
+                    const ImVec2 pos((g0.x + g1.x - ts.x) * 0.5f, (g0.y + g1.y - ts.y) * 0.5f);
+                    ImDrawList* fl = ImGui::GetForegroundDrawList();
+                    fl->AddRectFilled(ImVec2(pos.x - 14 * ui, pos.y - 6 * ui), ImVec2(pos.x + ts.x + 14 * ui, pos.y + ts.y + 6 * ui), IM_COL32(0, 0, 0, 140), 6 * ui);
+                    fl->AddText(ImGui::GetFont(), 28 * ui, pos, IM_COL32(255, 255, 255, 240), txt);
+                }
                 // (a seeker blinded in Hide sees no name tags: their black screen is on the canvas, under ImGui)
                 const g2c::Machine::CoopPartyView pv = guest.machine->coopPartyView();
                 const bool blind = pv.phase == 3 && pv.myRole == 2;
@@ -2446,6 +2923,14 @@ int main(int argc, char** argv) {
                     if (wasOpen && !chatOpen) chatSwallow = ImGui::IsKeyPressed(ImGuiKey_Escape, false) ? SDL_SCANCODE_ESCAPE : SDL_SCANCODE_RETURN;
                 }
                 if (playerListHeld || showPlayers) g2c::drawCoopPlayerList(*guest.machine, *canvas, g0, g1);
+                if (powerBar) {
+                    const int m = g2c::drawPowerUpBar(ImGui::GetForegroundDrawList(), *canvas, importer.gameDataDir() / "files", g0, g1, guest.machine->pad.pointerX.load(),
+                                                      guest.machine->pad.pointerY.load(), powerBarClick, g2c::gPowerUpModes.load(), g2c::gPowerUpNow.load(),
+                                                      lastUsedKeyboard || !gamepad ? g2c::InputBinds::keyName(settings.binds.key[g2c::InputBinds::PowerUpBar])
+                                                                                   : g2c::InputBinds::padName(settings.binds.pad[g2c::InputBinds::PowerUpBar]));
+                    powerBarClick = false;
+                    if (m >= 0) g2c::gPowerUpPick = m, powerBar = false;
+                }
             } else if (appState == g2c::AppState::Game && menuOpen && picture) {
                 // (under a menu too: the game runs on behind Settings, and a blinded seeker must not see it)
                 g2c::drawCoopPartyHud(ImGui::GetBackgroundDrawList(), *guest.machine, g0, g1);
@@ -2459,7 +2944,7 @@ int main(int argc, char** argv) {
                 // and hosting one (the game starting on the host's save): the same screen, as the host
                 const bool hosting = !joining && cover.to == Cover::To::Game && (st.mode == g2c::CoopStatus::Mode::Hosting || cover.title.rfind("Hosting ", 0) == 0);
                 const ImVec2 d1 = ImGui::GetIO().DisplaySize;
-                if (joining || hosting) {
+                {
                     g2c::JoinScreenState js;
                     std::string host = "the host";
                     for (const g2c::CoopPlayerInfo& pl : st.players) {
@@ -2469,7 +2954,11 @@ int main(int argc, char** argv) {
                     const bool joined = st.mode == g2c::CoopStatus::Mode::Joined;
                     js.maxPlayers = joined || st.mode == g2c::CoopStatus::Mode::Hosting ? guest.coopNet->maxPlayers() : 0;
                     js.heroCharacter = guest.machine ? guest.machine->qolValue(g2c::Qol::Character) : settings.qol[static_cast<int>(g2c::Qol::Character)];
-                    if (hosting) {
+                    if (!joining && !hosting) {  // solo: the same screen, with what is loading
+                        js.solo = true, js.title = cover.title;
+                        js.status = cover.to == Cover::To::Menu ? "Back to the main menu..." : cover.booting ? "Starting the game..." : cover.pendingPlay ? "Opening the save file..." : "Getting your galaxy ready...";
+                        js.progress = cover.to == Cover::To::Menu ? -1.0f : cover.booting ? 0.4f : cover.pendingPlay ? 0.65f : 0.85f;
+                    } else if (hosting) {
                         js.status = cover.booting ? "Hosting: starting the game on your save..." : cover.pendingPlay ? "Hosting: opening your save file..." : "Hosting: getting your galaxy ready...";
                         if (!st.roomCode.empty()) js.status += "  Room code " + st.roomCode;
                         js.progress = cover.booting ? 0.4f : cover.pendingPlay ? 0.65f : 0.85f;
@@ -2491,22 +2980,6 @@ int main(int argc, char** argv) {
                     g2c::drawJoinScreen(ImGui::GetWindowDrawList(), *canvas, guest.machine.get(), firstRun.titleFont(), firstRun.bodyFont(), exeDir() / "data", joinLogo, ImVec2(0, 0), d1, js);
                     ImGui::End();
                     ImGui::PopStyleVar(2);
-                } else {
-                    fg->AddRectFilled(g0, g1, IM_COL32(4, 10, 32, 255));
-                    const std::string& title = cover.title;
-                    const std::string detail = cover.to == Cover::To::Menu ? "Back to the main menu..." : "Loading...";
-                    ImFont* font = g2c::menuPanelFont() ? g2c::menuPanelFont() : ImGui::GetFont();
-                    const float bigPx = 30 * ui, smallPx = 17 * ui;
-                    const ImVec2 ts = font->CalcTextSizeA(bigPx, 1e9f, 0, title.c_str()), ds = font->CalcTextSizeA(smallPx, 1e9f, 0, detail.c_str());
-                    const float cx = (g0.x + g1.x) * 0.5f, cy = (g0.y + g1.y) * 0.5f;
-                    fg->AddText(font, bigPx, ImVec2(cx - ts.x * 0.5f, cy - ts.y - 6 * ui), IM_COL32(235, 242, 255, 255), title.c_str());
-                    fg->AddText(font, smallPx, ImVec2(cx - ds.x * 0.5f, cy + 6 * ui), g2c::menuMutedColour(), detail.c_str());
-                    // a little orbit of stars while it works
-                    const float t = static_cast<float>(SDL_GetTicks() / 1000.0);
-                    for (int k = 0; k < 5; k++) {
-                        const float a = t * 2.4f + k * 1.2566f;
-                        fg->AddCircleFilled(ImVec2(cx + std::cos(a) * 26 * ui, cy + 52 * ui + std::sin(a) * 9 * ui), (2.0f + k * 0.5f) * ui, IM_COL32(255, 220, 70, 120 + k * 27));
-                    }
                 }
                 if (joinWait.on) {  // its Cancel / Back button, at the top right, in the join screen's glass look
                     const float u = std::min(d1.y, d1.x * 9 / 16) / 1080, bw = 220 * u, bh = 60 * u;
@@ -2580,7 +3053,7 @@ int main(int argc, char** argv) {
                         ImGui::SameLine(0, 0);
                         ImGui::TextColored(accent, "v%s", us.version.c_str());
                         ImGui::SameLine(0, 0);
-                        ImGui::TextUnformatted("\xE2\x80\xA6");
+                        ImGui::TextUnformatted("...");  // (the menu font has no ellipsis glyph: it drew "?")
                         ImGui::ProgressBar(us.state == US::Installing ? 1.0f : us.progress, ImVec2(-1, 8 * ui), "");
                     } else {
                         ImGui::PushStyleColor(ImGuiCol_Text, g2c::menuMutedColour());
@@ -2824,7 +3297,9 @@ int main(int argc, char** argv) {
             if (!unchanged && canvas->begin(0.06f, 0.06f, 0.10f)) {
                 if (gameView && picture) canvas->image(picture, gameRect);
                 if (gameView && picture && appState == g2c::AppState::Game && guest.machine) {
-                    partyClock.render(*guest.machine, gameRect);
+                    const g2c::u64 pauseVi = guest.machine->pauseMenuVi.load();
+                    partyClock.render(*guest.machine, gameRect, pauseVi != 0 && guest.machine->mmio().viFrames() <= pauseVi + 3);
+                    partyBoard.render(*guest.machine, *canvas, gameRect);
                     partyResult.render(*guest.machine, gameRect);
                 }
                 static const bool hideMenu = std::getenv("G2C_HIDE_MENU") != nullptr;  // testing: the title screen without the buttons
@@ -2851,7 +3326,26 @@ int main(int argc, char** argv) {
                     }
                 }
                 lastPicture = picture, lastPictureCount = pictureCount, lastW = curW, lastH = curH;
-            } else if (unchanged) {
+                gFpsPresented++;
+                // In the log every ten seconds of play above 60 FPS asked for: the pictures really shown a
+                // second next to the display's refresh rate (a 60 Hz display, or one Windows runs at 60 Hz,
+                // shows 60 whatever the game makes).
+                if (settings.frameRate != 60 && appState == g2c::AppState::Game) {
+                    static int shown = 0;
+                    static Uint64 since = 0;
+                    const Uint64 nowNs = SDL_GetTicksNS();
+                    shown++;
+                    if (since == 0 || nowNs - since > 20000000000ull) since = nowNs, shown = 0;
+                    else if (nowNs - since >= 10000000000ull) {
+                        const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
+                        char b[160];
+                        std::snprintf(b, sizeof b, "[gx] shown: %.0f pictures a second; the display runs at %.0f Hz", shown * 1e9 / static_cast<double>(nowNs - since), dm ? dm->refresh_rate : 0.0f);
+                        std::puts(b), std::fflush(stdout);
+                        writeGameLog({b});
+                        since = nowNs, shown = 0;
+                    }
+                }
+            } else if (unchanged && !canvas->consumeWaited()) {
                 g2c::GpuCanvas::waitForFrame();  // keep the loop at the display's pace
             }
             if (shotDue) {
@@ -2881,4 +3375,14 @@ int main(int argc, char** argv) {
     SDL_Quit();
     if (restartAfterExit) g2c::updateRelaunch();
     return 0;
+}
+
+// The program: an exception that reaches here names itself in log.txt and a crash report
+// (runtime/critical.hpp) instead of ending the program as an unnamed crash.
+int main(int argc, char** argv) {
+    try {
+        return runMain(argc, argv);
+    } catch (...) {
+        g2c::fatal("the main thread", g2c::describeCurrentException());
+    }
 }

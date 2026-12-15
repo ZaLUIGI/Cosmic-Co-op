@@ -2,6 +2,7 @@
 // UDP port by itself, so friends can reach a host who never touched the router. Asynchronous: the
 // public calls only queue a job for one worker thread. G2C_NO_UPNP=1 turns it off (tests).
 #include "coop_net.hpp"
+#include "critical.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -53,7 +54,7 @@ struct Router {
         std::lock_guard<std::mutex> g(m);
         if (quit) return;
         jobs.push_back({open, port});
-        if (!started) started = true, worker = std::thread([this] { run(); });
+        if (!started) started = true, worker = std::thread([this] { guarded("the router (UPnP) thread", [this] { run(); }); });
         cv.notify_all();
     }
 

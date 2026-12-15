@@ -1,8 +1,9 @@
 #pragma once
 
-// The screen shown while joining a co-op session (Join Co-op's wait, then the game starting on the
-// host's save): a moving galaxy sky, the logo, the characters, and a bar with tips, the connection
-// state and the session's player slots, and a loading ring at the bottom right.
+// The loading screen: shown while joining a co-op session (Join Co-op's wait, then the game starting
+// on the host's save), while hosting one, and in solo play while the game starts on a save. A moving
+// galaxy sky, the logo, the characters, and a bar with tips, the state and (in a session) the
+// player slots, and a loading ring at the bottom right.
 // Pictures come from data/loading (sky and character renders) and the Cosmic Co-op logo built from
 // the player's own disc (LogoResourceManager); without them it draws gradients and shapes instead.
 
@@ -31,6 +32,8 @@ struct JoinScreenState {
     int heroCharacter = 0;                  // this player's character, in the middle
     float progress = -1;                    // 0..1, or < 0 for none
     std::vector<std::string> tips;          // empty: the built-in tips
+    bool solo = false;                      // solo play: `title` over the status, no player slots, solo tips
+    std::string title;                      // solo: what is loading (the save's name)
 };
 
 // Draws the whole screen into `dl` over p0..p1. `machine` (may be null) gives the players' icons;

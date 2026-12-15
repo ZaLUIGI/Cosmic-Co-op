@@ -1,5 +1,6 @@
 #include "mmio.hpp"
 #include "profile.hpp"
+#include "critical.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -276,7 +277,7 @@ void Mmio::startGxThread() {
     if (const char* e = std::getenv("G2C_GX_AHEAD")) mGxAhead = static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) * 1024;
     processGx();  // wires the parser's callbacks and parses anything already written, on this thread
     mGxAsync = true;
-    mGxThread = std::thread([this] { gxThreadMain(); });
+    mGxThread = std::thread([this] { guardedThread("the GX command thread", [this] { gxThreadMain(); }); });
 }
 
 void Mmio::stopGxThread() {

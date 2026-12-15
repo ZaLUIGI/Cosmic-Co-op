@@ -32,10 +32,10 @@ for st in $STAGES; do
     for e in "${EXES[@]}"; do
         D="$OUT/${st//:/-}.$(label "$e")"
         rm -rf "$D" && mkdir -p "$D/frames" && cp -r "$SAVES" "$D/saves"
-        printf "window_mode=windowed\ndiscord_status=0\ncheck_updates=0\nresolution=%s\n" "$RES" > "$D/settings.ini"
+        printf "window_mode=windowed\ndiscord_status=0\ncheck_updates=0\npause_unfocused=off\nresolution=%s\n" "$RES" > "$D/settings.ini"
         echo "[frames] $st, $(label "$e")"
         cd "$D" || exit 1
-        env G2C_SAVES_DIR="$(cygpath -w "$D/saves")" G2C_SETTINGS="$(cygpath -w "$D/settings.ini")" G2C_WINDOW_SIZE=1920x1080 \
+        env G2C_MUTE=1 G2C_SAVES_DIR="$(cygpath -w "$D/saves")" G2C_SETTINGS="$(cygpath -w "$D/settings.ini")" G2C_WINDOW_SIZE=1920x1080 \
             G2C_WINDOW_POS=-8000,60 G2C_IGNORE_MOUSE=1 G2C_NO_CRASH_BOX=1 G2C_TEV_SPEC=0 G2C_PEEK_CONST=1 G2C_DUMP_FRAMES="$(cygpath -w "$D/frames")" \
             G2C_DUMP_EVERY="$EVERY" G2C_WARP="$st" ${ENV_ALL:-} ${EXENV[$e]:-} "$e" --profile save-0001 > "$D/out.log" 2>&1 &
         pid=$!

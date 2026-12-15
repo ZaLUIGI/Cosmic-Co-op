@@ -428,7 +428,7 @@ R"HLSL(PSOut main(V2P i) {
 )HLSL";
 
 
-// EFB copy: reads the copy rectangle of the EFB (colour or depth mirror), applies the optional
+// EFB copy: reads the copy rectangle of the EFB (colour or depth), applies the optional
 // 2x2 box filter and converts each pixel exactly as encodeTexture() followed by decodeTexture()
 // would, so GPU-resident copies sample like the RAM path.
 inline constexpr const char* kCopyVertex = R"HLSL(
@@ -506,6 +506,24 @@ Out main(float4 pos : SV_Position) {
     o.c = EfbC.Load(int3(x, y, 0));
     o.z = EfbZ.Load(int3(x, y, 0)).r;
     return o;
+}
+)HLSL";
+
+// Depth read-back: the EFB depth buffer (D32, sampled) as R32F, pixel for pixel from (gOff.x, gOff.y)
+// on, for CPU reads of the EFB (direct peeks, G2C_EFB_COPY_RAM) now that passes write no R32F copy.
+inline constexpr const char* kDepthPixel = R"HLSL(
+#ifdef __spirv__
+#define CIS [[vk::combinedImageSampler]]
+#else
+#define CIS
+#endif
+cbuffer DepthRead : register(b0, space3) {
+    int4 gOff;  // where target pixel (0, 0) reads (at the internal resolution)
+};
+CIS Texture2D<float4> EfbZ : register(t0, space2);
+CIS SamplerState S0 : register(s0, space2);
+float main(float4 pos : SV_Position) : SV_Target0 {
+    return EfbZ.Load(int3(int(pos.x) + gOff.x, int(pos.y) + gOff.y, 0)).r;
 }
 )HLSL";
 
@@ -587,10 +605,32 @@ float4 main(float4 pos : SV_Position) : SV_Target0 {
 inline constexpr const char* kVertexXf = R"HLSL(
 // SDL storage buffers are raw views (ByteAddressBuffer): rows are read with Load4.
 ByteAddressBuffer XF : register(t0, space0);
+#ifdef DRAWROW
+// DRAWROW: each draw's two header rows sit in the XF data after its blocks; the draw passes the row
+// (relative to the pass) as first_instance, which an instance-rate input reads. gPass.x = the pass's
+// first row in the buffer.
+cbuffer XfPass : register(b0, space1) {
+    uint4 gPass;
+};
+static uint4 gHdr;   // matrix base row, numPos, numTex, post base row
+static uint4 gHdr2;  // regs base row
+// The draw row comes after the vertex's other inputs: location = TEXCOORD index = 7 + NTEX
+// (what buildPipeline uses; DXC numbers SPIR-V inputs in declaration order).
+#if NTEX == 0
+#define DRAWROW_SEM TEXCOORD7
+#elif NTEX == 2
+#define DRAWROW_SEM TEXCOORD9
+#elif NTEX == 4
+#define DRAWROW_SEM TEXCOORD11
+#else
+#define DRAWROW_SEM TEXCOORD15
+#endif
+#else
 cbuffer Hdr : register(b0, space1) {
     uint4 gHdr;   // matrix base row, numPos, numTex, post base row (relative)
     uint4 gHdr2;  // regs base row
 };
+#endif
 struct VSIn {
     float4 pos4 : TEXCOORD0;
     float4 nrm4 : TEXCOORD1;
@@ -612,6 +652,15 @@ struct VSIn {
     float4 x5 : TEXCOORD12;
     float4 x6 : TEXCOORD13;
     float4 x7 : TEXCOORD14;
+#endif
+#ifdef DRAWROW
+#ifdef __spirv__
+    uint drawRow : DRAWROW_SEM;
+#define DRAWROW_VAL i.drawRow
+#else
+    uint4 drawRow4 : DRAWROW_SEM;  // FXC fails (X8000) on a lone uint as the 16th input register
+#define DRAWROW_VAL i.drawRow4.x
+#endif
 #endif
 };
 struct V2P {
@@ -705,6 +754,10 @@ float4 lightChan(uint ch, float3 vp, float3 vn, float4 vcol) {
 
 V2P main(VSIn i) {
     V2P o;
+#ifdef DRAWROW
+    gHdr = XF.Load4((gPass.x + DRAWROW_VAL) * 16) + uint4(gPass.x, 0, 0, 0);
+    gHdr2 = XF.Load4((gPass.x + DRAWROW_VAL + 1) * 16) + uint4(gPass.x, 0, 0, 0);
+#endif
     float3 ipos = i.pos4.xyz, inrm = i.nrm4.xyz;
     uint ps = i.idx.x, numPos = gHdr.y;
     float4 m0 = M(ps * 3), m1 = M(ps * 3 + 1), m2 = M(ps * 3 + 2);

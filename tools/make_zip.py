@@ -34,16 +34,17 @@ with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     for f in files:
         z.write(os.path.join(bin_, f), 'Galaxy2Coop/' + f)
     z.writestr('Galaxy2Coop/HOW TO PLAY.txt', howto.replace('\n', '\r\n'))
+    z.write(os.path.join(repo, 'tools', 'release', 'Diagnose.bat'), 'Galaxy2Coop/Diagnose.bat')
     # the modding guide and the tools it names (they need Python, numpy and Pillow)
     z.write(os.path.join(repo, 'MODDING.md'), 'Galaxy2Coop/MODDING.md')
-    for t in ('model2arc.py', 'icon2tga.py'):
+    z.write(os.path.join(repo, 'docs', 'MODDING_RIGGING.md'), 'Galaxy2Coop/docs/MODDING_RIGGING.md')  # (MODDING.md links it there)
+    for t in ('model2arc.py', 'icon2tga.py', 'blender_rig.py'):
         z.write(os.path.join(repo, 'tools', t), 'Galaxy2Coop/tools/' + t)
-    # Room Server kit: the relay exe + source, the Linux installer (LF endings), the bat and the guide.
+    # Room Server kit: the relay exe + source, the bat and the guide.
     rs = os.path.join(repo, 'tools', 'coop_relay')
     for src, dst in (('build/Release/coop_relay.exe', 'coop_relay.exe'), ('coop_relay.cpp', 'coop_relay.cpp'),
                      ('Start Room Server.bat', 'Start Room Server.bat'), ('HOST YOUR OWN ROOM SERVER.txt', 'HOST YOUR OWN ROOM SERVER.txt')):
         z.write(os.path.join(rs, src), 'Galaxy2Coop/Room Server/' + dst)
-    sh = open(os.path.join(rs, 'setup_server.sh'), 'rb').read().replace(b'\r\n', b'\n')  # must run on Linux
-    z.writestr('Galaxy2Coop/Room Server/setup_server.sh', sh)
-print(len(files) + 9, 'files', os.path.getsize(out), 'bytes')
+    # (no setup_server.sh: a root-install script got the zip flagged by Windows Defender; the guide links it on GitHub)
+print(len(files) + 11, 'files', os.path.getsize(out), 'bytes')
 print('sha256', hashlib.sha256(open(out, 'rb').read()).hexdigest())

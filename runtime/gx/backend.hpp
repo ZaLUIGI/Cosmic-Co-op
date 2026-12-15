@@ -58,6 +58,12 @@ public:
     // Interpolated rendering: `multiple` pictures per guest frame (1 = off). Only the GPU renderer
     // implements it; set before the first frame.
     virtual void setFrameMultiple(u32 multiple) { (void)multiple; }
+    // The frame rate setting in Hz (0 = Monitor: no cap beyond the screen and the picture multiple).
+    virtual void setFrameRateCap(u32 hz) { (void)hz; }
+    // Variable refresh: the pictures are paced by their own times, at up to `maxHz` a second (0 = off: the window's clock).
+    virtual void setVariableRefresh(double maxHz) { (void)maxHz; }
+    // Window thread: when the earliest queued picture is due (SDL_GetTicksNS), 0 if none is queued.
+    virtual u64 nextDueNs() { return 0; }
     // Internal resolution: draw the EFB at sx x sy times its 640x528 (any thread; applied at the
     // next frame). Only the GPU renderer implements it.
     virtual void setResolutionScale(float sx, float sy) { (void)sx, (void)sy; }

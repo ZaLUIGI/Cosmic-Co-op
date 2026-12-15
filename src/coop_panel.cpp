@@ -5,6 +5,7 @@
 #include "galaxy_names.hpp"
 #include "gpu_canvas.hpp"
 #include "machine.hpp"
+#include "party_board.hpp"
 #include "party_clock.hpp"
 #include "party_result.hpp"
 
@@ -423,7 +424,21 @@ bool CoopPanel::frame(const MenuInput& in, LauncherSettings& settings, CoopNet& 
                     if (ImGui::IsMouseDoubleClicked(0) && !r.full) joinCode = r.code;
                 }
                 ImDrawList* dl = ImGui::GetWindowDrawList();
-                dl->AddText(ImVec2(at.x + 6 * ui, at.y), IM_COL32(235, 242, 255, 255), r.host.empty() ? "?" : r.host.c_str());
+                const char* hostName = r.host.empty() ? "?" : r.host.c_str();
+                dl->AddText(ImVec2(at.x + 6 * ui, at.y), IM_COL32(235, 242, 255, 255), hostName);
+                if (!r.mods.empty()) {
+                    // the host's mods right after the name, cut short before the galaxy column; all of them when hovered
+                    std::string mods;
+                    for (char c : r.mods) mods += c == '|' ? std::string(", ") : std::string(1, c);
+                    const std::string shown = "[" + mods + "]";
+                    const float x = at.x + 6 * ui + ImGui::CalcTextSize(hostName).x + 6 * ui, clipX = at.x + w * 0.36f - 6 * ui;
+                    if (x < clipX) {
+                        dl->PushClipRect(ImVec2(x, at.y), ImVec2(clipX, at.y + ImGui::GetTextLineHeight()), true);
+                        dl->AddText(ImVec2(x, at.y), IM_COL32(255, 200, 90, 255), shown.c_str());
+                        dl->PopClipRect();
+                    }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Playing with mods: %s\nTurn the same mods on to see the same game.", mods.c_str());
+                }
                 const std::string where = publicStageText(r.stage, r.scenario);
                 dl->AddText(ImVec2(at.x + w * 0.36f, at.y), kMuted, where.c_str());
                 char count[32];
@@ -549,7 +564,34 @@ void drawCoopTags(ImDrawList* dl, Machine& machine, GpuCanvas& canvas, ImVec2 g0
         const float r = std::clamp(110.0f * bubbleScaleOf(t.character) / (depth * 0.4142f) * (H * 0.5f), 8.0f, H * 0.45f);
         return r;
     };
+    // a player off the picture: their head icon at its edge, with a point their way
+    auto drawArrow = [&](const Machine::CoopTag& t) {
+        const float r = 15 * ui, margin = r + 14 * ui;
+        const float dx = t.x * W * 0.5f, dy = t.y * H * 0.5f, len = std::hypot(dx, dy);
+        const float s = std::min((W * 0.5f - margin) / std::max(std::fabs(dx), 1e-3f), (H * 0.5f - margin) / std::max(std::fabs(dy), 1e-3f));
+        const ImVec2 n(dx / len, dy / len), side(-n.y, n.x);
+        const ImVec2 c((g0.x + g1.x) * 0.5f + dx * s, (g0.y + g1.y) * 0.5f + dy * s);
+        const int alpha = static_cast<int>(255 * std::clamp(1.0f - (t.distance - 3000.0f) / 3000.0f, 0.5f, 1.0f));
+        const ImU32 colour = coopCharacterColour(t.character, alpha);
+        dl->AddTriangleFilled(ImVec2(c.x + n.x * (r + 10 * ui), c.y + n.y * (r + 10 * ui)), ImVec2(c.x + n.x * r * 0.5f + side.x * r * 0.75f, c.y + n.y * r * 0.5f + side.y * r * 0.75f),
+                              ImVec2(c.x + n.x * r * 0.5f - side.x * r * 0.75f, c.y + n.y * r * 0.5f - side.y * r * 0.75f), colour);
+        dl->AddCircleFilled(c, r, IM_COL32(10, 22, 60, alpha * 200 / 255));
+        dl->AddCircle(c, r, colour, 0, 2 * ui);
+        const TagIcon& icon = tagIcon(machine, canvas, t);
+        if (icon.tex) {
+            const ImTextureID id = static_cast<ImTextureID>(reinterpret_cast<std::intptr_t>(&icon.binding));
+            dl->AddImage(id, ImVec2(c.x - r * 0.9f, c.y - r * 0.9f), ImVec2(c.x + r * 0.9f, c.y + r * 0.9f), ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, alpha));
+        } else {
+            const char initial[2] = {characterInfo(t.character).name[0], 0};
+            const ImVec2 is = font->CalcTextSizeA(r * 1.1f, 1e9f, 0, initial);
+            dl->AddText(font, r * 1.1f, ImVec2(c.x - is.x * 0.5f, c.y - is.y * 0.5f), IM_COL32(255, 255, 255, alpha), initial);
+        }
+    };
     for (const Machine::CoopTag& t : tags) {
+        if (!t.mapIcon && !t.self && (std::fabs(t.x) > 1.0f || std::fabs(t.y) > 1.0f)) {
+            if (!t.role) drawArrow(t);  // (not in a Hide and Seek round: that would be a radar for either side)
+            continue;
+        }
         if (t.x < -1.2f || t.x > 1.2f || t.y < -1.2f || t.y > 1.2f) continue;
         if (t.mapIcon) {
             // the World Map: just their head icon, over the galaxy they're in
@@ -756,9 +798,11 @@ void drawCoopPlayerList(Machine& machine, GpuCanvas& canvas, ImVec2 g0, ImVec2 g
                 ImGui::TableNextColumn();
                 if (p.id != st.localId) {
                     ImGui::PushID(p.id);
-                    ImGui::BeginDisabled(p.galaxy.empty() || party.blocks(p.id));  // (a seeker may not go to a hider)
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.10f, 0.26f, 1.0f));
+                    ImGui::BeginDisabled(p.galaxy.empty() || party.blocksWarp(p.id));  // (no warp to a hider for a seeker, to a seeker for a hider)
                     if (ImGui::Button("Warp")) machine.coopWarpTo = p.id;
+                    ImGui::EndDisabled();
+                    ImGui::BeginDisabled(p.galaxy.empty() || party.blocks(p.id));
                     // watch them (the camera follows their puppet; Tab or Stop comes back)
                     ImGui::SameLine();
                     const bool watching = machine.coopSpectate.load() == p.id || machine.coopSpectating.load() == p.id;
@@ -769,6 +813,23 @@ void drawCoopPlayerList(Machine& machine, GpuCanvas& canvas, ImVec2 g0, ImVec2 g
                 }
             }
             ImGui::EndTable();
+        }
+        if ((party.phase == 3 || party.phase == 4) && party.myRole) {
+            // back to where this player started the round or touched a flag (a seeker once Seek begins, any time after a wait)
+            const u64 now = static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch() / std::chrono::milliseconds(1));
+            std::string label = "Return";
+            if (party.myRole == 1) label += " (" + std::to_string(party.returnsLeft) + " left)";
+            else if (party.phase == 4 && now < party.returnReadyMs) label += " (" + std::to_string((party.returnReadyMs - now + 999) / 1000) + " s)";
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(label.c_str());
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.10f, 0.26f, 1.0f));
+            for (int to = 0; to <= party.flags; to++) {
+                ImGui::SameLine();
+                ImGui::PushID(to);
+                if (ImGui::Button(to == 0 ? "Start" : ("Checkpoint " + std::to_string(to)).c_str())) machine.coopReturnTo = to;
+                ImGui::PopID();
+            }
+            ImGui::PopStyleColor();
         }
     }
     if (gFont) ImGui::PopFont();
@@ -943,7 +1004,7 @@ void drawCoopPartyHud(ImDrawList* dl, Machine& machine, ImVec2 g0, ImVec2 g1) {
         // points it gave and the party's total, best first; how points come under it. Who won is PartyResult's
         // (the race's words, up the middle) when it draws: the board then comes a moment later, under them
         const bool race = partyResultDrawn();
-        if (race && now < endSeen + 1300) return;
+        if (partyBoardDrawn() || (race && now < endSeen + 1300)) return;
         const float size = 17 * ui, small = 13 * ui, rowH = 23 * ui, pad = 16 * ui, gap = 18 * ui;
         std::vector<CoopPlayerInfo> rows = st.players;
         std::stable_sort(rows.begin(), rows.end(), [&](const CoopPlayerInfo& a, const CoopPlayerInfo& b) { return v.score[a.id % kCoopMaxPlayers] > v.score[b.id % kCoopMaxPlayers]; });
@@ -1023,6 +1084,12 @@ void drawCoopPartyHud(ImDrawList* dl, Machine& machine, ImVec2 g0, ImVec2 g1) {
     dl->AddText(font, size, ImVec2(ic.x + iconR + gap, p0.y + (h - ts.y) * 0.5f), col, clock);
     centred(std::string(hide ? "HIDE" : "SEEK") + "   " + (v.myRole == 2 ? "You seek" : v.myRole == 1 ? "You hide" : "Watching") + "   Hiders left: " + std::to_string(v.hidersLeft), 15 * ui, p1.y + 4 * ui,
             hide ? IM_COL32(120, 240, 150, 255) : IM_COL32(255, 150, 140, 255));
+}
+
+Canvas2D::Texture* coopPlayerIconTexture(Machine& machine, GpuCanvas& canvas, const CoopPlayerInfo& player) {
+    Machine::CoopTag t;
+    t.character = player.characterId, t.toadColour = player.toadColour, t.yoshiColour = player.yoshiColour;
+    return tagIcon(machine, canvas, t).tex;
 }
 
 void releaseCoopTagIcons(GpuCanvas& canvas) {

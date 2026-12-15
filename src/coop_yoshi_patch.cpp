@@ -3,11 +3,14 @@
 #include "characters.hpp"
 #include "coop_net.hpp"
 #include "disc_archive.hpp"
+#include "mods.hpp"
 #include "gx/texture.hpp"
 #include "recolor.hpp"
 #include "sha1.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -406,6 +409,10 @@ bool ensureCoopYoshis(const fs::path& gameData, const fs::path& patchRoot, std::
     return true;
 }
 
+static bool sameNoCase(const std::string& a, const std::string& b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) { return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y)); });
+}
+
 bool ensureCoopCostumes(const std::vector<fs::path>& modRoots, const fs::path& patchRoot, std::string& err) {
     // the costume archives the characters use from the mods folder or a mod (their own outfit and fire
     // outfit; a later mod's wins)
@@ -417,13 +424,19 @@ bool ensureCoopCostumes(const std::vector<fs::path>& modRoots, const fs::path& p
     }
     std::error_code ec;
     std::map<std::string, std::map<std::string, ArcFile>> sources;
-    std::string stamp = std::string(kStampVersion) + "-costumes";
+    std::string stamp = std::string(kStampVersion) + "-costumes2";  // (2: the model found in any case)
     for (const std::string& n : names) {
         std::string sha;
         fs::path arc;
         for (const fs::path& r : modRoots)
             if (fs::is_regular_file(r / "ObjectData" / (n + ".arc"), ec)) arc = r / "ObjectData" / (n + ".arc");
         if (arc.empty()) continue;
+        // (one the game can't make a model from gets no copies: puppets then use the disc's model)
+        if (const std::string bad = costumeArchiveProblem(arc, n); !bad.empty()) {
+            std::fprintf(stderr, "[coop] %s: no co-op copies: it %s\n", arc.string().c_str(), bad.c_str());
+            for (int k = 0; k < kCoopCostumeSlots; k++) fs::remove(patchRoot / "ObjectData" / (coopCostumeArchive(n, k) + ".arc"), ec);  // (made before)
+            continue;
+        }
         auto files = rootFiles(arc, sha);
         if (files.empty()) continue;
         stamp += " " + n + "=" + sha;
@@ -446,7 +459,9 @@ bool ensureCoopCostumes(const std::vector<fs::path>& modRoots, const fs::path& p
             std::vector<ArcFile> out;
             for (const auto& [fn, f] : files) {
                 ArcFile c = f;
-                if (fn == n + ".bmd" || fn == n + ".bdl") c.name = name + fn.substr(fn.size() - 4);
+                // (the model: named like the archive, in any case, as the game finds it)
+                if (fn.size() == n.size() + 4 && sameNoCase(fn.substr(0, n.size()), n) && (sameNoCase(fn.substr(n.size()), ".bmd") || sameNoCase(fn.substr(n.size()), ".bdl")))
+                    c.name = name + fn.substr(fn.size() - 4);
                 // its Rainbow Star animation, one length per slot (kCoopStarFramesBase + slot)
                 if (fn == "Star.brk" && c.data.size() > 0x2C && be16(c.data, 0x2A) == 1234) {
                     const unsigned frames = kCoopStarFramesBase + static_cast<unsigned>(k);

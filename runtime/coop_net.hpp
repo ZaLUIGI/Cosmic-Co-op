@@ -489,6 +489,7 @@ private:
 // A public room, as the relay lists it (Join Co-op's public sessions).
 struct PublicRoom {
     std::string code, host, stage;  // stage: the host's galaxy ("" in the menus)
+    std::string mods;               // the host's mods (mods.hpp modNames, '|'-separated; "" none, or an older room server)
     int scenario = 0, players = 0, maxPlayers = 0;
     bool full = false;
 };

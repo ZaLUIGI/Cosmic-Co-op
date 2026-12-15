@@ -15,7 +15,7 @@ EXE="$(realpath "${G2C_EXE:-$REPO/bin/Galaxy2Coop.exe}")"
 rm -rf "$W" && mkdir -p "$W/saves" "$W/shots"
 W="$(cd "$W" && pwd)"
 export G2C_SAVES_DIR="$(cygpath -w "$W/saves")"
-echo "window_mode=windowed" > "$W/settings.ini"
+printf "window_mode=windowed\npause_unfocused=off\n" > "$W/settings.ini"
 OLD="$REPO/bin/saves/profile1/title/00010000/53423445/data/GameData.bin"
 ids=()
 if [ -f "$OLD" ]; then
@@ -34,7 +34,7 @@ P4="${ids[3]}"
 before="$(cd "$W/saves/profiles" && sha1sum * | sort)"
 (cd "$W" && G2C_SETTINGS="$(cygpath -w "$W/settings.ini")" G2C_SCREENSHOTS="$(cygpath -w "$W/shots");${SHOTS:-6,10,14,18,22,26,30,36,42}" \
     G2C_LOG_FILE="$(cygpath -w "$W/game.log")" G2C_WINDOW_SIZE=900x506 G2C_IGNORE_MOUSE=1 \
-    timeout "$SECS" "$EXE" --profile "$P4" > "$W/out.log" 2>&1)
+    G2C_MUTE=1 timeout "$SECS" "$EXE" --profile "$P4" > "$W/out.log" 2>&1)
 after="$(cd "$W/saves/profiles" && sha1sum * | sort)"
 echo "== the game's log"
 grep -aE "\[autofile\]|\[warp\]|\[phase\] (decide|in-game)" "$W/game.log"

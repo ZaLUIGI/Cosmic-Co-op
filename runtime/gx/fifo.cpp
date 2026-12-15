@@ -1,8 +1,10 @@
 #include "fifo.hpp"
+#include "hash.hpp"
 #include "profile.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <emmintrin.h>
 
@@ -148,6 +150,7 @@ const GxFifo::VtxPlan& GxFifo::plan(u32 vat) const {
     const auto add = [&](u8 kind, u32 type, u32 fmt, u32 n, u32 slot, u32 array, u32 len, f32 scale, u32 streamBytes) {
         pl.cols[pl.numCols++] = {kind, static_cast<u8>(type), static_cast<u8>(fmt), static_cast<u8>(n), static_cast<u8>(slot), static_cast<u8>(array),
                                  static_cast<u16>(off), static_cast<u16>(len), scale};
+        if (type != 1) pl.arrayMask |= static_cast<u16>(1u << array);
         off += streamBytes;
     };
     if (lo & 1) add(ColPnMtx, 1, 0, 1, 0, 0, 1, 1.0f, 1);
@@ -184,6 +187,19 @@ const GxFifo::VtxPlan& GxFifo::plan(u32 vat) const {
     pl.stride = off;
     mPlanValid |= 1u << vat;
     return pl;
+}
+
+const u8* GxFifo::arrayHost(u32 a, u32& avail) const {
+    const u32 bit = 1u << a;
+    if (!(mArrayValid & bit)) {
+        u32 n = 0;
+        const u8* host = mem ? mem->hostRange(st.arrayBase(a) | 0x80000000u, n) : nullptr;
+        mArrayHost[a] = host ? host : kZeros;
+        mArrayAvail[a] = host ? n : 0;
+        mArrayValid |= bit;
+    }
+    avail = mArrayAvail[a];
+    return mArrayHost[a];
 }
 
 void GxFifo::decodeVertices(const u8* p, u32 count, u32 vat, GxVertex* out) const {
@@ -228,17 +244,7 @@ void GxFifo::decodeVertices(const u8* p, u32 count, u32 vat, GxVertex* out) cons
     for (u32 k = 0; k < pl.numCols; k++) {
         const VtxColumn& col = pl.cols[k];
         ColumnSource c{p + col.offset, pl.stride, count, col.type, kZeros, 0, 0, col.len};
-        if (col.type != 1) {
-            const u32 bit = 1u << col.array;
-            if (!(mArrayValid & bit)) {
-                u32 avail = 0;
-                const u8* host = mem ? mem->hostRange(st.arrayBase(col.array) | 0x80000000u, avail) : nullptr;
-                mArrayHost[col.array] = host ? host : kZeros;
-                mArrayAvail[col.array] = host ? avail : 0;
-                mArrayValid |= bit;
-            }
-            c.host = mArrayHost[col.array], c.avail = mArrayAvail[col.array], c.arrayStride = st.arrayStride(col.array);
-        }
+        if (col.type != 1) c.host = arrayHost(col.array, c.avail), c.arrayStride = st.arrayStride(col.array);
         switch (col.kind) {
         case ColPnMtx: column(c, &out->pnmtx, [](u8* o, const u8* s) { *o = *s; }); break;
         case ColTexMtx: column(c, &out->texmtx[col.slot], [](u8* o, const u8* s) { *o = *s; }); break;
@@ -343,6 +349,10 @@ void GxFifo::writeBp(u32 v) {
     if (newVal != st.bp[reg] || reg == 0x64 || reg == 0x65) st.bpVersion++;
     st.bp[reg] = newVal;
     st.bpMask = 0xFFFFFF;
+    if (reg == 0x52 && ((newVal >> 14) & 1)) {  // an XFB copy
+        evictSequences();
+        mSeqFrame++;
+    }
     switch (reg) {
     case 0x45:
         if ((val & 2) && onDrawDone) onDrawDone();
@@ -402,6 +412,7 @@ void GxFifo::execute(const u8* p, u32 len, int depth) {
             const u32 count = be16(p + 1);
             drawCalls++;
             vertices += count;
+            if (depth == 0) vtxStats.immediateVerts += count;
             if (renderer && count) {
                 GxVertex* out = renderer->beginDraw(static_cast<GxPrim>((op >> 3) & 7), count);
                 if (!out) {
@@ -437,8 +448,243 @@ void GxFifo::runDisplayList(u32 addr, u32 size, int depth) {
         if (n == 0 || n == 0xFFFFFFFFu) {
             break;  // truncated or padding at the end of the list
         }
+        if (mVtxCache && renderer && dl[pos] >= 0x80 && dl[pos] < 0xC0) {
+            Sequence s;
+            const u32 end = sequenceEnd(dl, pos, size, s);
+            if (drawSequence(dl + pos, end - pos, s)) {
+                pos = end;
+                continue;
+            }
+            for (u32 k = 0; pos < end; pos += k) {  // one by one
+                k = commandLength(dl + pos, end - pos);
+                execute(dl + pos, k, depth);
+            }
+            continue;
+        }
         execute(dl + pos, n, depth);
         pos += n;
+    }
+}
+
+int GxFifo::vtxCacheMode() {
+    const char* e = std::getenv("G2C_VTXCACHE");
+    return !e ? kCacheOn : std::strcmp(e, "0") == 0 ? kCacheOff : std::strcmp(e, "stats") == 0 ? kCacheStats : kCacheOn;
+}
+
+std::size_t GxFifo::vtxCacheBudget() {
+    const char* e = std::getenv("G2C_VTXCACHE_MB");
+    return static_cast<std::size_t>(e ? std::strtoull(e, nullptr, 10) : 96) << 20;
+}
+
+// The consecutive primitive commands from `pos` (at most kMaxSeqRuns of them that draw).
+u32 GxFifo::sequenceEnd(const u8* dl, u32 pos, u32 size, Sequence& s) const {
+    while (pos < size && s.nRuns < kMaxSeqRuns && dl[pos] >= 0x80 && dl[pos] < 0xC0) {
+        const u32 n = commandLength(dl + pos, size - pos);
+        if (n == 0) break;  // truncated
+        const u32 prim = (dl[pos] >> 3) & 7, count = be16(dl + pos + 1);
+        s.primitives++;
+        s.vatMask |= static_cast<u8>(1u << (dl[pos] & 7));
+        if (prim >= static_cast<u32>(GxPrim::Lines)) s.cacheable = false;
+        if (count) {
+            s.runs[s.nRuns++] = prim << 24 | count;
+            s.verts += count;
+        }
+        pos += n;
+    }
+    return pos;
+}
+
+GxFifo::SeqKey GxFifo::makeKey(const u8* seq, u32 len, u8 vatMask) {
+    SeqKey k{};
+    k.streamHash = hashBytes64(seq, len);
+    vtxStats.hashedBytes += len;
+    k.streamLen = len;
+    k.vatMask = vatMask;
+    k.vcd[0] = st.cp[0x50], k.vcd[1] = st.cp[0x60];
+    k.matIdx[0] = st.cp[0x30], k.matIdx[1] = st.cp[0x40];
+    for (u32 v = 0; v < 8; v++) {
+        if (!((vatMask >> v) & 1)) continue;
+        k.vat[v][0] = st.cp[0x70 + v], k.vat[v][1] = st.cp[0x80 + v], k.vat[v][2] = st.cp[0x90 + v];
+        k.arrayMask |= plan(v).arrayMask;
+    }
+    for (u32 a = 0; a < 12; a++) {
+        if ((k.arrayMask >> a) & 1) k.base[a] = st.cp[0xA0 + a], k.stride[a] = st.cp[0xB0 + a];
+    }
+    return k;
+}
+
+// The part of each array the sequence's indices read, and its hash (what decodeVertices reads; bytes
+// past the mapped ones decode as zeros, which only the base decides). False when checking it would
+// cost more than decoding (a few vertices spread over a huge array).
+bool GxFifo::arraySpans(const u8* seq, u32 len, u32 verts, SeqEntry& e) {
+    u32 lo[12], hi[12] = {};
+    std::fill(lo, lo + 12, ~0u);
+    for (u32 pos = 0; pos < len;) {
+        const u8* const p = seq + pos;
+        const u32 count = be16(p + 1);
+        const VtxPlan& pl = plan(p[0] & 7);
+        for (u32 k = 0; k < pl.numCols && count; k++) {
+            const VtxColumn& col = pl.cols[k];
+            if (col.type == 1) continue;
+            const u8* s = p + 3 + col.offset;
+            u32 mn = 0xFFFF, mx = 0;
+            if (col.type == 2) {
+                for (u32 n = 0; n < count; n++, s += pl.stride) mn = std::min<u32>(mn, *s), mx = std::max<u32>(mx, *s);
+            } else {
+                for (u32 n = 0; n < count; n++, s += pl.stride) mn = std::min<u32>(mn, be16(s)), mx = std::max<u32>(mx, be16(s));
+            }
+            const u32 stride = st.arrayStride(col.array);
+            lo[col.array] = std::min(lo[col.array], mn * stride);
+            hi[col.array] = std::max(hi[col.array], mx * stride + col.len);
+        }
+        pos += 3 + count * pl.stride;
+    }
+    u64 total = 0;
+    for (u32 a = 0; a < 12; a++) {
+        if (!hi[a]) continue;
+        u32 avail;
+        arrayHost(a, avail);
+        hi[a] = std::min(hi[a], avail);
+        lo[a] = std::min(lo[a], hi[a]);
+        total += hi[a] - lo[a];
+    }
+    if (total > 4ull * verts * 32 + 4096) return false;
+    e.nSpans = 0;
+    for (u32 a = 0; a < 12; a++) {
+        if (!hi[a] || hi[a] == lo[a]) continue;
+        u32 avail;
+        const u8* const host = arrayHost(a, avail);
+        e.spans[e.nSpans++] = {lo[a], hi[a], hashBytes64(host + lo[a], hi[a] - lo[a]), static_cast<u8>(a)};
+        vtxStats.hashedBytes += hi[a] - lo[a];
+    }
+    return true;
+}
+
+bool GxFifo::spansMatch(const SeqEntry& e) {
+    for (u32 i = 0; i < e.nSpans; i++) {
+        const ArraySpan& s = e.spans[i];
+        u32 avail;  // the same as when hashed: the base is in the key
+        const u8* const host = arrayHost(s.array, avail);
+        vtxStats.hashedBytes += s.hi - s.lo;
+        if (hashBytes64(host + s.lo, s.hi - s.lo) != s.hash) return false;
+    }
+    return true;
+}
+
+// Every primitive of a sequence, one after the other into `out`.
+void GxFifo::decodeSequence(const u8* seq, u32 len, GxVertex* out) const {
+    for (u32 pos = 0; pos < len;) {
+        const u32 count = be16(seq + pos + 1), vat = seq[pos] & 7;
+        if (count) decodeVertices(seq + pos + 3, count, vat, out);
+        out += count;
+        pos += 3 + count * vertexSize(vat);
+    }
+}
+
+std::shared_ptr<const GxVtxBlock> GxFifo::decodeBlock(const u8* seq, u32 len, const Sequence& s, bool reused) {
+    auto b = std::make_shared<GxVtxBlock>();
+    b->id = mNextBlockId++;
+    b->count = s.verts;
+    b->reused = reused;
+    b->runs.assign(s.runs, s.runs + s.nRuns);
+    b->words.reset(new u32[std::size_t(s.verts) * (sizeof(GxVertex) / 4)]);
+    prof::FineScope ps(prof::GxDecode);
+    decodeSequence(seq, len, b->data());
+    return b;
+}
+
+// G2C_VTXCACHE_VERIFY=1: a reused block must be what decoding the sequence now gives.
+void GxFifo::checkHit(const u8* seq, u32 len, const Sequence& s, const GxVtxBlock& b) {
+    if (mVerts.size() < s.verts) mVerts.resize(s.verts);
+    decodeSequence(seq, len, mVerts.data());
+    if (b.count == s.verts && std::equal(b.runs.begin(), b.runs.end(), s.runs, s.runs + s.nRuns) &&
+        std::memcmp(mVerts.data(), b.data(), std::size_t(s.verts) * sizeof(GxVertex)) == 0) {
+        return;
+    }
+    if (vtxStats.mismatches++ < 20 && log) {
+        char t[160];
+        std::snprintf(t, sizeof(t), "[gx] vertex cache mismatch: block %llu, %u vertices in %u runs, VCD %08X/%08X", static_cast<unsigned long long>(b.id),
+                      s.verts, s.nRuns, st.vcdLo(), st.vcdHi());
+        log(t);
+    }
+}
+
+// Draws a sequence through the cache: its block from before when nothing it was decoded from has
+// changed, else a new one. False when the commands should run one by one instead (lines and points,
+// only zero-vertex primitives, G2C_VTXCACHE=stats).
+bool GxFifo::drawSequence(const u8* seq, u32 len, const Sequence& s) {
+    if (!s.verts) return false;
+    vtxStats.sequences++;
+    if (!s.cacheable) {
+        vtxStats.misses++, vtxStats.missVerts += s.verts, vtxStats.notKept++;
+        return false;
+    }
+    std::shared_ptr<const GxVtxBlock> block;
+    SeqKey key;
+    u64 h = 0;
+    SeqEntry fresh;
+    bool store = false;
+    {
+        prof::FineScope ps(prof::GxVtxCache);
+        key = makeKey(seq, len, s.vatMask);
+        h = hashBytes64(reinterpret_cast<const u8*>(&key), sizeof(key));
+        const auto it = mSeq.find(h);
+        SeqEntry* const e = it != mSeq.end() && it->second.key == key ? &it->second : nullptr;
+        if (e) e->lastFrame = mSeqFrame;
+        if (e && e->kept && spansMatch(*e)) {
+            e->failStreak = 0;
+            vtxStats.hits++, vtxStats.hitVerts += s.verts;
+            if (mVtxCache != kCacheOn) return false;
+            block = e->block;
+        } else {
+            vtxStats.misses++, vtxStats.missVerts += s.verts;
+            fresh.key = key;
+            fresh.lastFrame = mSeqFrame;
+            // The arrays are hashed before the decode: a change in between then fails the next check.
+            if ((!e || mSeqFrame >= e->skipUntil) && arraySpans(seq, len, s.verts, fresh)) {
+                store = true;
+                if (e && e->kept) fresh.failStreak = e->failStreak + 1;  // its check failed
+                if (fresh.failStreak >= 3) fresh.failStreak = 0, fresh.nSpans = 0, fresh.skipUntil = mSeqFrame + 30;
+                else fresh.kept = true;
+            }
+            if (!fresh.kept) vtxStats.notKept++;
+        }
+    }
+    if (block) {
+        if (mVtxVerify) checkHit(seq, len, s, *block);
+    } else {
+        if (mVtxCache == kCacheOn) block = decodeBlock(seq, len, s, fresh.kept);
+        if (store) {
+            if (fresh.kept) {
+                fresh.block = block;
+                fresh.bytes = std::size_t(s.verts) * sizeof(GxVertex) + s.nRuns * 4 + sizeof(SeqEntry);
+            }
+            SeqEntry& slot = mSeq[h];
+            mSeqBytes += fresh.bytes - slot.bytes;
+            slot = std::move(fresh);
+        }
+        if (!block) return false;
+    }
+    drawCalls += s.primitives;
+    vertices += s.verts;
+    renderer->drawBlock(st, block);
+    return true;
+}
+
+// At an XFB copy: over budget, the entries used longest ago go (none of this frame's or the last's),
+// down to three quarters of it. A block still queued for the renderer lives until it is drawn.
+void GxFifo::evictSequences() {
+    if (mSeqBytes <= mSeqBudget) return;
+    std::vector<std::pair<u64, u64>> old;  // last frame used, key hash
+    for (const auto& [h, e] : mSeq) {
+        if (e.lastFrame + 1 < mSeqFrame) old.push_back({e.lastFrame, h});
+    }
+    std::sort(old.begin(), old.end());
+    for (const auto& [f, h] : old) {
+        if (mSeqBytes <= mSeqBudget / 4 * 3) break;
+        const auto it = mSeq.find(h);
+        mSeqBytes -= it->second.bytes;
+        mSeq.erase(it);
     }
 }
 

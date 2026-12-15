@@ -168,6 +168,7 @@ struct Room {
     bool isPublic = false, full = false;
     uint8_t players = 0, maxPlayers = 0, scenario = 0;
     std::string name, stage;
+    std::string mods;  // the host's mods ('|'-separated names), sent after the summary (and the secret)
     // set when the host registered with the secret marker (see HOST_REGISTER in the README); a room
     // without one (an older client's) is run as before
     bool hasSecret = false;
@@ -351,6 +352,12 @@ struct Relay {
                 for (size_t i = 0; i < kSecretLen; ++i) diff |= (unsigned char)(d[at + i] ^ room.secret[i]);
                 if (diff) return;
             }
+            // a newer host's mods, after the summary and the secret (an older host sends none)
+            if (summary) {
+                size_t a3 = at + (room.hasSecret ? kSecretLen : 0);
+                std::string mods;
+                room.mods = readText(d, n, a3, 63, mods) ? mods : std::string();
+            }
             room.last = now;
             if (!(room.host == src)) {
                 logEvent("room %s: its host now comes from %s", it->first.c_str(), epStr(src).c_str());
@@ -421,16 +428,23 @@ struct Relay {
             const size_t countAt = o.size();
             o.push_back(0);
             unsigned char count = 0;
+            // a whole-list answer ends with each listed room's host mods, in order (an older
+            // client stops reading after the rooms)
+            const bool withMods = n >= kListFullRequest;
+            std::vector<unsigned char> modsTail;
             for (const Room* r : pub) {
                 std::vector<unsigned char> e(r->code.begin(), r->code.end());
                 e.push_back((unsigned char)((r->isPublic ? 1 : 0) | (r->full ? 2 : 0)));
                 e.push_back(r->players), e.push_back(r->maxPlayers), e.push_back(r->scenario);
                 e.push_back((unsigned char)r->name.size()), e.insert(e.end(), r->name.begin(), r->name.end());
                 e.push_back((unsigned char)r->stage.size()), e.insert(e.end(), r->stage.begin(), r->stage.end());
-                if (count >= kMaxListed || o.size() + e.size() > maxBytes) break;
+                const size_t tail = withMods ? 1 + r->mods.size() : 0;
+                if (count >= kMaxListed || o.size() + e.size() + modsTail.size() + tail > maxBytes) break;
                 o.insert(o.end(), e.begin(), e.end());
+                if (withMods) modsTail.push_back((unsigned char)r->mods.size()), modsTail.insert(modsTail.end(), r->mods.begin(), r->mods.end());
                 ++count;
             }
+            o.insert(o.end(), modsTail.begin(), modsTail.end());
             o[countAt] = count;
             sendTo(src, o.data(), o.size());
             if (opt.verbose) logEvent("list to %s: %u of %u public rooms", epStr(src).c_str(), (unsigned)count, (unsigned)pub.size());

@@ -45,6 +45,8 @@ const Default kDefaults[InputBinds::Count] = {
      InputBinds::kNoPad},
     {"chat", "Co-op chat", "Online co-op: opens the chat box (Enter sends, Esc closes). The keyboard goes to the box, not the game. In a session this key wins over Pause (+) if both are Enter; Esc still pauses.",
      SDL_SCANCODE_RETURN, InputBinds::kNoPad},
+    {"powerup_bar", "Power-up bar", "With the power-up switcher on (Gameplay options): opens the bar of power-ups along the bottom, and closes it. Pick one with the pointer and Jump (A).",
+     SDL_SCANCODE_G, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
 };
 
 }  // namespace
@@ -54,6 +56,40 @@ void InputBinds::reset() {
         key[i] = kDefaults[i].key;
         pad[i] = kDefaults[i].pad;
     }
+    for (int m = 0; m < kMouseButtons; m++) resetMouse(m);
+}
+
+void InputBinds::resetAction(int action) {
+    key[action] = kDefaults[action].key;
+    pad[action] = kDefaults[action].pad;
+    for (int m = 0; m < kMouseButtons; m++)
+        if (mouse[m] == action || mouseDefault(m) == action) resetMouse(m);
+}
+
+int InputBinds::mouseFor(int action) const {
+    for (int m = 0; m < kMouseButtons; m++)
+        if (mouse[m] == action) return m;
+    return -1;
+}
+
+bool InputBinds::isMouseAction(int action) {
+    for (int a : kMouseActions)
+        if (a == action) return true;
+    return false;
+}
+
+int InputBinds::mouseDefault(int button) { return button == 0 ? B : button == 1 ? A : -1; }
+
+void InputBinds::resetMouse(int button) { mouse[button] = mouseDefault(button); }
+
+const char* InputBinds::mouseName(int button) {
+    static const char* const n[kMouseButtons] = {"Left click", "Right click", "Middle click", "Mouse 4", "Mouse 5"};
+    return n[button];
+}
+
+const char* InputBinds::mouseId(int button) {
+    static const char* const n[kMouseButtons] = {"left", "right", "middle", "x1", "x2"};
+    return n[button];
 }
 
 void InputBinds::moveFastForwardOffTab() {

@@ -1,1 +1,2 @@
+cosmiccoop.duckdns.org:27016
 51.170.134.149:27016

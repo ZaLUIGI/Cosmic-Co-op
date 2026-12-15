@@ -53,6 +53,19 @@ struct PadInput {
     // The Rolling Ball and Fluzzard tutorials (they teach remote tilting) count as already seen.
     std::atomic<bool> skipRideTutorials{true};
     std::atomic<u32> inject{0};                     // launcher-generated presses, OR'ed into buttons
+    // The frontend's pause buttons sit right of the game's list, and the game's own stick selection
+    // would park a second hand on its buttons: 1 keeps a push right from the game, 2 (the pointer
+    // put on one of ours) every direction
+    std::atomic<u8> pauseDirectionsHidden{0};
+    // A real Wii Remote is connected (src/wii_remote.hpp): its acceleration, and its Nunchuk's, reach
+    // the game as they are (g, KPAD's axes: at rest pointing at the screen (0, -1, 0)), so the game
+    // finds a shake itself. remoteTilt: the Rolling Ball and Fluzzard read that tilt too, and the
+    // stick stand-ins (tiltFromStick) stay out.
+    std::atomic<bool> remote{false}, remoteTilt{false}, remoteNunchuk{false};
+    std::atomic<f32> accX{0}, accY{-1}, accZ{0};
+    std::atomic<f32> nunAccX{0}, nunAccY{-1}, nunAccZ{0};
+    std::atomic<f32> horizonX{1}, horizonY{0};      // the sensor bar's direction (the remote's roll)
+    std::atomic<f32> dist{1};                       // metres to the sensor bar
     // Free camera (qol_hooks.cpp): the right stick's turn, -1..1 (+x look right, +y look up), and the
     // mouse's turn (middle button held) since the game last took it, in radians.
     std::atomic<f32> camX{0}, camY{0};
@@ -190,6 +203,7 @@ public:
     std::atomic<bool> limitSpeed{false};
     // Play the game's audio on the default output device (off for headless runs).
     std::atomic<bool> playAudio{false};
+    std::atomic<bool> silenced{false};  // the window is in the background (Pause in background)
     void markRecordStart(u64 vi) { mRecordStartVi.store(vi); }  // a video recording began (G2C_AUDIO_WAV starts with it)
     // Audio output since the last call: underruns (times the device asked for more than was
     // queued, and the milliseconds of silence that filled the shortfall: gaps you can hear),
@@ -284,7 +298,7 @@ public:
         std::string name;
         int character = 0;
         int toadColour = 0, yoshiColour = 0;  // their colour choices (Qol order)
-        float x = 0, y = 0;  // the point above the player's head
+        float x = 0, y = 0;  // the point above the player's head (behind the camera: far off the picture, their way)
         float distance = 0;  // from this player, in game units
         bool bubble = false;  // in a bubble (coop_bubble.cpp): x, y its centre
         bool self = false;    // this player's own bubble (no tag)
@@ -300,6 +314,8 @@ public:
     struct CoopPartyView {                  // what the frontend draws (a copy, any thread)
         u8 phase = 0;                       // 0 off, 1 lobby, 2 loading, 3 hide, 4 seek, 5 round over
         u8 round = 0, winner = 0, myRole = 0;  // winner: 1 seekers, 2 hiders
+        u8 flags = 0, returnsLeft = 0;      // this player's checkpoints this round (Return's buttons), a hider's returns left
+        u64 returnReadyMs = 0;              // a seeker's next return (steady_clock, ms)
         bool host = false;
         int hideSecs = 45, seekSecs = 300;  // the host's times
         u64 endMs = 0;                      // when the phase ends (std::chrono::steady_clock, ms)
@@ -317,6 +333,7 @@ public:
         std::string result;
         bool won = false;
         bool blocks(int id) const { return (phase == 3 || phase == 4) && myRole == 2 && id >= 0 && id < kCoopMaxPlayers && role[id] == 1; }
+        bool blocksWarp(int id) const { return blocks(id) || ((phase == 3 || phase == 4) && myRole == 1 && id >= 0 && id < kCoopMaxPlayers && role[id] == 2); }
     };
     CoopPartyView coopPartyView() {
         std::lock_guard<std::mutex> g(mCoopPartyLock);
@@ -338,6 +355,7 @@ public:
     // Shared world (coop_world.cpp): a warp to another player (their id; the frontend sets it,
     // -1 none), and short notices for the overlay ("<name> got the star!"), the ones still showing.
     std::atomic<int> coopWarpTo{-1};
+    std::atomic<int> coopReturnTo{-1};  // the Tab list's Return in a round: 0 the start, n the n-th checkpoint (-1 none)
     // Spectate (coop_world.cpp): the player whose puppet the camera follows (the frontend sets it,
     // -1 none), and who it follows now (-1: this player's Mario).
     std::atomic<int> coopSpectate{-1}, coopSpectating{-1};
@@ -486,6 +504,10 @@ private:
     bool coopPartySkipping() const;         // loading, hide or seek: intros skipped, cutscenes and talk fast-forwarded by themselves
     int coopPartyRole(int id) const;        // 1 hider, 2 seeker, 0 neither
     bool coopPartyBlocks(int target) const; // a seeker may not warp to or watch a hider in a round
+    bool coopPartyBlocksWarp(int target) const;  // ... and a hider may not warp to a seeker (it only gets them caught)
+    bool coopPlayerStanding(u32 actor) const;  // on the ground and not carried (a MarioActor)
+    void coopPartyFlag(u32 actor, s32 id, s32 zone);  // this player touched a checkpoint flag: a place to return to
+    bool coopPartyReturn(int which, u32 actor, float pos[3], float up[3]);  // Return's place (0 the start, n a checkpoint), or false and why told
     void coopPartyClaim(int other);         // testing (hs:claim): this player claims a catch with that player
     bool coopPartyUnfreeze();               // a seeker frozen when the session ended: true once (the caller gives the controls back)
     std::shared_ptr<struct CoopPartyState> mCoopParty;
@@ -543,6 +565,7 @@ private:
     SDL_AudioStream* mAudioStream = nullptr;
     bool mAudioOpenFailed = false;
     bool mAudioPlaying = false;
+    bool mAudioSilenced = false;  // `silenced`, as last given to the stream
     std::FILE* mAudioWav = nullptr;
     std::atomic<u64> mRecordStartVi{~0ull};  // VI frame the video recording (G2C_DUMP_FRAMES=*.mkv) began
     std::mutex mAudioStatLock;

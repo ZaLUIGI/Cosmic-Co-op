@@ -31,13 +31,17 @@ void setCrashGameState(std::function<std::string()> describe);
 void setCrashGraphics(const std::string& backend, int width, int height);
 
 // The last log lines the report includes (the log's own copy is fed here as lines are taken).
-void crashLogLine(const std::string& line);
+// (`noWait`: skipped if the lines are in use, for a line written while something is going wrong.)
+void crashLogLine(const std::string& line, bool noWait = false);
 
 // Writes a report folder for a stop that isn't a native crash (the guest CPU halting): `title` one line,
 // `details` the halt's own information. Returns report.txt's path (empty if nothing could be written).
 std::filesystem::path writeCrashReport(const std::string& title, const std::string& details);
 
 // The message box naming the report (and the log lines to send with it).
+// The machine, as a crash report's header has it: CPU (name, maker, instruction sets), RAM, Windows
+// version, every graphics card with its driver version. One thing per line.
+std::string systemInfo();
 void showCrashReportMessage(const std::string& title, const std::filesystem::path& report);
 
 // The build's label ("Early Beta (<hash>)"), and its hash alone.

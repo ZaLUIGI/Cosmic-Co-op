@@ -216,8 +216,15 @@ def parse_list(d):
         n = d[at]
         stage = d[at + 1:at + 1 + n].decode("latin1")
         at += 1 + n
-        rooms.append(dict(code=code, flags=flags, players=players, max=most, scenario=scenario, name=name, stage=stage))
-    return dict(nonce=nonce, total=total, rooms=rooms, size=len(d), end=at)
+        rooms.append(dict(code=code, flags=flags, players=players, max=most, scenario=scenario, name=name, stage=stage, mods=None))
+    tail = at < len(d)  # a whole-list answer: each room's host mods after the rooms
+    for r in rooms:
+        if at >= len(d):
+            break
+        n = d[at]
+        r["mods"] = d[at + 1:at + 1 + n].decode("latin1")
+        at += 1 + n
+    return dict(nonce=nonce, total=total, rooms=rooms, size=len(d), end=at, tail=tail)
 
 
 def ask(s, nonce, pad=256):
@@ -339,6 +346,27 @@ check("right secret moves the host address", d is not None and d[4] == 5 and str
 time.sleep(0.6)
 lst = ask(asker, 22, pad=9)
 check("short LIST request: answer at most 128 bytes", lst is not None and lst["size"] <= 128, lst and lst["size"])
+check("short LIST request: no mods tail (an older client's)", lst is not None and not lst["tail"], lst)
+
+# --- the host's mods: after the summary (and the secret), listed after the rooms in a whole list
+hb_secret(hs2, scode, "Owner", secret + text("Painful Green Stars|Wario"))
+hm = sock()
+hm.sendto(MAGIC + b"\x01", RELAY)
+d, _ = recv(hm)
+mcode = d[5:11]
+heartbeat(hm, mcode, 1, 1, 4, 1, "Modder", "S")
+hm.sendto(MAGIC + b"\x03" + mcode + bytes([1, 1, 4, 1]) + text("Modder") + text("S") + text("OnlyMod"), RELAY)
+time.sleep(0.6)
+lst = ask(asker, 23)
+byc = {r["code"]: r for r in lst["rooms"]} if lst else {}
+check("mods after the secret are listed", byc.get(scode.decode(), {}).get("mods") == "Painful Green Stars|Wario", byc.get(scode.decode()))
+check("mods after the summary (no secret) are listed", byc.get(mcode.decode(), {}).get("mods") == "OnlyMod", byc.get(mcode.decode()))
+check("whole LIST with mods: size matches", lst is not None and lst["end"] == lst["size"] and lst["size"] <= 1200, lst)
+hb_secret(hs2, scode, "Owner", secret)  # a heartbeat with no mods (an older host, or mods turned off) clears them
+time.sleep(0.6)
+lst = ask(asker, 24)
+byc = {r["code"]: r for r in lst["rooms"]} if lst else {}
+check("heartbeat without mods clears them", byc.get(scode.decode(), {}).get("mods") == "", byc.get(scode.decode()))
 
 print("\n%s (%d failure(s))" % ("ALL PASSED" if fails == 0 else "FAILED", fails))
 sys.exit(1 if fails else 0)

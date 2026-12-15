@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -56,6 +57,7 @@ constexpr u32 kActorModelManager = 0x54;    // LiveActor::mModelManager
 constexpr u32 kMmXanime = 0x18, kMmModel = 0x1C;  // ModelManager: XanimePlayer* (its J3DModel* first), J3DModel*
 constexpr u32 kModelBaseMtx = 0x24;         // J3DModel
 constexpr u32 kMarioPlayerMode = 0x6F8;     // MarioActor: u16 player mode (0 normal, 10 Yoshi; MR::isPlayerElementMode*)
+constexpr u32 kMarioPowerTimer = 0x700;    // MarioActor: u16 frames left of a timed power-up (fn_803CBC50)
 constexpr u16 kModeNormal = 0, kModeYoshi = 10;
 // The power-up switcher's forms in order (Settings > Gameplay, Qol::PowerUps): the player mode, the
 // change the item makes (Normal is MarioAccess::changeItemStatus(0); changePlayerModeFoo is Flying
@@ -71,6 +73,7 @@ struct SwitchForm {
 constexpr u16 kModeCloud = 12, kModeIce = 3, kModeFoo = 7, kModeRock = 13;
 constexpr u32 kRollingRockSize = 0x128;    // sizeof(RollingRock) (MorphItemRock's ctor)
 constexpr u32 kRollingRockName = 0x806A6FC8;  // its name, as MorphItemRock gives it
+constexpr u32 kPowerUpSe = 0x806C641C;     // "SE_SY_POWER_UP": fn_803CB510 plays it for Cloud only; the items play the others'
 constexpr u32 kRockIter = 0x80002B80;      // free low memory: the JMapInfoIter it's made with (8 bytes)
 constexpr SwitchForm kSwitchForms[] = {
     {"Normal", 0, "changeItemStatus__11MarioAccessFl", 0},     {"Fire", 2, "changePlayerModeFire__2MRFv", 0x1A},
@@ -190,6 +193,9 @@ void Machine::installYoshi() {
         u32 marioIter[2] = {};   // Mario's placement entry (JMapInfoIter: JMapInfo*, index), what it's made with
         bool switcherRock = false;  // Rock came from the switcher (no item showed the boulder)
         bool switcherCloud = false; // Cloud came from the switcher: his clouds still to give
+        u32 marioHolder = 0;     // this scene's MarioHolder (its resource flags: the forms the stage loaded)
+        bool switching = false;  // the switcher's change is running: the game's power-up music is skipped (as brkirch's Gecko code does)
+        u16 switcherMode = 0;    // the form the switcher gave: no timer while he keeps it (as the Gecko code)
         u64 rockRetry = 0;       // VI frame the boulder may be shown again
         u64 zTapAt = 0;         // VI frame of the last Z press on the ground while riding
         u32 lastActor = 0;       // the MarioActor in control
@@ -341,6 +347,23 @@ void Machine::installYoshi() {
             st->rockChain.start(std::move(calls));
             return st->rockChain.step(c, afterPlacement);
         });
+        // brkirch's Gecko code: the switcher's forms start no music of their own (the Flying star's
+        // stage BGM was never undone, and sped up as its timer ran out) ...
+        for (const char* bgm : {"startSubBGM__2MRFPCcb", "startStageBGM__2MRFPCcb", "startPlayFireMorphBGM__2MRFv"})
+            hook(bgm, [this, st, bgm](CpuContext& c) {
+                if (!st->switching) return false;
+                log(std::string("[powerup] its music skipped: ") + bgm);
+                c.pc = c.lr;
+                return true;
+            });
+        // ... and keep theirs with no timer: MarioActor's power-up timer (fn_803CBC50 counts +0x700 down to
+        // 0, then makes him Normal) is put back up each frame while he is still the switcher's form.
+        hook("fn_803CBC50", [this, st](CpuContext& c) {
+            if (!st->switcherMode || !mMem->isMapped(c.gpr[3] + kMarioPlayerMode, 2) || !mMem->isMapped(c.gpr[3] + kMarioPowerTimer, 2)) return false;
+            if (mMem->read16(c.gpr[3] + kMarioPlayerMode) != st->switcherMode) st->switcherMode = 0;
+            else if (const u16 t = mMem->read16(c.gpr[3] + kMarioPowerTimer); t && t < 0xFFFF) mMem->write16(c.gpr[3] + kMarioPowerTimer, t + 1);
+            return false;
+        });
     }
 
     // A new scene (MarioHolder is made with it): ask for Yoshi's resources.
@@ -357,7 +380,37 @@ void Machine::installYoshi() {
         st->asideAsk = 0, st->aside = false, st->asideRush = false, st->asideFrames = 0, st->asideItem = 0;
         yoshiTint = 0;
         if (st->on && mMem->isMapped(c.gpr[3] + kResourceYoshi, 1)) mMem->write8(c.gpr[3] + kResourceYoshi, 1);
+        // Yoshi's death poses. The game's two tables of Yoshi animations (action name -> file, 337
+        // entries of 16 bytes) name files for a death that Yoshi.arc doesn't have (YoshiDieFire,
+        // YoshiDieElectric, YoshiDieSit, YoshiDieOver, YoshiDieUnder, YoshiDieBury, YoshiDieSwimEvent):
+        // the game takes Mario off Yoshi before he can die, so it never plays them, and a played Yoshi
+        // died standing as he was. Those entries now name files he does have, picked from the ones
+        // the tables already name elsewhere: the shocked fall for electricity
+        // (YoshiDamageElectricDisappear), YoshiDieEvent for the swimming race, and for the rest the
+        // hop and fall flat of YoshiDamageFireDisappear (it has no flames of its own).
+        // (G2C_YOSHI_DIE=<file>, testing: that file for all of them.)
+        if (static bool done = false; st->on && !done) {
+            done = true;
+            static const char* force = std::getenv("G2C_YOSHI_DIE");
+            for (const u32 table : {0x806D45D0u, 0x806E2490u}) {
+                if (!mMem->isMapped(table, 337 * 16)) continue;
+                std::map<std::string, u32> have;
+                for (u32 e = table; e < table + 337 * 16; e += 16)
+                    if (const u32 f = mMem->read32(e + 4); f && mMem->isMapped(f, 4)) have[guest_string(*mMem, f, 48)] = f;
+                int n = 0;
+                for (u32 e = table; e < table + 337 * 16; e += 16) {
+                    const u32 f = mMem->read32(e + 4);
+                    if (!f || !mMem->isMapped(f, 4)) continue;
+                    const std::string name = guest_string(*mMem, f, 48);
+                    if (name.rfind("YoshiDie", 0) != 0 || name == "YoshiDieEvent") continue;
+                    const std::string to = force ? force : name == "YoshiDieElectric" ? "YoshiDamageElectricDisappear" : name == "YoshiDieSwimEvent" ? "YoshiDieEvent" : "YoshiDamageFireDisappear";
+                    if (const auto it = have.find(to); it != have.end()) mMem->write32(e + 4, it->second), n++;
+                }
+                log("[yoshi] death poses: " + std::to_string(n) + " entries");
+            }
+        }
         st->switchTo = -1, st->switchReady = 0;
+        st->marioHolder = c.gpr[3], st->switching = false, st->switcherMode = 0;
         // The power-up switcher (below): every form's resources, as each item asks for its own. Solo
         // only: hosting or joined, it's off.
         if (kPowerUpSwitcher && qolValue(Qol::PowerUps) && !coopNet->active()) {
@@ -496,15 +549,18 @@ void Machine::installYoshi() {
                 return st->chain.step(c, control);
             }
         }
-        // G2C_TEST_DAMAGE=<VI frame> (testing): an enemy's hit on Mario's body sensor at that frame.
+        // G2C_TEST_DAMAGE=<VI frame> (testing): an enemy's hit on Mario's body sensor at that frame
+        // (G2C_TEST_DAMAGE_EVERY=<frames>: and again every so many frames after it, G2C_TEST_DAMAGE_COUNT=<n> times in all).
         static const u64 damageAt = std::getenv("G2C_TEST_DAMAGE") ? std::strtoull(std::getenv("G2C_TEST_DAMAGE"), nullptr, 10) : 0;
         if (damageAt && !st->chain.running) {
-            static int phase = 0;
+            static u64 at = damageAt;
+            static const u64 every = std::getenv("G2C_TEST_DAMAGE_EVERY") ? std::strtoull(std::getenv("G2C_TEST_DAMAGE_EVERY"), nullptr, 10) : 0;
             static const u32 getSensor = mSyms.addressOf("getSensor__9LiveActorCFPCc"), attack = mSyms.addressOf("sendMsgEnemyAttack__2MRFP9HitSensorP9HitSensor");
-            if (phase == 0 && mMmio.viFrames() >= damageAt && getSensor && attack) {
+            if (mMmio.viFrames() >= at && getSensor && attack) {
                 const char* body = "Body";
                 for (u32 q = 0; q < 5; q++) mMem->write8(0x80002B60 + q, static_cast<u8>(body[q]));
-                phase = 1, st->stage = 4;
+                static int left = std::getenv("G2C_TEST_DAMAGE_COUNT") ? std::atoi(std::getenv("G2C_TEST_DAMAGE_COUNT")) : 1 << 30;
+                at = every && --left > 0 ? at + every : ~0ull, st->stage = 4;
                 st->chain.start({{getSensor, {c.gpr[3], 0x80002B60}}});
                 return st->chain.step(c, control);
             }
@@ -584,18 +640,35 @@ void Machine::installYoshi() {
             const u32 buttons = mPrevButtons, pressed = buttons & ~st->switchButtons;
             st->switchButtons = buttons;
             const u32 step = pressed & (kButton1 | kButton2);
-            if (kPowerUpSwitcher && step && step != (kButton1 | kButton2) && !st->chain.running && qolValue(Qol::PowerUps) && !coopNet->active() && mMmio.viFrames() >= st->switchReady &&
-                mMem->isMapped(c.gpr[3] + kMarioPlayerMode, 2) && mMem->read16(c.gpr[3] + kMarioPlayerMode) != kModeYoshi) {
-                const u16 mode = mMem->read16(c.gpr[3] + kMarioPlayerMode);
-                constexpr int n = static_cast<int>(std::size(kSwitchForms));
+            const bool usable = kPowerUpSwitcher && qolValue(Qol::PowerUps) && !coopNet->active() && mMem->isMapped(c.gpr[3] + kMarioPlayerMode, 2) && mMem->read16(c.gpr[3] + kMarioPlayerMode) != kModeYoshi;
+            const u16 mode = usable ? mMem->read16(c.gpr[3] + kMarioPlayerMode) : 0;
+            constexpr int n = static_cast<int>(std::size(kSwitchForms));
+            // Forms whose files this stage didn't load (the switcher turned on mid-stage) are skipped, as in brkirch's
+            // Gecko code: their objects were never made (Bee's change then read a null one, a player's crash).
+            const auto skip = [&](const SwitchForm& f) {
+                return (f.mode == kModeIce && (!iceReady() || st->on)) || (f.mode == kModeFoo && st->on) ||
+                       (f.resource && (!st->marioHolder || !mMem->isMapped(st->marioHolder + f.resource, 1) || !mMem->read8(st->marioHolder + f.resource)));
+            };
+            u32 modes = 0;
+            if (usable)
+                for (const SwitchForm& f : kSwitchForms)
+                    if (!skip(f)) modes |= 1u << f.mode;
+            gPowerUpModes = modes;
+            if (usable) gPowerUpNow = mode, gPowerUpTick = mMmio.viFrames();
+            // A form picked on the power-up bar goes the same way as a button step.
+            const int pick = gPowerUpPick.exchange(-1);
+            int pickTo = -1;
+            if (usable && pick >= 0 && pick != mode)
+                for (int i = 0; i < n; i++)
+                    if (kSwitchForms[i].mode == pick && !skip(kSwitchForms[i])) pickTo = i;
+            if (kPowerUpSwitcher && ((step && step != (kButton1 | kButton2)) || pickTo >= 0) && !st->chain.running && usable && mMmio.viFrames() >= st->switchReady) {
                 int at = -1;
                 for (int i = 0; i < n; i++)
                     if (kSwitchForms[i].mode == mode) at = i;
-                const auto skip = [&](const SwitchForm& f) {
-                    return (f.mode == kModeIce && (!iceReady() || st->on)) || (f.mode == kModeFoo && st->on);
-                };
                 int to = at < 0 ? 0 : at;
-                if (at >= 0)
+                if (pickTo >= 0)
+                    to = pickTo;
+                else if (at >= 0)
                     do to = (to + (step == kButton2 ? 1 : n - 1)) % n;
                     while (skip(kSwitchForms[to]));
                 st->switchTo = to;
@@ -619,7 +692,7 @@ void Machine::installYoshi() {
             const SwitchForm& to = kSwitchForms[std::clamp(st->switchTo, 0, static_cast<int>(std::size(kSwitchForms)) - 1)];
             const u16 from = mMem->read16(c.gpr[3] + kMarioPlayerMode);
             st->switchTo = -1;
-            static const u32 cloudGroup = mSyms.addressOf("createSpinCloudBlockGroup__2MRFv");
+            static const u32 cloudGroup = mSyms.addressOf("createSpinCloudBlockGroup__2MRFv"), systemSe = mSyms.addressOf("startSystemSE__2MRFPCcll");
             static const u32 setZone = mSyms.addressOf("setCurrentPlacementZoneId__2MRFl"), clearZone = mSyms.addressOf("clearCurrentPlacementZoneId__2MRFv");
             const u32 fn = mSyms.addressOf(to.change);
             if (busy || !fn || !setZone || !clearZone) {
@@ -635,8 +708,10 @@ void Machine::installYoshi() {
                 std::vector<GuestChain::Call> calls;
                 if (cloudGroup && (from == kModeCloud || to.mode == kModeCloud)) calls.insert(calls.end(), {{setZone, {0}}, {cloudGroup}, {clearZone}});
                 calls.push_back({fn});
+                if (systemSe && to.mode != kModeCloud) calls.push_back({systemSe, {kPowerUpSe, 0xFFFFFFFFu, 0xFFFFFFFFu}});
                 st->switcherCloud = to.mode == kModeCloud && cloudGroup;
                 st->switcherRock = to.mode == kModeRock, st->rockRetry = mMmio.viFrames() + 60;  // (after his change: during it the boulder gives up)
+                st->switching = true, st->switcherMode = to.mode;
                 st->stage = 5;
                 st->chain.start(std::move(calls));
                 return st->chain.step(c, control);
@@ -655,18 +730,31 @@ void Machine::installYoshi() {
                 if (const u32 fn = mSyms.addressOf(name)) {
                     log("[test] call " + name);
                     st->stage = 5;
-                    st->chain.start({{fn, {arg}}});
+                    // (G2C_CALL_ARGS=<hex>,<hex>,...: those arguments instead)
+                    GuestChain::Call one{fn, {arg}};
+                    std::size_t na = 0;
+                    if (const char* e = std::getenv("G2C_CALL_ARGS")) {
+                        for (const char* q = e; *q;) {
+                            char* end = nullptr;
+                            if (na < 7) one.a[na++] = static_cast<u32>(std::strtoul(q, &end, 16));
+                            else break;
+                            q = *end ? end + 1 : end;
+                        }
+                    }
+                    st->chain.start({one});
                     return st->chain.step(c, control);
                 }
             }
         }
         if (st->chain.running && st->stage == 4) {
             if (st->chain.step(c, control)) return true;
-            // G2C_TEST_DAMAGE_KIND=fire|electric|freeze (testing): that kind of hit
+            // G2C_TEST_DAMAGE_KIND=fire|electric|freeze|strong|explosion (testing): that kind of hit
             static const char* kind = std::getenv("G2C_TEST_DAMAGE_KIND");
             static const u32 attack = mSyms.addressOf(!kind ? "sendMsgEnemyAttack__2MRFP9HitSensorP9HitSensor"
                                                       : std::string(kind) == "fire" ? "sendMsgEnemyAttackFire__2MRFP9HitSensorP9HitSensor"
                                                       : std::string(kind) == "electric" ? "sendMsgEnemyAttackElectric__2MRFP9HitSensorP9HitSensor"
+                                                      : std::string(kind) == "strong" ? "sendMsgEnemyAttackStrong__2MRFP9HitSensorP9HitSensor"
+                                                      : std::string(kind) == "explosion" ? "sendMsgEnemyAttackExplosion__2MRFP9HitSensorP9HitSensor"
                                                       : "sendMsgEnemyAttackFreeze__2MRFP9HitSensorP9HitSensor");
             const u32 sensor = st->chain.results.empty() ? 0 : st->chain.results[0];
             st->stage = 5;
@@ -679,6 +767,7 @@ void Machine::installYoshi() {
         if (st->chain.running && st->stage == 5) {
             if (st->chain.step(c, control)) return true;
             st->stage = 0;
+            st->switching = false;
         }
         // G2C_TRACK_SCREEN=<n> (testing): every n VI frames, where Mario's middle (60 units above his
         // feet, along the model's up axis) is on screen (MR::calcScreenPosition), logged as
@@ -1144,6 +1233,16 @@ void Machine::installYoshi() {
     // The game's own mount (a trample, hip drop or spin on Yoshi: Yoshi::receiveMsgPlayerAttack calls
     // this, which sets him up as ridden and only then makes Mario's mode 10): skipped while Mario has a
     // foot power (the power would be lost). The host's own mount runs once the power is over.
+    // Another Yoshi egg broken while the player rides: the game has one Yoshi, and the egg's hatching
+    // puts that one at the egg (the rider went with him: a jump across the stage). The egg just
+    // breaks. Off Yoshi (a hit, a holder) it hatches as usual, and Mario gets on him there.
+    hook("fn_8041BA20", [this, st](CpuContext& c) {
+        const u32 a = st->lastActor;
+        if (!st->on || c.gpr[4] == kAppearMtx || !a || !mMem->isMapped(a + kMarioPlayerMode, 2) || mMem->read16(a + kMarioPlayerMode) != kModeYoshi) return false;
+        log("[yoshi] an egg hatches while riding: Yoshi stays under the player");
+        c.pc = c.lr;
+        return true;
+    });
     if (rideStart) {
         hook("fn_8040CC40", [this, st](CpuContext& c) {
             if (!st->on || !st->footPower) return false;
@@ -1180,6 +1279,118 @@ void Machine::installYoshi() {
         if (mMem->read32(c.gpr[3] + kMarioFireBalls) && mMem->read32(c.gpr[3] + kMarioFireDelay) == 0) mMem->write32(c.gpr[3] + kMarioFireDelay, 1);
         return false;
     });
+    // Playing Yoshi, a hit is Yoshi's own. The game takes Mario off Yoshi when a hit's state starts
+    // (Yoshi runs off and the player mode goes back to 0), which showed Mario for a moment. Four
+    // small functions of MarioActor do it, one per kind of leaving:
+    //   - fn_803BE8D0: MarioDamage::start and MarioFaint::start (an enemy's hit, the last one too);
+    //   - fn_803BE960: fn_80394940, the burn (fire attacks, lava: damageFloorCheck and the others);
+    //   - fn_803BE9E0: MarioParalyze::start (electric);
+    //   - fn_803BE840: the damage file's fn_80394A60 and fn_80394B40 (damageWallCheck,
+    //     damageFloorCheck, damagePolygonCheck), fn_803AB500 (from the damage file too) and
+    //     fn_803E4E00 (MarioDamage::start); its one other caller, fn_803972D0 (from
+    //     MarioActor::receiveOtherMsg, not a hit), is left alone.
+    // Those calls are skipped, so the hit's health loss, knock-back and safe time all happen with
+    // Yoshi still ridden.
+    for (const char* fn : {"fn_803BE8D0", "fn_803BE960", "fn_803BE9E0", "fn_803BE840"})
+        hook(fn, [this, st, other = std::string(fn) == "fn_803BE840"](CpuContext& c) {
+            if (!st->on || !mMem->isMapped(c.gpr[3] + kMarioPlayerMode, 2) || mMem->read16(c.gpr[3] + kMarioPlayerMode) != kModeYoshi) return false;
+            if (other && c.lr >= 0x803972D0 && c.lr < 0x80397390) return false;
+            static const bool old = std::getenv("G2C_YOSHI_KNOCKOFF") != nullptr;  // testing: the game's own knock-off, as before
+            if (old) return false;
+            log("[yoshi] a hit: Yoshi takes it");
+            c.pc = c.lr;
+            return true;
+        });
+    // Something that takes hold of Mario (a "rush": a Sproutle Vine flower, ...) can ask, by the game's
+    // table of holders per player mode, for Mario off Yoshi first (fn_803CB130 with 2). The game does
+    // that on the touch alone, before the holder has taken him, and a played Yoshi then got back on
+    // and off for as long as he stood there. Playing Yoshi, that step is skipped (he stays ridden)
+    // unless the player has just spun: then Mario steps off for it as for an on-foot item (Yoshi put
+    // away, and back once the holder lets go, or after a while when it never took him).
+    hook("fn_803CB130", [this, st](CpuContext& c) {
+        if (!st->on || c.gpr[4] != 2 || !mMem->isMapped(c.gpr[3] + kMarioPlayerMode, 2) || mMem->read16(c.gpr[3] + kMarioPlayerMode) != kModeYoshi) return false;
+        static const bool old = std::getenv("G2C_YOSHI_KNOCKOFF") != nullptr;
+        if (old) return false;
+        if (mShakeVi != ~0ull && mMmio.viFrames() <= mShakeVi + 12) {
+            st->aside = true, st->asideRush = false, st->asideFrames = 0, st->asideItem = 0;
+            log("[yoshi] a spin at a holder: Mario steps off for it");
+            return false;
+        }
+        static u64 last = 0;
+        if (mMmio.viFrames() - last > 120) log("[yoshi] a holder asks Mario off Yoshi: stays on");
+        last = mMmio.viFrames();
+        c.pc = c.lr;
+        return true;
+    });
+    // A Magikoopa swallowed by Yoshi. Beaten any other way it dies through LiveActor::kill, which
+    // turns its "dead" switch on; swallowed (or spat out: Yoshi's release and cancel messages, 0xFA
+    // and 0xFC) Kameck::receiveOtherMsg calls makeActorDead directly and the switch stays off. The
+    // game never needed it: the one Magikoopa with such a switch holds the dome over Yoshi Star
+    // Galaxy's egg, where there is no Yoshi yet. With a player who is Yoshi there is: the dome
+    // stayed up and nobody else could get the egg. After the message the switch is turned on as
+    // kill would (StageSwitchCtrl at +0x84 valid, the actor's flag at +0x10), and 1 returned as before.
+    {
+        static const u32 onSwitchDead = mSyms.addressOf("onSwitchDead__2MRFP9LiveActor");
+        static u32 eaten = 0;
+        const char* const recv = "receiveOtherMsg__6KameckFUlP9HitSensorP9HitSensor";
+        if (onSwitchDead && hook(recv, [](CpuContext& c) {
+                eaten = c.gpr[4] == 0xFA || c.gpr[4] == 0xFC ? c.gpr[3] : 0;
+                return false;
+            })) {
+            static u32 returnOne = 0;
+            hookAfter(recv, [this](CpuContext& c) {
+                const u32 actor = eaten;
+                eaten = 0;
+                if (!actor || c.gpr[3] != 1 || !mMem->isMapped(actor + 0x84, 4)) return;
+                const u32 sw = mMem->read32(actor + 0x84);
+                if (!sw || !mMem->isMapped(sw + 0xC, 8) || !mMem->read32(sw + 0xC) || !mMem->read8(sw + 0x10)) return;
+                log("[yoshi] a Magikoopa swallowed: its switch goes on as if it was beaten");
+                mReturns.push_back({c.lr, c.gpr[1], returnOne});
+                c.lr = kReturnTrampoline, c.gpr[3] = actor, c.pc = onSwitchDead;
+            });
+            returnOne = static_cast<u32>(mAfters.size());
+            mAfters.push_back([](CpuContext& c) { c.gpr[3] = 1; });
+        }
+    }
+    // A flip panel under a played Yoshi. The panel asks MR::isOnPlayer, and MarioAccess::isOnActor
+    // only looks at the ground polygon (Mario +0x460) while a flag is set (Mario +0x20, 0x1000). Riding
+    // Yoshi that flag is off for the first four to eight frames on a new floor, and with it off the
+    // game reads another polygon (+0x458), which is still the floor he came from. A panel he had just
+    // reached counted him that much later than it counts Mario on foot (who is counted on the first
+    // frame), so a quick hop over a panel left it unturned: the same steps turned 7 panels where they
+    // now turn 9. For the panel's own calls the answer is the ground polygon's owner whenever the game
+    // has a floor under him at all. (G2C_YOSHI_PANEL_OLD=1, testing: as before.) The hook is on
+    // MR::isOnPlayer, which the panel calls: that one only jumps on to isActorOnPlayer, and a hook
+    // there was not reached from the panel's compiled code.
+    {
+        static const bool old = std::getenv("G2C_YOSHI_PANEL_OLD") != nullptr;
+        static const u32 panelFrom = mSyms.addressOf("__ct__9FlipPanelFPCc"), panelTo = mSyms.addressOf("__ct__17FlipPanelObserverFPCc");
+        static const bool trace = std::getenv("G2C_PANEL_TRACE") != nullptr;  // (tests) every call's panel, its count, the flags and the answer
+        if (panelFrom && panelTo) hook("isOnPlayer__2MRFPC9LiveActor", [this, st](CpuContext& c) {
+            const u32 a = st->lastActor, pan = c.gpr[3];
+            if (!st->on || c.lr < panelFrom || c.lr >= panelTo || !a || !mMem->isMapped(a + 0x584, 4) || mMem->read16(a + kMarioPlayerMode) != kModeYoshi) return false;
+            const u32 mario = mMem->read32(a + 0x584);
+            if (!mario || !mMem->isMapped(mario + 0x460, 4)) return false;
+            const u32 flags = mMem->read32(mario + 0x20), tri = mMem->read32(mario + 0x460);
+            const u32 sensor = tri && mMem->isMapped(tri, 12) && mMem->read32(tri + 4) != 0xFFFFFFFFu ? mMem->read32(tri + 8) : 0;
+            const u32 host = sensor && mMem->isMapped(sensor + 0x24, 4) ? mMem->read32(sensor + 0x24) : 0;
+            // (0x1000 or 0x800 at +0x20: one of the two polygons is in use, which is never so in the air)
+            const bool ours = !old && (flags & 0x1800) && host == pan;
+            if (trace && host) {
+                char b[160];
+                std::snprintf(b, sizeof b, "[panel] vi %llu %08X count %u pressed %u flags %08X ground %08X %s", static_cast<unsigned long long>(mMmio.viFrames()), pan, mMem->read32(pan + 0xDC), mMem->read8(pan + 0xD8), flags, host, ours ? "ON" : host == pan ? "on, left to the game" : "");
+                if (host == pan || mMem->read32(pan + 0xDC)) log(b);
+            }
+            if (!ours) return false;
+            if (!(flags & 0x1000)) {  // (the frames the game would have missed)
+                static u64 last = 0;
+                if (mMmio.viFrames() - last > 600) log("[yoshi] on a flip panel: counted by the ground polygon");
+                last = mMmio.viFrames();
+            }
+            c.gpr[3] = 1, c.pc = c.lr;
+            return true;
+        });
+    }
     // Star Yoshi is invincible. The game checks Mario's mode 1 in a few places directly (not through
     // MarioModule::isPlayerModeInvincible), so each is dealt with where it reads it:
     //   - fn_8038BF40 (Mario: the damage gate): true;

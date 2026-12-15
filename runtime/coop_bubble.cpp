@@ -113,6 +113,8 @@ struct CoopBubbleState {
     int lastHealth = -1;  // testing: health as last logged ([health] lines with G2C_COOP_LOG)
     u32 mario = 0;        // this player's MarioActor (as the frame pass last had it; 0: none yet)
     V3 pos, up{0, 1, 0};
+    V3 lastPut;           // where he was put last frame (putLast: there was one)
+    bool putLast = false;
     bool rays = false;    // lines sent last frame (their hits read this frame)
     bool popDue = false;  // popped: out the next frame, where the lines show it is safe
     V3 pending;           // the move asked last frame (made if its line was clear)
@@ -378,7 +380,7 @@ void Machine::coopBubbleFrame(u32 actor, const std::string& galaxy, s32 scenario
 
     // into the bubble: a life less, Mario hidden where he was
     if (b.enter) {
-        b.enter = false, b.active = true, b.idle = 0, b.noOne = 0, b.age = 0, b.stuck = b.hidden = 0, b.rays = b.popDue = false, b.pending = {};
+        b.enter = false, b.active = true, b.idle = 0, b.noOne = 0, b.age = 0, b.stuck = b.hidden = 0, b.rays = b.popDue = false, b.pending = {}, b.putLast = false;
         b.up = norm(readV(actor + kActorGravity) * -1.0f, {0, 1, 0});
         b.pos = readV(actor + kActorPos) + b.up * lift;
         // a fall into a pit: from where he last stood (the bubble deep under the stage, its camera
@@ -529,7 +531,13 @@ void Machine::coopBubbleFrame(u32 actor, const std::string& galaxy, s32 scenario
     line(kRayFrom, kRayDown, kHitDown, b.pos, b.up * -(lift + 60.0f));
     if (nearest) line(kSeeFrom, kSeeLine, kSeeHit, nearest->pos + nearest->up * kRise, b.pos - (nearest->pos + nearest->up * kRise));
     else writeV(kSeeHit, {kNoHit, 0, 0});
-    put(b.pos);  // (his base at the bubble's centre: the pose holds him round it)
+    // he settles a frame's fall under where he is put: put that much higher (measured from last
+    // frame's put, so water and other gravity are covered too)
+    const V3 target = b.pos - b.up * bubbleDropOf(static_cast<int>(qolValue(Qol::Character)));
+    float settle = b.putLast ? dot(readV(actor + kActorPos) - b.lastPut, b.up) : 0.0f;
+    if (std::fabs(settle) > 100.0f) settle = 0.0f;
+    b.lastPut = target - b.up * settle, b.putLast = true;
+    put(b.lastPut);
     if (gravity && b.frame % 15 == 0) calls.push_back({gravity, {actor, 1, 1}});
 }
 

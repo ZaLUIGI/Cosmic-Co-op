@@ -1,4 +1,5 @@
 #include "tev_specializer.hpp"
+#include "critical.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -82,7 +83,10 @@ unsigned long processId() {
 }  // namespace
 
 TevSpecializer::TevSpecializer(bool spirv, const char* pixelSource, u64 sourceHash) : mSpirv(spirv), mSource(pixelSource) {
-    if (const char* e = std::getenv("G2C_TEV_SPEC"); e && std::string(e) == "0") return;
+    if (const char* e = std::getenv("G2C_TEV_SPEC"); e && std::string(e) == "0") {
+        mWhy = "turned off (G2C_TEV_SPEC=0)";
+        return;
+    }
 #ifdef _WIN32
     if (spirv) {
         // Next to the executable only: a different dxcompiler.dll elsewhere on PATH is not ours to use.
@@ -99,9 +103,12 @@ TevSpecializer::TevSpecializer(bool spirv, const char* pixelSource, u64 sourceHa
         } else {
             if (compiler) compiler->Release();
             if (utils) utils->Release();
+            mWhy = !m ? "dxcompiler.dll next to the game could not be loaded (Windows error " + std::to_string(GetLastError()) + ")"
+                      : "dxcompiler.dll next to the game did not give a compiler";
         }
     } else {
         mAvailable = LoadLibraryA("d3dcompiler_47.dll") != nullptr;
+        if (!mAvailable) mWhy = "d3dcompiler_47.dll could not be loaded";
     }
     if (const char* a = std::getenv("APPDATA")) {
         char dir[64];
@@ -112,7 +119,7 @@ TevSpecializer::TevSpecializer(bool spirv, const char* pixelSource, u64 sourceHa
         if (ec) mCacheDir.clear();
     }
 #endif
-    if (mAvailable) mThread = std::thread([this] { run(); });
+    if (mAvailable) mThread = std::thread([this] { guarded("the shader compiler thread", [this] { run(); }); });
 }
 
 TevSpecializer::~TevSpecializer() {
@@ -145,6 +152,11 @@ TevSpecializer::State TevSpecializer::lookup(const TevSpecConfig& cfg, const std
     if (!(e.cfg == cfg)) return State::Failed;  // a different setup with the same hash keeps the ubershader
     if (e.state == State::Ready) *code = &e.code;
     return e.state;
+}
+
+std::string TevSpecializer::firstError() {
+    std::lock_guard<std::mutex> g(mLock);
+    return mFirstError;
 }
 
 std::string TevSpecializer::cachePath(u64 key) const {
@@ -204,6 +216,7 @@ void TevSpecializer::run() {
         } else {
             e->state = State::Failed;
             failed++;
+            if (mFirstError.empty()) mFirstError = err.empty() ? "unknown error" : err;
             if (failed <= 3) std::fprintf(stderr, "[gx] TEV shader specialisation failed: %s\n", err.c_str());
         }
     }

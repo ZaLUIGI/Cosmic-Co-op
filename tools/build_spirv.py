@@ -27,6 +27,10 @@ VARIANTS = [
     ("kVsXf2", "kVertexXf", "vs_6_0", "#define NTEX 2\n"),
     ("kVsXf4", "kVertexXf", "vs_6_0", "#define NTEX 4\n"),
     ("kVsXf8", "kVertexXf", "vs_6_0", "#define NTEX 8\n"),
+    ("kVsXfR0", "kVertexXf", "vs_6_0", "#define DRAWROW 1\n#define NTEX 0\n"),
+    ("kVsXfR2", "kVertexXf", "vs_6_0", "#define DRAWROW 1\n#define NTEX 2\n"),
+    ("kVsXfR4", "kVertexXf", "vs_6_0", "#define DRAWROW 1\n#define NTEX 4\n"),
+    ("kVsXfR8", "kVertexXf", "vs_6_0", "#define DRAWROW 1\n#define NTEX 8\n"),
     ("kVs2", "kVertex", "vs_6_0", "#define NTC 2\n"),
     ("kVs4", "kVertex", "vs_6_0", "#define NTC 4\n"),
     ("kVs8", "kVertex", "vs_6_0", "#define NTC 8\n"),
@@ -37,6 +41,7 @@ VARIANTS = [
     ("kUnscalePs", "kUnscalePixel", "ps_6_0", ""),
     ("kCanvasVs", "kCanvasVertex", "vs_6_0", ""),
     ("kCanvasPs", "kCanvasPixel", "ps_6_0", ""),
+    ("kDepthPs", "kDepthPixel", "ps_6_0", ""),
 ]
 
 
@@ -59,7 +64,7 @@ def main():
     shaders = {k: re.sub(r'\)HLSL"\s*(//[^\n]*\n\s*)*R"HLSL\(', '', v) for k, v in shaders.items()}
     # Same order and bytes as gpuShaderSourceHash() in gpu_shaders_spirv.hpp hashes them.
     h = 0xCBF29CE484222325
-    for name in ("kVertex", "kPixel", "kCopyVertex", "kCopyPixel", "kVertexXf", "kUnscalePixel", "kCanvasVertex", "kCanvasPixel"):
+    for name in ("kVertex", "kPixel", "kCopyVertex", "kCopyPixel", "kVertexXf", "kUnscalePixel", "kCanvasVertex", "kCanvasPixel", "kDepthPixel"):
         h = fnv64(shaders[name].encode("utf-8"), h)
 
     blobs = []

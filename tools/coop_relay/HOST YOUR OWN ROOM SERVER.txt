@@ -38,7 +38,9 @@ OPTION A2: WITHOUT THE GAME (A PC THAT DOESN'T PLAY)
 OPTION B: ON A LINUX SERVER (A VPS OR A FREE CLOUD SERVER)
 This suits Debian or Ubuntu. Oracle Cloud's free tier is one free option (it
 is not always available, so capacity is not guaranteed). Cheap VPS plans work too.
-1. Copy "coop_relay.cpp" and "setup_server.sh" from this folder to the server.
+1. Download "setup_server.sh" from the project's GitHub page (folder tools/coop_relay:
+   https://github.com/ZaLUIGI/Cosmic-Co-op), then copy it and "coop_relay.cpp" from
+   this folder to the server.
 2. On the server, run:  sudo sh setup_server.sh
    It builds the program and installs it as a service that starts at boot.
 3. In your provider's firewall page (for example the Oracle "security list"),

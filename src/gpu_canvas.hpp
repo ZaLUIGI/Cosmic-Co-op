@@ -40,12 +40,22 @@ public:
     // Waits for the compositor's next frame. G2C_TEST_WINDOW_HZ=<rate> (testing): for a timer at that
     // rate instead, as on a display of that refresh rate (frame pacing tests off every screen).
     static void waitForFrame();
+    // Variable refresh (call before init): present at once (immediate mode) instead of pacing to the compositor,
+    // and wake at least every 1 / refreshHz.
+    void setVariableRefresh(bool on, double refreshHz) { mVrr = on, mVrrSliceNs = static_cast<std::uint64_t>(1e9 / (refreshHz >= 24.0 ? refreshHz : 60.0)); }
+    bool variableRefresh() const { return mVrr; }
+    // Variable refresh: waits until `dueNs` (SDL_GetTicksNS; 0 = nothing queued), at most one display refresh. The next
+    // begin() (or the wait for an unchanged frame) then skips its own wait.
+    void waitForPicture(std::uint64_t dueNs);
+    bool consumeWaited() { const bool w = mWaited; mWaited = false; return w; }
     int width() const { return static_cast<int>(mW); }
     int height() const { return static_cast<int>(mH); }
     // A GPU texture (the game's picture) drawn opaque into `dst`, filtered linearly.
     void image(SDL_GPUTexture* tex, const SDL_FRect& dst);
     // Draws the batch and ImGui, presents. With `shot`, also reads the frame back (tests).
     void end(ImDrawData* imgui, std::vector<std::uint32_t>* shot = nullptr);
+
+const char* presentMode = "vsync";  // how pictures reach the screen (for the log)
 
 private:
     struct Cmd {
@@ -55,6 +65,8 @@ private:
         float scale;
     };
     SDL_GPUDevice* mDev = nullptr;
+    bool mVrr = false, mWaited = false;
+    std::uint64_t mVrrSliceNs = 16666667;
     bool mPaceToCompositor = false;  // presents don't wait for vsync: wait for the compositor's frame ourselves
     SDL_Window* mWin = nullptr;
     SDL_GPUGraphicsPipeline* mPipe[3] = {};

@@ -2,6 +2,7 @@
 #include "worker.hpp"
 
 #include "profile.hpp"
+#include "critical.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -28,7 +29,7 @@ bool isTriangles(GxPrim p) { return p != GxPrim::Lines && p != GxPrim::LineStrip
 GxWorker::GxWorker(GxRenderer& target) : mTarget(target), mCurrent(newChunk()) {
     // G2C_GX_RUNS=0: hand every draw over on its own (for comparisons).
     if (const char* e = std::getenv("G2C_GX_RUNS")) mBatching = std::string(e) != "0";
-    mThread = std::thread([this] { run(); });
+    mThread = std::thread([this] { guardedThread("the GX worker thread", [this] { run(); }); });
 }
 
 std::unique_ptr<GxWorker::Chunk> GxWorker::newChunk() {
@@ -94,6 +95,7 @@ void GxWorker::submit() {
     mWake.notify_one();
     if (!next) next = newChunk();
     next->used = 0;
+    next->refVerts = 0;
     mCurrent = std::move(next);
 }
 
@@ -174,6 +176,15 @@ void GxWorker::draw(const GxState&, GxPrim prim, GxVertices verts) {
     mCurrent->used += words;
 }
 
+void GxWorker::drawBlock(const GxState&, const std::shared_ptr<const GxVtxBlock>& b) {
+    u32* const p = put(2);  // may start a new chunk: the reference goes with the record
+    p[0] = OpDrawBlock, p[1] = static_cast<u32>(mCurrent->refs.size());
+    mCurrent->refs.push_back(b);
+    // Handed over as often as a chunk of vertices would be, so rendering keeps up with parsing.
+    mCurrent->refVerts += b->count;
+    if (mCurrent->refVerts >= kChunkWords / kVertexWords) submit();
+}
+
 // Mirrors GxFifo's state updates, so the version counters advance identically.
 void GxWorker::replay(const Chunk& chunk) {
     const u32* p = chunk.words.get();
@@ -222,6 +233,20 @@ void GxWorker::replay(const Chunk& chunk) {
             const u32 addr = p[1], size = p[2];
             std::memcpy(st.tmem.data() + addr, p + 3, size);
             p += 3 + (size + 3) / 4;
+            break;
+        }
+        case OpDrawBlock: {
+            const std::shared_ptr<const GxVtxBlock>& b = chunk.refs[p[1]];
+            if (mBatching) {
+                mTarget.drawBlock(st, b);
+            } else {
+                GxVertices verts = b->verts();
+                for (const u32 run : b->runs) {
+                    mTarget.draw(st, static_cast<GxPrim>(run >> 24), verts.first(run & 0xFFFFFF));
+                    verts = verts.subspan(run & 0xFFFFFF);
+                }
+            }
+            p += 2;
             break;
         }
         default: {  // OpDraw, OpDrawRuns
@@ -274,6 +299,7 @@ void GxWorker::run() {
             prof::Scope ps(prof::GxWorker);
             replay(*chunk);
         }
+        chunk->refs.clear();  // a block lives while the parser's cache or a queued chunk needs it
         std::lock_guard<std::mutex> g(mLock);
         if (mFree.size() < kMaxFreeChunks) mFree.push_back(std::move(chunk));
     }

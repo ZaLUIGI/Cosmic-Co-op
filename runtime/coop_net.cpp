@@ -1420,6 +1420,7 @@ void CoopNet::roomTick() {
                 };
                 text(mLocal.name, 23), text(mLocal.galaxy, 47);
                 if (mRoom.hasSecret) m.insert(m.end(), mRoom.secret, mRoom.secret + 8);
+                text(mLocal.mods, 63);  // the host's mods, for the list (after the secret: an older room server ignores it)
                 rawSend(mRoom.relay, m);
                 mRoom.nextSendNs = now + 2000000000ull;
             }
@@ -1583,6 +1584,9 @@ void RoomBrowser::poll() {
             if (!text(r.host) || !text(r.stage) || !CoopNet::isRoomCode(r.code)) break;
             rooms.push_back(std::move(r));
         }
+        // then, from a newer room server, each listed room's host mods (an older one sends none)
+        for (PublicRoom& r : rooms)
+            if (!text(r.mods)) break;
         srv->rooms = std::move(rooms), srv->answerNs = nowNs(), mAnswered = true, m.stale = true;
     }
     // the rooms of every server that answered lately; a server gone silent drops out

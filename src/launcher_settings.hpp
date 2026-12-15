@@ -44,8 +44,23 @@ struct LauncherSettings {
     bool showLogo = true;         // show the Cosmic Co-op title logo (patched TitleLogo layout)
     bool rememberMenu = true;     // reopen the main menu on the last selected item
     WindowMode windowMode = WindowMode::Windowed;
-    bool smoothFrames = false;    // interpolated rendering up to the monitor's refresh rate
+    int frameRate = 60;           // the cap in Hz: 60, 120, 144, 165, 180 or 240; 0 = the monitor's refresh rate, up to 240 (extra pictures are interpolated)
+    // What the menu steps to: 60, 120, 144, 165, 240, Monitor (0), then 60 again. A value not in that list (180) steps to the next higher one.
+    static int nextFrameRate(int hz) {
+        static constexpr int steps[] = {60, 120, 144, 165, 240};
+        if (hz <= 0) return 60;
+        for (int s : steps) if (s > hz) return s;
+        return 0;
+    }
+    bool showFps = false;         // a "<N> FPS" counter over the game picture
+    bool rightStickCamera = false;  // gamepad right stick: false = the pointer, true = the D-pad camera turns
     std::string gpuBackend = "auto";  // graphics API: "auto", "direct3d12" or "vulkan" (next start)
+    // Shapes crossing the camera plane are cut by the GPU (faster; a few pixels differ by a level or two
+    // from cutting on the CPU). 0 goes back to the CPU. No menu row: settings.ini only (next start).
+    bool gpuClipping = true;
+    // Variable refresh (G-Sync / FreeSync): pictures go to the screen at their own moments, at up to 0.97 x its
+    // refresh rate, instead of on the desktop's frames. No menu row: settings.ini only (vrr=1); G2C_PACE_VRR=1/0 overrides. Next start.
+    bool vrr = false;
     // Picture shape: "auto" fills the window, or "4:3", "16:9", "16:10", "21:9", "32:9".
     // Switching between 4:3 and the wider shapes applies the next time the game starts.
     std::string aspectRatio = "auto";
@@ -59,6 +74,15 @@ struct LauncherSettings {
     int saveProfile = 1;            // saves/profile<N> next to the executable (see save_manager.hpp)
     float gyroSensitivity = 1.0f; // gyro aiming speed (1 = about 35 degrees of turn per half screen)
     float gyroDeadzone = 0.015f;  // turning slower than this (rad/s) is ignored, so a still hand holds the pointer
+    // A real Wii Remote (src/wii_remote.hpp), used when one is paired with this computer.
+    bool wiimote = true;
+    int wiimotePointer = 0;          // 0 auto (sensor bar, else the gyroscope), 1 sensor bar, 2 gyroscope, 3 off (the mouse aims)
+    float wiimoteSensitivity = 1.0f; // pointer travel
+    bool wiimoteBarAbove = true;     // the sensor bar sits above the screen (else below)
+    bool wiimoteInvertX = false, wiimoteInvertY = false;
+    bool wiimoteRumble = true;
+    bool rumble = true;              // Controls > Rumble: gamepads and the Wii Remote alike
+    bool wiimoteTilt = true;         // the Rolling Ball and Fluzzard steer by the remote's real tilt while one is connected
     int lastMenuItem = 0;
     // Settings > Mods (runtime/mods.hpp): the mod folders' order (a later one wins) and the ones
     // turned off, names '|'-separated. Applies the next time the game starts.

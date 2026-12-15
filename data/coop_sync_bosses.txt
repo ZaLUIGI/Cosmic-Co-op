@@ -30,8 +30,9 @@
 # Fight starts (for tests): most bosses wait for their SW_A (G2C_WORLD_TEST "bossswitch" turns it on).
 
 # Peewee Piranha (Sky Station, IslandFleetGalaxy:1): states DemoBattleStart, Battle1st, DemoPowerUp,
-# Battle2nd, DemoDeath; parts its shells (left, right, hip, center); +0x90 its front. Tested in play.
-DinoPackunBaby states=A0,A4,A8,AC,B0 parts=B4,B8,BC,C0 sync=90:12 code=800B7800-800BC000 demos=807D134C,807D1354,807D135C follow=807D1354,807D135C
+# Battle2nd, DemoDeath; parts its shells (left, right, hip, center), its tail (on when the hip shell
+# breaks) and the egg it hatches from (gone in its intro, which a guest's boss skips); +0x90 its front.
+DinoPackunBaby states=A0,A4,A8,AC,B0 parts=B4,B8,BC,C0,C8,CC sync=90:12 code=800B7800-800BC000 demos=807D134C,807D1354,807D135C follow=807D1354,807D135C
 
 # Gobblegut (Bowser Jr.'s Fiery Flotilla VsKoopaJrLv1Galaxy:1, :2 starts on its planet; Battle Belt
 # MagicGalaxy:1 as BellyDragonLv2). Starts on switch 10 (a SwitchArea over the planet). Hurt through

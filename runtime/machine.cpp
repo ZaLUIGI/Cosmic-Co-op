@@ -145,6 +145,7 @@ Machine::Machine() : mMem(std::make_unique<WiiMemory>()) {
     if (!mRenderer) mRenderer = std::make_unique<SoftRenderer>(*mMem);
     log(std::string("[gx] renderer: ") + mRenderer->name());
     mRenderer->log = [this](const std::string& s) { log(s); };
+    if (auto* gpu = dynamic_cast<GpuRenderer*>(mRenderer.get())) gpu->logStartupInfo();
     mMmio.gx().renderer = mRenderer.get();
     // Rendering runs on its own thread unless disabled, or a mode needs results in guest memory.
     {
@@ -455,6 +456,7 @@ void Machine::setupLowMemory() {
                 i = j + 1;
             }
         }
+        for (const std::string& line : modNotes()) log(line);  // (each mod on or off, its character or what is wrong with it)
         for (const std::string& rel : addFstFiles(fst, patchRoots)) log("[boot] disc file added: " + rel);
         for (const std::string& rel : patchFst(fst, patchRoots)) log("[boot] disc override: " + rel);
         mIos->fst = fst;
@@ -567,7 +569,7 @@ void Machine::installHle() {
     // Fluzzard reads the acceleration itself: while its flight control runs, KPADReadEx reports a
     // tilt made from the stick (see there).
     hook("clacXY__27SphereAccelSensorControllerFPfPf", [this](CpuContext& c) {
-        if (!pad.tiltFromStick.load()) return false;
+        if (!pad.tiltFromStick.load() || pad.remoteTilt.load()) return false;  // (a real remote's tilt: the game works it out)
         c.mem.write32(c.gpr[4], std::bit_cast<u32>(std::clamp(pad.stickX.load(), -1.0f, 1.0f)));
         c.mem.write32(c.gpr[5], std::bit_cast<u32>(std::clamp(pad.stickY.load(), -1.0f, 1.0f)));
         mBallVi = mMmio.viFrames();
@@ -794,11 +796,17 @@ void Machine::installHle() {
                     char b[96];
                     std::snprintf(b, sizeof(b), " r3=%08X r4=%08X r5=%08X r6=%08X", c.gpr[3], c.gpr[4], c.gpr[5], c.gpr[6]);
                     std::string str;
-                    if (c.mem.isMapped(c.gpr[3], 4)) {  // show r3 as a string when it looks like one
-                        const std::string g = guest_string(c.mem, c.gpr[3], 120);
+                    for (int r = 3; r <= 5; r++) {  // show r3-r5 as a string when it looks like one
+                        if (!c.mem.isMapped(c.gpr[r], 4)) continue;
+                        const std::string g = guest_string(c.mem, c.gpr[r], 120);
                         bool printable = g.size() >= 3;
                         for (char ch : g) printable = printable && ch >= 0x20 && ch < 0x7F;
-                        if (printable) str = " \"" + g + "\"";
+                        if (printable) str += " \"" + g + "\"";
+                        else if (g.size() >= 4 && static_cast<unsigned char>(g[0]) >= 0x80) {  // a Shift-JIS name: as hex
+                            str += " sjis:";
+                            char h[4];
+                            for (std::size_t i = 0; i < g.size() && i < 40; i++) std::snprintf(h, sizeof(h), "%02X", static_cast<unsigned char>(g[i])), str += h;
+                        }
                     }
                     // G2C_TRACE_VEC=1: also show f1-f3 and three floats at r4, r5, r6.
                     static const bool vec = std::getenv("G2C_TRACE_VEC") != nullptr;
@@ -1079,6 +1087,11 @@ void Machine::installInput() {
                 scriptStick = st.hasStick, scriptSx = st.sx, scriptSy = st.sy, scriptShake = st.shake;
             }
         }
+        f32 stickX = scriptStick ? scriptSx : pad.stickX.load(), stickY = scriptStick ? scriptSy : pad.stickY.load();
+        if (const u8 hidden = pad.pauseDirectionsHidden.load()) {
+            if (hidden == 2 || (buttons & 0x2)) buttons &= ~0xFu;
+            if (hidden == 2 || stickX > std::fabs(stickY)) stickX = stickY = 0;
+        }
         cutsceneFastForward(buttons);
         const u32 prev = mPrevButtons;
         mPrevButtons = buttons;
@@ -1089,8 +1102,10 @@ void Machine::installInput() {
         m.write32(out + 0x04, buttons & ~prev);         // trig
         m.write32(out + 0x08, prev & ~buttons);         // release
         const bool shake = pad.shake.load() || scriptShake;
+        bool realAcc = false;
         if (shake) mShakeVi = mMmio.viFrames();
-        const bool gliding = pad.tiltFromStick.load() && mGlideVi != ~0ull && mMmio.viFrames() <= mGlideVi + 2;
+        const bool standIn = pad.tiltFromStick.load() && !pad.remoteTilt.load();
+        const bool gliding = standIn && mGlideVi != ~0ull && mMmio.viFrames() <= mGlideVi + 2;
         if (gliding && !shake) {
             // Flying the Fluzzard: the remote pointed at the screen and tilted. The game reads the
             // acceleration as (-acc.x, acc.z, -acc.y) (WPadAcceleration); in those axes its flight
@@ -1104,28 +1119,46 @@ void Machine::installInput() {
             const f32 gz = -std::sqrt(std::max(0.0f, 1.0f - gx * gx - gy * gy));
             f(0x0C, -gx), f(0x10, -gz), f(0x14, gy);
             f(0x18, 1.0f);
-        } else if (pad.tiltFromStick.load() && !shake && mBallVi != ~0ull && mMmio.viFrames() <= mBallVi + 2) {
+        } else if (standIn && !shake && mBallVi != ~0ull && mMmio.viFrames() <= mBallVi + 2) {
             // On the Rolling Ball: the remote held straight up ((0, -1, 0) in the game's axes, which
             // its tutorial asks for) and tilted up to 25 degrees by the stick.
             const f32 tx = std::clamp(pad.stickX.load(), -1.0f, 1.0f) * 0.436f, ty = std::clamp(pad.stickY.load(), -1.0f, 1.0f) * 0.436f;
             const f32 gx = std::sin(tx), gz = std::sin(ty), gy = -std::sqrt(std::max(0.0f, 1.0f - gx * gx - gz * gz));
             f(0x0C, -gx), f(0x10, -gz), f(0x14, gy);
             f(0x18, 1.0f);
+        } else if (pad.remote.load() && !shake) {
+            // A real Wii Remote: what its accelerometer reads (a shake bound to a key still goes below)
+            const f32 ax = pad.accX.load(), ay = pad.accY.load(), az = pad.accZ.load();
+            f(0x0C, ax), f(0x10, ay), f(0x14, az);
+            f(0x18, std::sqrt(ax * ax + ay * ay + az * az));
+            realAcc = true;
+            f(0x54, std::sqrt(ax * ax + az * az)), f(0x58, ay);  // acc_vertical
         } else {
             f(0x0C, 0.0f), f(0x10, shake ? -3.0f : -1.0f), f(0x14, 0.0f);  // acc (remote held upright)
             f(0x18, shake ? 3.0f : 1.0f);                   // acc_value
         }
         f(0x20, px), f(0x24, py);                       // pos
-        f(0x34, 1.0f);                                  // horizon
-        f(0x48, 1.0f);                                  // dist
-        f(0x54, 0.0f), f(0x58, -1.0f);                  // acc_vertical
+        if (pad.remote.load()) {
+            f(0x34, pad.horizonX.load()), f(0x38, pad.horizonY.load());
+            f(0x48, pad.dist.load());
+        } else {
+            f(0x34, 1.0f);                              // horizon
+            f(0x48, 1.0f);                              // dist
+        }
+        if (!realAcc) f(0x54, 0.0f), f(0x58, -1.0f);    // acc_vertical
         m.write8(out + 0x5C, 1);                        // dev_type: Nunchuk attached
         m.write8(out + 0x5D, 0);                        // wpad_err: OK
         m.write8(out + 0x5E, pointerValid ? 2 : 0);     // dpd_valid_fg: both sensor-bar points seen
         m.write8(out + 0x5F, 5);                        // data_format: FREESTYLE_ACC_DPD
-        f(0x60, scriptStick ? scriptSx : pad.stickX.load()), f(0x64, scriptStick ? scriptSy : pad.stickY.load());  // ex_status.fs.stick
-        f(0x68, 0.0f), f(0x6C, -1.0f), f(0x70, 0.0f);   // nunchuk acc
-        f(0x74, 1.0f);
+        f(0x60, stickX), f(0x64, stickY);  // ex_status.fs.stick
+        if (pad.remoteNunchuk.load()) {
+            const f32 nx = pad.nunAccX.load(), ny = pad.nunAccY.load(), nz = pad.nunAccZ.load();
+            f(0x68, nx), f(0x6C, ny), f(0x70, nz);
+            f(0x74, std::sqrt(nx * nx + ny * ny + nz * nz));
+        } else {
+            f(0x68, 0.0f), f(0x6C, -1.0f), f(0x70, 0.0f);   // nunchuk acc
+            f(0x74, 1.0f);
+        }
         if (err) m.write32(err, 0);
         c.gpr[3] = 1;
         deliverDeferred(c);
@@ -1148,7 +1181,7 @@ bool Machine::deliverDeferred(CpuContext& c) {
 
 bool Machine::boot(const fs::path& data, const fs::path& symbolMap, std::string& err) {
     gameData = data;
-    if (const char* e = std::getenv("G2C_INTERP")) frameMultiple = static_cast<u32>(std::atoi(e));
+    if (const char* e = std::getenv("G2C_INTERP")) frameMultiple = static_cast<u32>(std::clamp(std::atoi(e), 1, 8));
     mRenderer->setFrameMultiple(frameMultiple);
     // G2C_QOL=key=value,... (testing): Settings > Gameplay choices, by their settings.ini names.
     if (const char* e = std::getenv("G2C_QOL")) {
@@ -1686,7 +1719,16 @@ void Machine::outputAudio(const u8* be, u32 bytes) {
     std::vector<s16> pcm(bytes / 2);
     for (std::size_t i = 0; i < pcm.size(); i++) pcm[i] = static_cast<s16>((be[i * 2] << 8) | be[i * 2 + 1]);
     // The characters' voice clips, at the effects volume (voice_pack.hpp).
-    voices.mix(pcm.data(), pcm.size() / 2, static_cast<float>(qolValue(Qol::SfxVolume)) / 10.0f);
+    voices.mix(pcm.data(), pcm.size() / 2, static_cast<float>(qolValue(Qol::SfxVolume)) * 0.05f);
+    // Players found it too quiet, the music most (the stages' peaks some 10 dB under the effects): everything
+    // x2, with the effects and voices halved first (qol_hooks.cpp), so the music gains 6 dB and the effects
+    // stay as they were; a soft knee keeps the loudest (the title's music) from clipping.
+    for (s16& v : pcm) {
+        float x = v * 2.0f / 32768.0f;
+        const float m = std::fabs(x);
+        if (m > 0.8f) x = std::copysign(0.8f + 0.2f * std::tanh((m - 0.8f) / 0.2f), x);
+        v = static_cast<s16>(std::lround(x * 32767.0f));
+    }
     // G2C_AUDIO_WAV=<file> (testing): raw little-endian PCM, 32 kHz stereo.
     // With a video recording (G2C_DUMP_FRAMES=<file>.mkv) it starts when the video does, led by
     // silence for any VI frames the video has already written, so both are in game time.
@@ -1721,6 +1763,7 @@ void Machine::outputAudio(const u8* be, u32 bytes) {
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
             mAudioOpenFailed = true;
             std::fprintf(stderr, "[audio] cannot start: %s\n", SDL_GetError());
+            coopNotice("No sound: the audio system didn't start (details in log.txt)");
             return;
         }
         const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, 32028};
@@ -1746,6 +1789,7 @@ void Machine::outputAudio(const u8* be, u32 bytes) {
         if (!mAudioStream) {
             mAudioOpenFailed = true;
             std::fprintf(stderr, "[audio] no output device: %s\n", SDL_GetError());
+            coopNotice("No sound: no speaker or headphones found (details in log.txt)");
             return;
         }
         std::fprintf(stderr, "[audio] output open, 32 kHz stereo\n");
@@ -1785,6 +1829,7 @@ void Machine::outputAudio(const u8* be, u32 bytes) {
         as.droppedMs += bytes * 1000.0 / kBytesPerSecond;
         return;
     }
+    if (const bool s = silenced.load(std::memory_order_relaxed); s != mAudioSilenced) SDL_SetAudioStreamGain(mAudioStream, s ? 0.0f : 1.0f), mAudioSilenced = s;
     SDL_PutAudioStreamData(mAudioStream, pcm.data(), static_cast<int>(bytes));
     if (!mAudioPlaying && queued + static_cast<int>(bytes) >= kCushion) {
         mAudioStarved.store(false, std::memory_order_relaxed);

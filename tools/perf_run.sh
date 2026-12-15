@@ -71,13 +71,13 @@ run_case() {  # case name, exe, run folder
         *) echo "unknown case $1"; return 1 ;;
     esac
     rm -rf "$D" && mkdir -p "$D" && cp -r "$SAVES" "$D/saves"
-    printf "window_mode=windowed\ndiscord_status=0\ncheck_updates=0\nresolution=%s\n" "$res" > "$D/settings.ini"
+    printf "window_mode=windowed\ndiscord_status=0\ncheck_updates=0\npause_unfocused=off\nresolution=%s\n" "$res" > "$D/settings.ini"
     local extra=()
     [ -n "$slow" ] && extra=(G2C_GPU_LOW_POWER=1)
     [ -n "${ENV_ALL:-}" ] && read -ra more <<< "$ENV_ALL" && extra+=("${more[@]}")
     [ -n "${EXENV[$exe]:-}" ] && read -ra more <<< "${EXENV[$exe]}" && extra+=("${more[@]}")
     cd "$D" || return 1
-    env "${extra[@]}" G2C_SAVES_DIR="$(cygpath -w "$D/saves")" G2C_SETTINGS="$(cygpath -w "$D/settings.ini")" \
+    env G2C_MUTE=1 "${extra[@]}" G2C_SAVES_DIR="$(cygpath -w "$D/saves")" G2C_SETTINGS="$(cygpath -w "$D/settings.ini")" \
         G2C_WINDOW_SIZE=1920x1080 G2C_WINDOW_POS=-8000,60 G2C_IGNORE_MOUSE=1 G2C_NO_CRASH_BOX=1 G2C_GUI_STATS=1 \
         G2C_FRAME_TIMES="$(cygpath -w "$D/frames.txt")" G2C_LOG_FILE="$(cygpath -w "$D/game.log")" G2C_WARP="$stage" \
         "$exe" --profile save-0001 > "$D/out.log" 2>&1 &

@@ -1,4 +1,5 @@
 #include "crash_report.hpp"
+#include "critical.hpp"
 
 #include "build_info.hpp"
 
@@ -84,6 +85,18 @@ std::string hardware() {
     const char* b = brand;
     while (*b == ' ') b++;
     o << "CPU: " << (*b ? b : "unknown") << " (" << si.dwNumberOfProcessors << " threads), RAM " << (mem.ullTotalPhys >> 20) << " MB\n";
+    // Its maker (CPUID 0: "AuthenticAMD", "GenuineIntel") and the instruction sets it has. The game
+    // itself needs none past plain 64-bit; the list is for telling machines apart in a report.
+    char vendor[13] = {};
+    __cpuid(regs, 0);
+    const int top = regs[0];
+    std::memcpy(vendor, &regs[1], 4), std::memcpy(vendor + 4, &regs[3], 4), std::memcpy(vendor + 8, &regs[2], 4);
+    int f1[4] = {}, f7[4] = {};
+    if (top >= 1) __cpuid(f1, 1);
+    if (top >= 7) __cpuidex(f7, 7, 0);
+    o << "CPU maker: " << vendor << ", family " << (((f1[0] >> 8) & 0xF) + ((f1[0] >> 20) & 0xFF)) << " model " << (((f1[0] >> 4) & 0xF) | ((f1[0] >> 12) & 0xF0)) << "; has:"
+      << (f1[2] & (1 << 19) ? " SSE4.1" : "") << (f1[2] & (1 << 20) ? " SSE4.2" : "") << (f1[2] & (1 << 23) ? " POPCNT" : "") << (f1[2] & (1 << 28) ? " AVX" : "")
+      << (f1[2] & (1 << 12) ? " FMA" : "") << (f7[1] & (1 << 5) ? " AVX2" : "") << (f7[1] & (1 << 3) ? " BMI1" : "") << (f7[1] & (1 << 8) ? " BMI2" : "") << "\n";
     // Windows: its real version (RtlGetVersion: GetVersionEx answers with the manifest's)
     OSVERSIONINFOW v{};
     v.dwOSVersionInfoSize = sizeof v;
@@ -172,7 +185,7 @@ LONG WINAPI onCrash(EXCEPTION_POINTERS* ep) {
     if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2)
         std::snprintf(head + std::strlen(head), sizeof head - std::strlen(head), " (%s 0x%llX)", er->ExceptionInformation[0] == 0 ? "reading" : er->ExceptionInformation[0] == 1 ? "writing" : "executing",
                       static_cast<unsigned long long>(er->ExceptionInformation[1]));
-    std::fprintf(stderr, "%s\n", head);
+    logCritical("a crash", head);  // (stderr, and log.txt at once: the report below may not get written)
     std::ostringstream stack;
     stack << "\nNative stack (module+offset; tools/symbolize_crash.py names them):\n";
     // the crashing thread's stack, from the exception's context
@@ -230,8 +243,13 @@ void setCrashGraphics(const std::string& backend, int width, int height) {
     gGraphics = backend + ", window " + std::to_string(width) + "x" + std::to_string(height);
 }
 
-void crashLogLine(const std::string& line) {
-    std::lock_guard<std::mutex> g(gLock);
+void crashLogLine(const std::string& line, bool noWait) {
+    std::unique_lock<std::mutex> g(gLock, std::defer_lock);
+    if (noWait) {
+        if (!g.try_lock()) return;
+    } else {
+        g.lock();
+    }
     gLog.push_back(line);
     while (gLog.size() > kLogLines) gLog.pop_front();
 }
@@ -252,6 +270,7 @@ void showCrashReportMessage(const std::string& title, const std::filesystem::pat
 }
 
 const char* buildLabel() { return G2C_BUILD_LABEL; }
+std::string systemInfo() { return hardware(); }
 const char* buildHash() { return G2C_BUILD_HASH; }
 
 }  // namespace g2c

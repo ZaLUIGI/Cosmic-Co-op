@@ -5,10 +5,18 @@
 #include <cstdlib>
 #include <fstream>
 #include <string>
+#include <string_view>
 
 namespace g2c {
 
 namespace fs = std::filesystem;
+
+// A room server setting that an earlier release saved as its default; it loads as this build's default.
+static bool isOldRelayDefault(const std::string& v) {
+    const std::string_view def = kDefaultRelayServer;
+    return v.empty() || v == kOldRelayServer || v == "wap-loops.tun.ply.gg:32944" || v == "51.170.134.149:27016,wap-loops.tun.ply.gg:32944" ||
+           def.ends_with("," + v);  // the default now keeps it as its backup
+}
 
 fs::path LauncherSettings::defaultPath() {
     if (const char* t = std::getenv("G2C_SETTINGS")) return t;  // tests: isolated settings file
@@ -22,7 +30,9 @@ bool LauncherSettings::load(const fs::path& path) {
     if (!in) return false;
     std::string line;
     int defaultsVersion = 0;
+    bool sawFrameRate = false;
     bool sawCenter = false;  // the file has the Center pointer bind (written since it came)
+    bool sawBar = false;     // and the Power-up bar bind
     while (std::getline(in, line)) {
         const auto eq = line.find('=');
         if (eq == std::string::npos) continue;
@@ -31,10 +41,28 @@ bool LauncherSettings::load(const fs::path& path) {
         if (k == "check_updates") checkUpdates = b;
         else if (k == "play_intro") playIntro = b;
         else if (k == "show_logo") showLogo = b;
-        else if (k == "smooth_frames") smoothFrames = b;
+        else if (k == "smooth_frames") { if (b && !sawFrameRate) frameRate = 0; }  // (older settings: smooth = Monitor)
+        else if (k == "frame_rate") {
+            sawFrameRate = true;
+            const int hz = std::atoi(v.c_str());
+            frameRate = v == "monitor" ? 0 : hz > 240 ? 240 : hz == 60 || hz == 120 || hz == 144 || hz == 165 || hz == 180 || hz == 240 ? hz : 60;
+        }
+        else if (k == "show_fps") showFps = b;
+        else if (k == "right_stick") rightStickCamera = v == "camera";
         else if (k == "gpu_backend") gpuBackend = v == "vulkan" || v == "direct3d12" ? v : "auto";
+        else if (k == "gpu_clipping") gpuClipping = b;
+        else if (k == "vrr") vrr = b;
         else if (k == "gyro_pointer") gyroPointer = b;
         else if (k == "tilt_stick_override") tiltStickOverride = b;
+        else if (k == "wiimote") wiimote = b;
+        else if (k == "wiimote_pointer") wiimotePointer = v == "bar" ? 1 : v == "gyro" ? 2 : v == "off" ? 3 : 0;
+        else if (k == "wiimote_sensitivity") wiimoteSensitivity = std::clamp(static_cast<float>(std::atof(v.c_str())), 0.2f, 5.0f);
+        else if (k == "wiimote_bar") wiimoteBarAbove = v != "below";
+        else if (k == "wiimote_invert_x") wiimoteInvertX = b;
+        else if (k == "wiimote_invert_y") wiimoteInvertY = b;
+        else if (k == "wiimote_rumble") wiimoteRumble = b;
+        else if (k == "rumble") rumble = b;
+        else if (k == "wiimote_tilt") wiimoteTilt = b;
         else if (k == "skip_ride_tutorials") skipRideTutorials = b;
         else if (k == "save_profile") saveProfile = std::clamp(std::atoi(v.c_str()), 1, 99);
         else if (k == "aspect_ratio") aspectRatio = aspectRatioValue(v) > 0 ? v : "auto";
@@ -51,7 +79,7 @@ bool LauncherSettings::load(const fs::path& path) {
         else if (k == "mods_off") modsOff = v;
         else if (k == "coop_name") coopName = v.substr(0, 23);
         else if (k == "coop_address") coopAddress = v == "127.0.0.1:27015" ? std::string() : v.substr(0, 63);
-        else if (k == "relay_server") relayServer = v.empty() || v == kOldRelayServer || v == "wap-loops.tun.ply.gg:32944" || v == "51.170.134.149:27016,wap-loops.tun.ply.gg:32944" ? std::string(kDefaultRelayServer) : v.substr(0, 255); // old defaults, now loaded as the current one
+        else if (k == "relay_server") relayServer = isOldRelayDefault(v) ? std::string(kDefaultRelayServer) : v.substr(0, 255);
         else if (k == "room_server_here") roomServerHere = v == "1" || v == "on";
         else if (k == "coop_direct_ip") coopDirectIp = v == "1" || v == "on";
         else if (k == "coop_public") coopPublic = b;
@@ -80,7 +108,13 @@ bool LauncherSettings::load(const fs::path& path) {
                 else if (k == std::string("pad_") + InputBinds::actionId(i)) binds.pad[i] = std::atoi(v.c_str());
                 else continue;
                 if (i == InputBinds::CenterPointer) sawCenter = true;
+                if (i == InputBinds::PowerUpBar) sawBar = true;
             }
+            for (int m = 0; m < InputBinds::kMouseButtons; m++)
+                if (k == std::string("mouse_") + InputBinds::mouseId(m)) {
+                    const int a = std::atoi(v.c_str());
+                    binds.mouse[m] = InputBinds::isMouseAction(a) ? a : -1;
+                }
         }
     }
     // Defaults version 2 turned these on by default (asked for). A settings file written before
@@ -92,6 +126,7 @@ bool LauncherSettings::load(const fs::path& path) {
         if (qolAlwaysOn(q)) qol[q] = kQolTable[q].def;
     if (defaultsVersion < 3) binds.moveFastForwardOffTab();  // Tab is the co-op player list now
     if (!sawCenter) binds.dropClashes(InputBinds::CenterPointer);  // (a key or button already in use stays the other's)
+    if (!sawBar) binds.dropClashes(InputBinds::PowerUpBar);
     if (defaultsVersion < 2) {
         rememberMenu = true;
         for (Qol q : {Qol::FastText, Qol::BackupOnSave, Qol::LowHpBeep, Qol::SkipIntros, Qol::SkipCutscenes, Qol::AimAssist, Qol::FreeCamera,
@@ -109,12 +144,25 @@ bool LauncherSettings::save(const fs::path& path) const {
     if (!out) return false;
     out << "check_updates=" << (checkUpdates ? 1 : 0) << "\n";
     out << "play_intro=" << (playIntro ? 1 : 0) << "\n";
-    out << "smooth_frames=" << (smoothFrames ? 1 : 0) << "\n";
+    out << "frame_rate="; if (frameRate > 0) out << frameRate; else out << "monitor"; out << "\n";
+    out << "show_fps=" << (showFps ? 1 : 0) << "\n";
+    out << "right_stick=" << (rightStickCamera ? "camera" : "pointer") << "\n";
     out << "gpu_backend=" << gpuBackend << "\n";
+    out << "gpu_clipping=" << (gpuClipping ? 1 : 0) << "\n";
+    out << "vrr=" << (vrr ? 1 : 0) << "\n";
     out << "aspect_ratio=" << aspectRatio << "\n";
     out << "resolution=" << resolution << "\n";
     out << "gyro_pointer=" << (gyroPointer ? 1 : 0) << "\n";
     out << "tilt_stick_override=" << (tiltStickOverride ? 1 : 0) << "\n";
+    out << "wiimote=" << (wiimote ? 1 : 0) << "\n";
+    out << "wiimote_pointer=" << (wiimotePointer == 1 ? "bar" : wiimotePointer == 2 ? "gyro" : wiimotePointer == 3 ? "off" : "auto") << "\n";
+    out << "wiimote_sensitivity=" << wiimoteSensitivity << "\n";
+    out << "wiimote_bar=" << (wiimoteBarAbove ? "above" : "below") << "\n";
+    out << "wiimote_invert_x=" << (wiimoteInvertX ? 1 : 0) << "\n";
+    out << "wiimote_invert_y=" << (wiimoteInvertY ? 1 : 0) << "\n";
+    out << "wiimote_rumble=" << (wiimoteRumble ? 1 : 0) << "\n";
+    out << "rumble=" << (rumble ? 1 : 0) << "\n";
+    out << "wiimote_tilt=" << (wiimoteTilt ? 1 : 0) << "\n";
     out << "skip_ride_tutorials=" << (skipRideTutorials ? 1 : 0) << "\n";
     out << "save_profile=" << saveProfile << "\n";
     out << "gyro_sensitivity=" << gyroSensitivity << "\n";
@@ -149,6 +197,7 @@ bool LauncherSettings::save(const fs::path& path) const {
         out << "key_" << InputBinds::actionId(i) << "=" << binds.key[i] << "\n";
         out << "pad_" << InputBinds::actionId(i) << "=" << binds.pad[i] << "\n";
     }
+    for (int m = 0; m < InputBinds::kMouseButtons; m++) out << "mouse_" << InputBinds::mouseId(m) << "=" << binds.mouse[m] << "\n";
     return static_cast<bool>(out);
 }
 

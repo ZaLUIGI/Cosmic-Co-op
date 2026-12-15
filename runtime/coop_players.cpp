@@ -20,6 +20,7 @@
 #include "characters.hpp"
 #include "coop_net.hpp"
 #include "gx/texture.hpp"
+#include "hle/disc_patch.hpp"
 #include "machine.hpp"
 #include "mods.hpp"
 #include "recolor.hpp"
@@ -620,13 +621,18 @@ void Machine::installCoop() {
             else if (info.costume) arcs = {info.modCostume ? info.modCostume : info.costume};
             else arcs = info.luigiBase ? std::vector<std::string>{"Luigi", "LuigiFace", "MarioHandL", "MarioHandR"} : std::vector<std::string>{"Mario", "MarioFace", "MarioHandL", "MarioHandR"};
         }
-        // not on this player's disc (another player's own model): the disc's model for the character
+        // not on this player's disc (another player's own model), or a mods costume the game can't make a
+        // model from (mods.hpp costumeArchiveProblem): the disc's model for the character
+        auto usable = [this](const std::string& a) {
+            const std::string rel = "ObjectData/" + a + ".arc";
+            return discHasFile(rel) && (!isModsCostume(a) || costumeArchiveProblem(discHostPath(gameData, patchRoots, rel), a).empty());
+        };
         for (std::string& a : arcs) {
-            if (discHasFile("ObjectData/" + a + ".arc")) continue;
+            if (usable(a)) continue;
             const CharacterInfo& info = characterInfo(r.info.characterId);
-            const std::string fallback = info.costume ? info.costume : "";
-            log("[coop] " + r.info.name + ": ObjectData/" + a + ".arc not here" + (fallback.empty() ? "" : ", using " + fallback));
-            a = !fallback.empty() && discHasFile("ObjectData/" + fallback + ".arc") ? fallback : std::string();
+            const std::string fallback = info.costume && usable(info.costume) ? info.costume : "";
+            log("[coop] " + r.info.name + ": ObjectData/" + a + ".arc not here or not usable" + (fallback.empty() ? ", shown as Mario" : ", using " + fallback));
+            a = fallback;
         }
         arcs.erase(std::remove(arcs.begin(), arcs.end(), std::string()), arcs.end());
         return arcs;
@@ -1246,16 +1252,25 @@ void Machine::installCoop() {
                 std::vector<CoopTag> tags;
                 for (std::size_t k = 0; k < st->asked.size() && 5 + k < r.size(); k++) {
                     const Puppet& p = st->puppets[st->asked[k]];
-                    if (!r[5 + k] || !p.block || !p.bound) continue;  // behind the camera
+                    if (!p.block || !p.bound) continue;
                     if (coopPartyBlocks(p.player)) continue;  // a seeker's screen has no hider's tag (Hide and Seek)
                     if (coopPartyRound() && !coopPartyRole(p.player)) continue;  // (nor anyone's of a player only watching)
-                    const float x = mMem->read_f32(p.block + kBlockScreen), y = mMem->read_f32(p.block + kBlockScreen + 4);
+                    float x = mMem->read_f32(p.block + kBlockScreen) / (w * 0.5f) - 1.0f, y = mMem->read_f32(p.block + kBlockScreen + 4) / (h * 0.5f) - 1.0f;
+                    if (!r[5 + k]) {
+                        // behind the camera: only which way they are, far off the picture (for the arrow at its edge)
+                        if (!mCoopViewSet) continue;
+                        const float* v = mCoopView;
+                        const float vx = (v[0] * p.head[0] + v[1] * p.head[1] + v[2] * p.head[2] + v[3]) * h / w;
+                        const float vy = -(v[4] * p.head[0] + v[5] * p.head[1] + v[6] * p.head[2] + v[7]);
+                        const float big = std::max(std::fabs(vx), std::fabs(vy));
+                        x = big > 0 ? vx / big * 10.0f : 0.0f, y = big > 0 ? vy / big * 10.0f : 10.0f;
+                    }
                     if (!std::isfinite(x) || !std::isfinite(y)) continue;
                     CoopTag t;
                     t.name = p.name;
                     const CoopPlayerInfo& info = coopNet->remotes()[p.player].info;
                     t.character = info.characterId, t.toadColour = info.toadColour, t.yoshiColour = info.yoshiColour;
-                    t.x = x / (w * 0.5f) - 1.0f, t.y = y / (h * 0.5f) - 1.0f;
+                    t.x = x, t.y = y;
                     t.distance = p.distance;
                     t.bubble = p.bubble;
                     t.role = static_cast<u8>(coopPartyRole(p.player));
@@ -1363,7 +1378,13 @@ void Machine::installCoop() {
         const u32 body = modelOf(actor);
         float myPos[3] = {};
         if (body && mMem->isMapped(body + kModelBaseMtx, 0x30)) {
-            const M34 base = readM34(*mMem, body + kModelBaseMtx);
+            M34 base = readM34(*mMem, body + kModelBaseMtx);
+            // in a bubble the joints are measured from its centre, the place both sides draw the pose
+            // from (riding Yoshi, Mario's base is the saddle, off the centre)
+            float bubbleAt[3];
+            const bool inBubble = coopBubbleSelf(bubbleAt);
+            if (inBubble)
+                for (int i = 0; i < 3; i++) base.m[i][3] = bubbleAt[i];
             const M34 inv = inverse(base);
             PlayerState s;
             s.tick = static_cast<u32>(mMmio.viFrames());
@@ -1397,11 +1418,7 @@ void Machine::installCoop() {
             float q[4], t[3], sc[3];
             decompose(base, q, t, sc);
             for (int i = 0; i < 3; i++) s.pos[i] = myPos[i] = t[i];
-            // in a bubble: where the bubble is (its centre: Mario floats in it, his feet below)
-            if (float at[3]; coopBubbleSelf(at)) {
-                s.actionFlags |= kCoopBubble;
-                for (int i = 0; i < 3; i++) s.pos[i] = myPos[i] = at[i];
-            }
+            if (inBubble) s.actionFlags |= kCoopBubble;  // (s.pos is its centre, from base)
             for (int i = 0; i < 4; i++) s.rotQuat[i] = q[i];
             s.scale = sc[1];
             for (int i = 0; i < 3; i++) s.vel[i] = st->haveLast ? t[i] - st->lastPos[i] : 0.0f, st->lastPos[i] = t[i];
@@ -1653,7 +1670,6 @@ void Machine::installCoop() {
             for (PuppetPart& part : p.parts) {
                 part.posed = false;
                 if (waiting) continue;
-                if (riderHidden && part.archive.rfind("Yoshi", 0) != 0) continue;  // (Yoshi's hands show: they are his)
                 if (part.archive == kCoopBubbleArchive) {  // the water bubble: round them while they are in one
                     if (p.bubble && part.joints > 0) {
                         const float k = bubbleScaleOf(r.info.bubbleCharacter);  // (its 2 joints at its centre, unrotated)
@@ -1663,6 +1679,7 @@ void Machine::installCoop() {
                     }
                     continue;
                 }
+                if (riderHidden && part.archive.rfind("Yoshi", 0) != 0) continue;  // (Yoshi's hands show: they are his)
                 const CoopPart* sp = partFor(part, s);
                 if (!sp) continue;
                 if (static_cast<int>(sp->joints.size()) != part.joints) {

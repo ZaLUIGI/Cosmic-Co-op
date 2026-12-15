@@ -6,6 +6,7 @@
 // Drawn with ImGui, since it takes typed text (names and addresses). Also the name tags drawn above
 // the other players in play.
 
+#include "canvas2d.hpp"
 #include "coop_net.hpp"
 #include "launcher_settings.hpp"
 #include "save_picker.hpp"
@@ -58,6 +59,8 @@ void drawCoopTags(ImDrawList* dl, Machine& machine, GpuCanvas& canvas, ImVec2 g0
 // Hide and Seek (coop_party.cpp): the timer and who is left at the top, the seekers' dark screen in the hide
 // time, and the scoreboard when a round is over
 void drawCoopPartyHud(ImDrawList* dl, Machine& machine, ImVec2 g0, ImVec2 g1);
+// A player's head icon as a canvas texture (made the first time; null: none)
+Canvas2D::Texture* coopPlayerIconTexture(Machine& machine, GpuCanvas& canvas, const CoopPlayerInfo& player);
 // The co-op player list (shown while its key, Tab, is held): everyone in the session, their
 // character, where they are and their ping, with a warp to each (Machine::coopWarpTo).
 void drawCoopPlayerList(Machine& machine, GpuCanvas& canvas, ImVec2 g0, ImVec2 g1);

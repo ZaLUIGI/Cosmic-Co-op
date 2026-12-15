@@ -1,6 +1,7 @@
 #include "updater.hpp"
 
 #include "build_info.hpp"
+#include "critical.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -510,7 +511,7 @@ void updateCleanup(const fs::path& exeDir) {
 
 void updateCheck() {
     if (!enabled()) return;
-    std::thread(checkNow).detach();
+    std::thread([] { g2c::guarded("the update check", [] { checkNow(); }); }).detach();
 }
 
 void updateInstall(const fs::path& exeDir) {
@@ -520,7 +521,7 @@ void updateInstall(const fs::path& exeDir) {
         gStatus.state = UpdateStatus::Downloading;
         gStatus.progress = 0;
     }
-    std::thread([exeDir] { installNow(exeDir); }).detach();
+    std::thread([exeDir] { g2c::guarded("the update install", [&] { installNow(exeDir); }); }).detach();
 }
 
 UpdateStatus updateStatus() {

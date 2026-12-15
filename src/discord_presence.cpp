@@ -1,4 +1,5 @@
 #include "discord_presence.hpp"
+#include "critical.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -263,7 +264,7 @@ void start() {
     if (s.started || appId().empty()) return;
     s.started = true;
     if (!std::getenv("G2C_DISCORD_PIPE")) registerLaunch(appId());  // (not for a test copy)
-    s.thread = std::thread(run);
+    s.thread = std::thread([] { g2c::guarded("the Discord thread", [] { run(); }); });
 }
 void stop() {
     State& s = S();

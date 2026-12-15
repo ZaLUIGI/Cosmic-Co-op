@@ -31,7 +31,8 @@
 #   FREE_ROAM=1 (the host's mode Free Roam: B starts on its own, follows no one; default Shared Campaign)
 #   PARTY="hideseek:TropicalResortGalaxy:1;hide=8;seek=40;seeker=0" (G2C_PARTY on A: a Hide and Seek party that starts its first
 #   round by itself, `start=<s>` (default 15 s) once B is here; seeker=<id> picks the first seeker; WARP_TO_A="1@70" puts a seeker A
-#   on hider B; WORLD_TEST_B="hs:claim:0@70" has B claim a catch with player 0; the [party] lines are in the summary)
+#   on hider B; WORLD_TEST_B="hs:claim:0@70" has B claim a catch with player 0; "return:0@70" the Tab list's Return to the round's start
+#   (return:n: checkpoint n; "onto:RestartObj@t" touches a flag); the [party] lines are in the summary)
 #   CHAR_C=peach (a third copy, C, joins like B, 2 s after it or JOIN_DELAY_C=<s>; QOL_C,WORLD_TEST_C, WARP_TO_C, MOVES_C=",t:axis=v,...",
 #   ENV_C="G2C_PICK=2900:rosalina G2C_AUTO_YES=1": more environment for C only)
 #   JOIN_DELAY=60 tools/coop_loopback_test.sh ...   (B joins once A is in the Starship: A shows B
@@ -59,7 +60,8 @@ for who in $WHO; do
     [ -f "$W/$who/settings.ini" ] || echo "window_mode=windowed" > "$W/$who/settings.ini"
     # test copies stay off the real Discord status (the owner's): G2C_DISCORD_PIPE stand-ins in its ENV_, or DISCORD_REAL=1, keep it on
     envw="ENV_${who^^}"; envw="${!envw:-}"
-    sed -i '/^discord_status=/d' "$W/$who/settings.ini"
+    sed -i '/^discord_status=/d;/^pause_unfocused=/d' "$W/$who/settings.ini"
+    echo "pause_unfocused=off" >> "$W/$who/settings.ini"  # (they run in the background, which would pause them)
     case "$envw" in *G2C_DISCORD_PIPE*) ;; *) [ -n "${DISCORD_REAL:-}" ] || echo "discord_status=0" >> "$W/$who/settings.ini" ;; esac
     if [ -n "$CLASSIC" ] && [ ! -d "$W/$who/nand" ]; then
         mkdir -p "$W/$who/nand"
