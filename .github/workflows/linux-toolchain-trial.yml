@@ -1,0 +1,95 @@
+# A trial of the Linux build on a system with no C compiler, as a Steam Deck is: what FaceShip's
+# own C toolchain is for (tools/sb4/src/toolchain.rs, sb4.sh). The PC the releases are made on
+# cannot run it (its Linux is WSL 1, whose kernel Zig does not run on), so it is tried here, on
+# a real Linux kernel, in a bare Ubuntu 24.04: no compiler, no linker, no C headers, no
+# pkg-config, no Rust.
+#
+# It publishes nothing. Started by pushing a branch named trial/<anything>, or, once this file is
+# on the default branch, by hand (Actions, "Linux toolchain trial", Run workflow).
+#
+# What it cannot try: the game itself, which is built from the player's own files and is never
+# here. What the game's build adds to this is more Rust code, compiled and linked the same way.
+name: Linux toolchain trial
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["trial/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  no-compiler:
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: What a Steam Deck has, and no more
+        run: |
+          set -eu
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends ca-certificates curl xz-utils git
+          for tool in cc gcc c++ g++ clang ld ar pkg-config cargo rustc; do
+            if command -v "$tool" > /dev/null; then echo "$tool is here: this is no system without a compiler"; exit 1; fi
+          done
+          if [ -e /usr/include/stdio.h ]; then echo "the C library's headers are here"; exit 1; fi
+          echo "kernel $(uname -r), $(ldd --version | head -n 1)"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # With no Rust it installs rustup's (checked against its checksum); with no working `cc` it
+      # fetches Zig (checked against the pinned SHA-256), writes the scripts that stand in for
+      # the compiler and the linker, points cargo at them, and builds sb4 with them.
+      - name: sb4.sh installs Rust, fetches the toolchain and builds sb4 with it
+        run: |
+          set -eu
+          sh sb4.sh help > help.txt
+          head -n 3 help.txt
+          grep -q '>>> faceship toolchain' .cargo/config.toml
+          toolchain/zig-*/zig version
+
+      # The same by sb4 itself, from nothing, as setup's "Installing what building needs" and a
+      # build's first step do it: its own download, its own unpacking, the scripts that run
+      # `sb4 zig-wrap`, and a test program compiled, linked and run.
+      - name: sb4 installs the toolchain itself, from nothing
+        run: |
+          set -eu
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rm -rf toolchain .cargo/config.toml
+          target/release/sb4 toolchain
+          grep -q '>>> faceship toolchain' .cargo/config.toml
+          cat .cargo/config.toml
+          ls toolchain toolchain/bin
+
+      - name: The programs, compiled and linked by it
+        run: |
+          set -eu
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --release -p sb4-launcher
+          cargo build --release -p sb4 --features gui
+          ls -la target/release/sb4 target/release/sb4-launcher
+          # They start, and need nothing of the system but its C library.
+          target/release/sb4 help > /dev/null
+          ldd target/release/sb4-launcher
+          if ldd target/release/sb4-launcher target/release/sb4 | grep "not found"; then echo "a library the programs need is not on a bare system"; exit 1; fi
+
+      # SDL 3 where the system has none: Debian's package, fetched, checked and unpacked by sb4.
+      - name: SDL 3 for a system without it
+        run: |
+          set -eu
+          export PATH="$HOME/.cargo/bin:$PATH"
+          target/release/sb4 sdl
+          ls -la sdl
+
+      - name: The workspace's tests, compiled and linked by it
+        run: |
+          set -eu
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # (One test is left out: sb4-perf's sampler test asks a test program for more than
+          # 1 MiB of memory of its own, which one does not hold on Linux; it fails here whatever
+          # compiled it. Pull request 8 is about it.)
+          cargo test --release --workspace --no-fail-fast -- --skip the_sampler_sees_a_busy_thread_and_the_memory

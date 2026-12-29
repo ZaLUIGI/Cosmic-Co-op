@@ -1,0 +1,9 @@
+[package]
+name = "sb4-interp"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+sb4-ppc = { path = "../ppc" }
+sb4-runtime = { path = "../runtime" }

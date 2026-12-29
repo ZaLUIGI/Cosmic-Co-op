@@ -1,0 +1,7 @@
+[package]
+name = "sb4-ppc"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]

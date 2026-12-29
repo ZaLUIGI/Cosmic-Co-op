@@ -1,0 +1,15 @@
+[package]
+name = "sb4-cosmic-ui"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Cosmic Co-op's own look: the title logo and the menus, made from the player's copy of the game"
+
+[dependencies]
+ab_glyph = "0.2"
+egui = { version = "0.29", default-features = false, features = ["bytemuck"] }
+sb4-assets = { path = "../assets", features = ["encode"] }
+sb4-coop = { path = "../coop" }
+sb4-disc = { path = "../disc" }
+sb4-formats = { path = "../formats" }
+sb4-settings = { path = "../settings" }

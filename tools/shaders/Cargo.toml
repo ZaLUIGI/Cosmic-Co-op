@@ -1,0 +1,9 @@
+[package]
+name = "sb4-shaders"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Compiles the renderer's WGSL shaders to the SPIR-V the renderer embeds"
+
+[dependencies]
+naga = { version = "30", features = ["wgsl-in", "spv-out"] }

@@ -1,0 +1,15 @@
+[package]
+name = "sb4-kits"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Fetches the upscaler kits (AMD FSR, Intel XeSS, NVIDIA DLSS) into hd/kits, checked against their pins: shared by the sb4 build tool and the HD pack builder, so that fetching them needs neither the pack builder's neural network stack nor a build of it"
+
+[dependencies]
+sb4-hd = { path = "../hd" }
+# The crates Cargo keeps, which are tar.gz archives (`src/mend.rs`).
+flate2 = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+ureq = "3"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }

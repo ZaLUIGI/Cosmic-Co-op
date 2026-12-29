@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What FileProvider may give other apps: the copy of a crash report or a log that the player
+     shares (LauncherHost.share), and nothing else. -->
+<paths>
+    <cache-path name="shared" path="shared/" />
+</paths>

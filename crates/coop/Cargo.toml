@@ -1,0 +1,10 @@
+[package]
+name = "sb4-coop"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Online co-op networking for SB4 Recomp"
+
+[dependencies]
+rusty_enet = "0.4"
+sb4-settings = { path = "../settings" }

@@ -1,99 +1,105 @@
 # Cosmic Co-op
 
-Cosmic Co-op is an unofficial PC version of Super Mario Galaxy 2 with online co-op. You and your friends play through the same galaxies together, each as your own character, over the internet. It runs from your own copy of the game: nothing from the game is included here.
+Play Super Mario Galaxy 2 online with your friends. Cosmic Co-op is an unofficial version of the
+game for Windows, Linux, Mac and Android, made from your own copy of the disc.
 
 It is in beta. Expect bugs, and please report them.
 
-![Title screen](docs/screenshots/title.jpg)
+![Five players fight King Kaliente in Boss Blitz, each with a different power-up](docs/pictures/boss-blitz.jpg)
 
-![Three players together](docs/screenshots/coop_characters.jpg)
+| Shiverburn | Bowser's Galaxy Generator | Chompworks |
+| --- | --- | --- |
+| ![Five players on a rock in the lava](docs/pictures/shiverburn.jpg) | ![Five players in Bowser's fortress](docs/pictures/bowsers-galaxy-generator.jpg) | ![Five players in the Chomp factory](docs/pictures/chompworks.jpg) |
+
+## New in 0.9.8
+
+The game now runs on [FaceShip](https://github.com/tangerineturtle1/Faceship), a native
+recompilation of Super Mario Galaxy 2. That is what brings Linux, Mac and Android, along with
+FaceShip's graphics options, VR and mod support. The online play and the characters moved over
+from 0.9.7.
+
+Players on 0.9.7 and 0.9.8 can't join each other. Everyone in a room needs the same version.
 
 ## What you get
 
-- Online co-op with room codes. One player hosts and gets a six-letter code, and the others type it in to join. Nobody has to forward ports or type an IP address.
-- Public sessions. A host can list their game, and anyone can join it from the Join page.
-- Eleven characters: Mario, Luigi, Princess Luigi, Wario, Waluigi, Toad, Peach, Daisy, Rosalina, Yoshi and the Chimp. Each one has its own look for every power-up, and their own voice.
-- Hide and Seek (early version). Tick Party > Hide and Seek on the Host page: one player seeks, the others hide, and a caught hider seeks too. The host picks the map in the Tab list (15 galaxies, unlocked or not, or Random) and who seeks next (a player they choose, or by a rule: Random, First caught or Last hider), then starts each round there. In a round nobody talks, galaxy intros skip, every Launch Star and Sling Star is already out, bosses stay asleep, the clock is the comet timer's (with its ticking), and the round ends with the game's race win or lose music.
-- A shared world. Switches, Power Stars, coins, Comet Medals, enemies and bosses are the same for everyone in the stage. With the host's Stars setting on Race, only the player who grabs a star gets it, and a scoreboard on the right of the screen shows each player's stars.
-- Everyone goes where they like, and the World Map shows which galaxy each friend is in.
-- Bubbles instead of game overs. A player who loses their last bit of health floats in a bubble until a teammate pops it.
-- Optional rules: bounce on each other's heads, or knock each other around (Bumping: Push).
-- Quality-of-life options, most of them on by default: skip cutscenes you've seen, Green Stars that don't end the stage, comet medals kept as soon as you grab them, a bigger Star Bit bank, and more. In co-op the host picks the gameplay ones for everybody.
-- Runs at 60 frames per second on Vulkan or Direct3D 12, in a window, borderless or full screen.
-- Mods: each mod in its own folder, turned on and off in Settings > Mods. Add your own characters, voices, icons and HD textures. See [MODDING.md](MODDING.md).
+- Online co-op for up to 16 players. The host gets a room code and the others type it in, or you
+  list your game so anyone can join. Nobody has to forward ports.
+- Eleven characters: Mario, Luigi, Princess Luigi, Yoshi, Toad, Peach, Daisy, Rosalina, Wario,
+  Waluigi and the Chimp. Each one has a look for every power-up.
+- Yoshi plays on his own, with his own moves. Tap B for his tongue, or hold it to switch between
+  his tongue and Star Bits.
+- Stars, coins, switches, enemies and bosses are shared by everyone in the stage. In Race, only
+  the player who grabs a star gets it.
+- Hide and Seek, in 15 galaxies.
+- If you lose your last bit of health, you float in a bubble until a teammate pops it.
+- PC and Android players can share a room.
 
-![Power-up looks](docs/screenshots/powerups.jpg)
+## Install
 
-## System requirements
+You need your own copy of the game: the North American, European, Japanese or Taiwanese version.
+Korean discs don't work yet. An RVZ image or an extracted folder works as it is. ISO and WBFS
+images are encrypted, so convert them to RVZ in Dolphin first.
 
-| | Minimum | Recommended |
-|---|---|---|
-| System | Windows 10 64-bit | Windows 11 64-bit |
-| Processor | 4-core x86-64 CPU (around 2017 or newer) | 6 cores or more (tested: Intel Core i7-13650HX) |
-| Graphics | Vulkan 1.3 or Direct3D 12 (GeForce GTX 1050 or Radeon RX 560 class) | GeForce RTX 3050, Radeon RX 6600 or better (tested: GeForce RTX 4060 Laptop) |
-| Memory | 8 GB | 16 GB |
-| Storage | 2 GB free | 2 GB free on an SSD |
-| Network | Any broadband connection for online play | |
+Get the file for your system from the [Releases page](https://github.com/ZaLUIGI/Cosmic-Co-op/releases/latest):
 
-The recommended column is what the game has been played on: a gaming laptop with the hardware listed, plus a desktop with an AMD processor and graphics card. The minimum column is an estimate and hasn't been tested on that hardware yet. If you run it on something weaker, tell us how it went.
+| System | File | State |
+| --- | --- | --- |
+| Windows 10 or 11 | `Cosmic-Co-op-Setup-v0.9.8-windows-x64.exe` | Most tested |
+| Linux, x86-64 | `Cosmic-Co-op-Setup-v0.9.8-linux-x86_64` | Experimental |
+| Mac, Apple Silicon | `Cosmic-Co-op-Setup-v0.9.8-macos-arm64.zip` | Experimental, slow on some Macs |
+| Android 13 or newer | `Cosmic-Co-op-v0.9.8-android.apk` | Experimental. You need a computer to make the game file, again for each new version |
 
-ARM processors (Windows on ARM, Apple Silicon) aren't supported yet. Linux and macOS builds are planned.
+1. Run the setup and give it your copy of the game.
+2. It builds the game on your computer. Allow 5 to 10 minutes on a fast PC, longer on others or
+   if it has to download build tools first.
+3. Start Cosmic Co-op, then choose Host or Join.
 
-## Installing
+The setup isn't signed. If Windows warns you, choose More info, then Run anyway. On a Mac, open
+System Settings, then Privacy & Security, and press Open Anyway.
 
-1. Download the latest release and unzip it anywhere outside Program Files.
-2. Run `Galaxy2Coop.exe`.
-3. The first time, it asks for your copy of Super Mario Galaxy 2. It has to be the USA version (game ID SB4E01). Give it one of these:
-   - an RVZ disc image. In Dolphin, right-click the game, pick Convert File and choose RVZ. An .iso or .wbfs has to be converted to RVZ first.
-   - an extracted folder. In Dolphin, right-click the game, open Properties, then Filesystem, right-click the disc and pick Extract Entire Disc.
+**Android:** install the game on a computer first, start the setup again and press Make the phone file.
+Install the app on your phone, copy the file over and import it in the app. That file holds your
+copy of the game, so don't share it.
 
-   You can also drag the file or folder onto the window. The game is copied next to the app once (about 1.3 GB) and starts.
+## Coming from 0.9.7
 
-## Playing together
-
-To host, open Host Co-op, pick a save and press Host. Your room code shows on the page, and in game while you hold Tab. Send it to your friends.
-
-To join, open Join Co-op, paste the code and press Join. You land in your friend's game, in the same stage.
-
-Everyone needs the same version of Cosmic Co-op. If a friend has an older one, the game says "Version mismatch".
-
-With the Discord app open, your Discord profile shows what you play (the galaxy, solo or co-op, how many players). Friends can press Join on your profile, or you can invite them from a chat, and they land in your room. Turn it off with "Show on Discord" in the Advanced section.
-
-Settings for the session (players, port, LAN play by IP address, your own room server) are in the Advanced section of the co-op pages. Most people never need it.
-
-![Host and Join](docs/screenshots/host_page.jpg)
-
-## Running your own room server
-
-Room codes go through a small room server. The default one is always on, so you don't need your own. If your group wants one, turn on "Run a room server on this PC" under Advanced, or put `coop_relay` on a Linux server. The Room Server folder in the release has a step-by-step guide.
+The game's updater brings you the new setup. It finds your game files and copies your saves into
+the new version. Your old folder and saves stay as they are.
 
 ## Known issues
 
-- Nobody has played the whole game in co-op from start to finish yet, so some stages may crash. When the game crashes it saves a report in the `crash_reports` folder next to the exe. Please send it with a note on what you were doing.
-- Some boss fights are only partly synced in their last phase.
-- A player who joins in the middle of a stage looks like Mario for a few seconds while their character loads.
+- The Linux version hasn't been tried on a real Linux PC by us yet. Tell us how it goes.
+- On one M1 Mac the game ran at about 20 FPS. We are looking into it.
+- Nobody has played the whole game in co-op from start to finish yet.
 
-## Building from source
+## Thank you
 
-You need Visual Studio 2022 (or its Build Tools) with the C++ workload, CMake 3.24 or newer, and Git.
-
-```bash
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Release
-```
-
-The game is built into `bin/`. CMake downloads SDL3, Dear ImGui, ENet, zstd and xbyak on the first configure. Technical notes on how the port works are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+Thank you to [tangerineturtle1](https://github.com/tangerineturtle1/Faceship) and everyone who
+worked on **FaceShip**. The engine, the renderer, the launcher and the settings menu are their
+work. We add the online play and the characters. If you like this, give FaceShip a star.
 
 ## Credits
 
 Made by the NG3A Team.
 
-The Princess Luigi model is based on ["Princesse Luigi"](https://skfb.ly/6XCoO) by KidpaddleetcieGlin, under [CC BY 4.0](http://creativecommons.org/licenses/by/4.0/). It was rigged to Mario's skeleton and converted for the game.
+- **FaceShip** 1.1.5, by tangerineturtle1 and its contributors, with our changes, under the same
+  GPL-3.0 licence.
+- **The Super Mario Galaxy decompilation projects**,
+  [Garigari](https://github.com/SMGCommunity/Garigari) (Galaxy 2) and
+  [Petari](https://github.com/SMGCommunity/Petari) (Galaxy), by the SMGCommunity contributors:
+  what is known of the game's functions and classes comes from their work.
+- **Princess Luigi's model** is based on ["Princesse Luigi"](https://skfb.ly/6XCoO) by
+  KidpaddleetcieGlin, under [CC BY 4.0](http://creativecommons.org/licenses/by/4.0/). It was
+  rigged to Mario's skeleton and converted for the game.
+- **The power-up switcher** follows brkirch's SMG2 Transformations Gecko code
+  ([posted by galaxymaster2007](https://github.com/galaxymaster2007/smg2-transformations)).
+- **ProggyClean**, by Tristan Grimmer: the small font on the title screen (MIT licence).
 
-The power-up switcher (solo play only, off by default in Settings > Gameplay) works the way brkirch's SMG2 Transformations Gecko code does ([posted by galaxymaster2007](https://github.com/galaxymaster2007/smg2-transformations)): only power-ups the stage has loaded, no power-up music, no timer. It is our own code written after it; that repository states no licence and none of its code or files are used.
-
-Built with [SDL3](https://github.com/libsdl-org/SDL), [Dear ImGui](https://github.com/ocornut/imgui), [ENet](https://github.com/lsalzman/enet), [zstd](https://github.com/facebook/zstd) and [xbyak](https://github.com/herumi/xbyak).
+How to build it yourself, and what each system needs, is in [docs](docs). Those pages are mostly
+FaceShip's own.
 
 ## Legal
 
-Cosmic Co-op is a fan project. It is not made, endorsed or supported by Nintendo. Super Mario Galaxy 2 and its characters are trademarks of Nintendo. This repository holds no game code, data or assets from the game, and you need your own legally obtained copy to play.
+Cosmic Co-op is a fan project. It is not made, endorsed or supported by Nintendo. Super Mario
+Galaxy 2 and its characters are trademarks of Nintendo. The game itself is not included: you need
+your own legally obtained copy.

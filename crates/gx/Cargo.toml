@@ -1,0 +1,10 @@
+[package]
+name = "sb4-gx"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "The Wii graphics command stream: register state, vertex and texture decoding, per-frame draw lists"
+
+[dependencies]
+sb4-runtime = { path = "../runtime" }
+sb4-hd = { path = "../hd" }

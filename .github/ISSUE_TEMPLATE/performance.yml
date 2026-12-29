@@ -1,0 +1,38 @@
+name: Performance report
+description: The game runs slower than your screen, stutters or loads slowly.
+body:
+  - type: input
+    id: where
+    attributes:
+      label: Where
+      description: The galaxy and mission, or the screen, where it is slow.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: 1.0.0 (commit f1f2754)
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: System, hardware and driver
+      placeholder: Windows 11, Ryzen 7 7800X3D, RTX 4070 (driver 620.85)
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings
+      description: Resolution and internal resolution, MSAA, frame rate cap and VSync, path tracing, upscaler and frame generation, HD textures.
+    validations:
+      required: true
+  - type: textarea
+    id: numbers
+    attributes:
+      label: What the performance overlay shows
+      description: F3 steps through the overlay; a screenshot of the "dev" one in the slow spot says where the time goes (CPU, GPU, waiting).
+    validations:
+      required: true

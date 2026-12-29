@@ -1,0 +1,14 @@
+<wiidisc version="1" root="/check">
+  <!-- Our own test mod for check-mods.sh: it adds one text file the game never reads. -->
+  <id game="SB4" />
+  <options>
+    <section name="FaceShip check">
+      <option name="Check file" id="faceship-check">
+        <choice name="On"><patch id="faceship-check" /></choice>
+      </option>
+    </section>
+  </options>
+  <patch id="faceship-check">
+    <file external="faceship-check.txt" disc="/faceship-check.txt" create="true" />
+  </patch>
+</wiidisc>

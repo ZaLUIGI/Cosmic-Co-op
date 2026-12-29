@@ -1,0 +1,71 @@
+name: Bug report
+description: The build or the setup program fails, or the game stops, crashes, draws wrongly or sounds wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search open and closed issues for the error text first, and comment there if it is already reported.
+        Only a disc from your own console is supported (North America `SB4E01`, Europe `SB4P01`, Japan `SB4J01`, Asia `SB4W01`): say which in the report. Issues about getting the game are closed.
+  - type: input
+    id: summary
+    attributes:
+      label: What happens
+      description: One sentence, with the exact error text if there is one.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release (as `1.0.0`) or the commit you built (`git rev-parse --short HEAD`). A crash report's "Version" line has both.
+      placeholder: 1.0.0 (commit f1f2754)
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: System
+      options:
+        - Windows 10 or 11
+        - Linux
+        - Steam Deck (SteamOS)
+        - macOS
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware and driver
+      description: CPU, GPU and the graphics driver's version; on Linux, also the distribution and the desktop (Wayland or X11).
+      placeholder: Ryzen 5 5600, RX 6600, Mesa 26.3.2 RADV, Arch Linux, KDE Plasma 6 Wayland
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      options:
+        - Setup program or building
+        - Launcher
+        - Boot or title screen
+        - Menus or file select
+        - In a galaxy or on the world map
+        - Cutscene
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What you did, the settings you changed from the defaults, and whether it happens every time.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Crash report and log
+      description: |
+        After a crash, attach the newest file of the `crashes` folder beside the settings file (`%APPDATA%\sb4-recomp` on Windows, `~/.config/sb4-recomp` on Linux, `~/Library/Application Support/sb4-recomp` on macOS), and `game.log` from the same folder. A setup or build failure needs `setup-log.txt` or the full build output. Screenshots help with drawing faults.
+    validations:
+      required: false

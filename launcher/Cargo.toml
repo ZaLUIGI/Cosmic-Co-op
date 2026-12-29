@@ -1,0 +1,110 @@
+[package]
+name = "sb4-launcher"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "FaceShip launcher for SB4 Recomp: settings, input remapping, game files and music"
+
+[lib]
+name = "sb4_launcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sb4-launcher"
+path = "src/main.rs"
+
+[features]
+# Windows, for development: the launcher in the window it has on Android (`src/sdl_window.rs`), to
+# run and test here what runs there. Needs SDL3.dll beside the program (a build of the game has it).
+sdl-window = ["dep:pollster", "dep:sb4-sdl", "sb4-sdl/windows"]
+
+[dependencies]
+sb4-look = { path = "../crates/look" }
+sb4-settings = { path = "../crates/settings" }
+sb4-saves = { path = "../crates/saves" }
+sb4-formats = { path = "../crates/formats" }
+sb4-hd = { path = "../crates/hd" }
+# The HD pack builder's crates put right where they are damaged on the drive (`src/hdpack.rs`).
+sb4-kits = { path = "../crates/kits" }
+# Extracting the game from the player's disc image (Extract Disc on the Game Files screen).
+sb4-disc = { path = "../crates/disc" }
+# Which device is in use, told the way the game tells it (`sb4_input::device`).
+sb4-input = { path = "../crates/input" }
+egui = { version = "0.29", default-features = false, features = ["default_fonts"] }
+png = "0.17"
+serde = { version = "1", features = ["derive"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+toml = "1"
+# GameBanana, where the game's mods are shared (`src/gamebanana.rs`): its API's answers, the
+# requests, and the check of a download.
+serde_json = "1"
+sha2 = "0.10"
+ureq = "3"
+md-5 = "0.10"
+# GameBanana's pictures of the mods (`src/mods_page.rs`): JPEG, and PNG and WebP to be safe.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+# Unpacking a downloaded mod (`src/mod_install.rs`).
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# Drawn through wgpu restricted to Vulkan, or to Metal on macOS, where eframe has no Vulkan (see `app::run`).
+eframe = { version = "0.29", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+rfd = "0.15"
+pollster = { version = "0.4", optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# The same renderer without eframe, whose window library reads neither gamepads nor the keyboard
+# on the screen there: the window is SDL's (`src/sdl_window.rs`).
+egui-wgpu = { version = "0.29", default-features = false }
+pollster = "0.4"
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+# Linux: the screens, and the sound devices as the game names them, through the system's SDL 3.
+sb4-sdl = { path = "../crates/sdl" }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# The gamepads (`src/capture.rs`). On Linux they are read through SDL 3 (`src/pads.rs`), which needs no
+# libudev development files and no pkg-config to build.
+gilrs = "0.11"
+# The launcher's own sound (on Linux it goes through SDL, as the game's does).
+cpal = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+# The window's handle, to ask Windows for rounded corners and an orange edge.
+raw-window-handle = "0.6"
+sb4-sdl = { path = "../crates/sdl", optional = true }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(unix)'.dependencies]
+# Which programs run, the update's process groups and their priority.
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Bringing the running game to the front, the room on the desktop, and the system's quit.
+objc2 = "0.5"
+objc2-app-kit = { version = "0.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication", "NSScreen", "libc"] }
+objc2-foundation = { version = "0.2", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# The container writers, to build test archives.
+sb4-formats = { path = "../crates/formats", features = ["test-support"] }
+# The test game builder.
+sb4-look = { path = "../crates/look", features = ["test-support"] }

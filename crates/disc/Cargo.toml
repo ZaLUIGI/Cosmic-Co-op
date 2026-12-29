@@ -1,0 +1,14 @@
+[package]
+name = "sb4-disc"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+# WIA and RVZ images: Zstandard in pure Rust; LZMA, LZMA2 and bzip2 through liblzma and
+# libbzip2, built from the sources their crates carry.
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+liblzma = { version = "0.4", default-features = false, features = ["static"] }
+# (`static`: its own C source is always built in, never the system's libbz2 through pkg-config, so a build needs no
+# development package and the programs need no libbz2 to run.)
+bzip2 = { version = "0.4", features = ["static"] }

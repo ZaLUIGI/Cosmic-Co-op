@@ -1,0 +1,7 @@
+<resources>
+    <!-- A black window behind what SDL draws, so that no start flashes white; the system's own
+         boxes (LauncherHost) are dark too. -->
+    <style name="Theme.FaceShip" parent="android:Theme.Material.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+</resources>

@@ -1,0 +1,16 @@
+[package]
+name = "sb4-audio"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "The game's audio program run at a high level (voice decoding, resampling and mixing), and sound output to the host through WASAPI on Windows, CoreAudio on macOS and SDL 3 on Linux"
+
+[dependencies]
+sb4-runtime = { path = "../runtime" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cpal = { version = "0.15", default-features = false }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+# Linux: sound output through the system's SDL 3.
+sb4-sdl = { path = "../sdl" }

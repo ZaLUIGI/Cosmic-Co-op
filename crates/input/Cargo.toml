@@ -1,0 +1,47 @@
+[package]
+name = "sb4-input"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Host keyboard, mouse and gamepad, mapped through the player's bindings to a Wii Remote with a Nunchuk"
+
+[dependencies]
+sb4-settings = { path = "../settings" }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+# Linux: every gamepad is read through the system's SDL 3.
+sb4-sdl = { path = "../sdl" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    # A Wii Remote is found in the system's list of input devices, and read and sent to through a
+    # handle of the game's own (`wiimote/own.rs`).
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_UI_Input",
+    "Win32_UI_Input_XboxController",
+    # Steam's desktop controls held back while the game is in front (`injected.rs`): Steam found
+    # running in the registry, its layout changed through its links.
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+] }
+# Gamepads XInput does not serve (see `other.rs`), read as the launcher reads its gamepads.
+gilrs = "0.11"
+
+[target.'cfg(windows)'.dev-dependencies]
+# A pipe nobody reads stands in for a Wii Remote that takes no report (`wiimote/own.rs`).
+windows-sys = { version = "0.61", features = ["Win32_System_Pipes"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Loads SDL 3's library (`sdl.rs`).
+libloading = "0.8"
+# Every gamepad SDL cannot read, as the launcher reads its gamepads (`other.rs`).
+gilrs = "0.11"
+# A Wii Remote is found, connected and talked to with macOS's own Bluetooth calls
+# (`wiimote/darwin.rs`), which are Objective-C's.
+objc2 = "0.5"

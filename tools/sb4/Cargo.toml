@@ -1,0 +1,64 @@
+[package]
+name = "sb4"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+sb4-disc = { path = "../../crates/disc" }
+sb4-dol = { path = "../../crates/dol" }
+sb4-ppc = { path = "../../crates/ppc" }
+sb4-recomp = { path = "../../crates/recomp" }
+# The versions of the game there are.
+sb4-settings = { path = "../../crates/settings" }
+# What was chosen to build, and the upscaler kits to fetch.
+sb4-hd = { path = "../../crates/hd" }
+sb4-kits = { path = "../../crates/kits" }
+# The saves an older Cosmic Co-op has.
+sb4-saves = { path = "../../crates/saves" }
+# What the game's generated code was made from (`recompile_stamp`), on every system; on Windows
+# also SDL's release, checked before it is unpacked.
+sha2 = "0.10"
+# Android's NDK, checked against the sum Google lists for it (`src/ndk.rs`).
+sha1 = "0.10"
+# The xz around the toolchain's and the packages' archives (`src/archive.rs`): the crate the disc readers use, with its C built from its own source.
+liblzma = { version = "0.4", default-features = false, features = ["static"] }
+# The release's source, inside the setup program (`src/setup.rs`), as the zip `git archive` makes.
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
+# The setup program's window (`src/gui.rs`), drawn with Vulkan (Metal on macOS), and the star
+# it shows (`setup-icon.png`).
+eframe = { version = "0.29.1", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"], optional = true }
+# The setup program's star, and `sb4 watch`'s look at the game's pictures.
+png = "0.17"
+
+[features]
+# The setup program's window: the release's setup programs are built with it. Without it, `sb4`
+# is the checkout's command-line tool, and a setup program asks its questions in a terminal.
+gui = ["dep:eframe", "dep:rfd", "dep:winit"]
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# The system's own file pickers, in the setup program's window.
+rfd = { version = "0.15.4", default-features = false, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# `sb4 watch` writes to the game's control pipe without waiting for a reader.
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Whether the system has the Vulkan loader and SDL 3 (`src/libs.rs`): asked of the system's own loader, as the programs ask.
+libloading = "0.8"
+# The desktop's file picker, through its portal (as the launcher has it); zenity or kdialog
+# where there is none.
+rfd = { version = "0.15.4", default-features = false, features = ["xdg-portal", "async-std"], optional = true }
+# Wayland's library loaded as the window opens, not linked: the setup program starts on a desktop
+# without it (X11), and builds without its development files.
+winit = { version = "0.30.13", default-features = false, features = ["wayland-dlopen"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# SDL's Windows release for the game's gamepads: unpacked (`src/sdl.rs`). macOS copies Homebrew's
+# library and Linux uses the system's, so they need none of this.
+miniz_oxide = "0.8"
+# The free space on the drive and the free memory, before a long build starts.
+# The setup program's window: no console windows for the programs it starts, and its work stopped
+# with it (a job object).
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }

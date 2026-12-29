@@ -1,0 +1,193 @@
+# Textures whose copy is made another way than the build's own rule makes it: hand decisions.
+# One per line: key, how its copy is made, what was wrong with the rule's copy (kind, where,
+# how much), the file and texture it was seen in, and a note. See `reviewed.rs`.
+#
+#   gentle  by the networks, held close to the smooth enlargement: a soft thing stays soft
+#   smooth  the smooth enlargement alone, nothing a network draws
+#   leave   no copy: the game reads the texels as numbers, and a changed texel changes the effect;
+#           or the copy would also stand in for another texture that only starts out the same
+#
+# The textures of one group (the frames of an animation, the sheets of a font) are all made the
+# gentlest way any of them is listed for.
+#
+# History. Until recipe 6 this list named the textures whose copies a review of 2026-12-13 found
+# wrong (269 of 3,270), and all it could say was to leave a texture out (214) or to have the
+# other colour network draw it (52). Recipe 7 makes copies another way (see `clean.rs`): the
+# dither the networks redrew as hatching is taken out first, finer detail is kept only where
+# every network draws it, and bright fringes are clamped; nearly all of those textures now get a
+# good copy by the rule, and no texture is left out for a bad one. The entries below are from
+# the review of recipe 7's copies (2026-12-13): every copy laid out beside its original, looked
+# through by fourteen viewers (142 flagged), each flag checked by a second viewer (126 confirmed);
+# the flagged textures were made again gentle and looked through once more, and the ones still
+# found wrong are made smooth.
+# A last pass over the finished pack (57 flagged, 56 confirmed) moved 32 gentle ones to smooth
+# and listed 22 more as gentle; those 22 gentle copies have not been looked at again.
+# A review of recorded frames of every level, with the pack and without (2026-12-14), had found 42
+# reflection maps and soft lights drawn hard by recipe 6. Made again by recipe 7's networks, all
+# but six are as soft as the game's own; the six are listed as smooth.
+01517f22c88da15c gentle soft-to-hard both major | th_12Btn_on_b.tpl th_12Btn_on_b.tpl | The soft dark glow ring around the white disc became a hard black outline and the soft alpha edge became crisp.
+02a2cd8928b88d36 gentle invented alpha minor | TakoHeiInk.arc noise | From the last pass: The copy adds small bright lines and flecks in the alpha that the original does not have.
+03d13e27963fe547 gentle seam alpha minor | my_DialogWindow_b.tpl my_DialogWindow_b.tpl | From the last pass: A thin light line runs along the bottom edge of the copy's alpha that the original lacks.
+0517a955194c48d4 gentle invented colour minor | TwisterSanSlim.arc NewSandD | Fine sand grain became larger dark flecks and streaks not present in the original.
+051cb1bf0fe24ec1 smooth invented alpha minor | WaterWave.arc Water.bti | Fine noise in the alpha became blobby cells with hard borders. The gentle copy was found wrong in the last pass: The copy's alpha shows round hard-edged blobs and cells that are not in the original.
+06555376db378a90 gentle seam both minor | CloudAcrossValleyPlanet.arc RockPattern18_2 | A dark line runs along the left and top border of the copy and its alpha.
+0794d736d2ea4a94 gentle alpha-edge alpha minor | BigTreePlanet.arc TreeLeafA | From the last pass: The copy's alpha has stray thin vertical slivers and ragged bits at the left leaf edge.
+09acba8a18b76cc2 smooth seam colour minor | PoltaBattlePlanetPartsA.arc kz_WallRock_uri003_mm | The bottom rows of the copy show a jagged speckled line that differs from the rest. The gentle copy was found wrong in the last pass: The bottom rows of the copy show a dotted, different strip that the original does not have.
+0a96a35af80cbacd smooth seam both minor | PeachCastleNightPlanet.arc RockPattern10Small | A dark dashed line runs along the left border of the copy and a black border appears in its alpha. The gentle copy was found wrong in the last pass: The copy has a dashed grey line along its left and right borders and a dark border in its alpha.
+0aad4e72851b3a26 smooth invented colour minor | BattleGrapyonPlanet.arc RockPattern01 | Fine scratch-like streaks appear on the right side that are not in the original. The gentle copy was found wrong in the last pass: The copy adds scratch-like streaks and hatching on the rock surface that are not in the original.
+0b7e1f0caaeea34e gentle seam both minor | KickStone.arc Rock00 | A light/dark line runs along the border of the copy and a hard black border shows in its alpha.
+0cc021a6626a7fa4 gentle soft-to-hard alpha major | WorldMap07Model.arc WorldMap07ModelLineCloud | The soft cloud became hard-edged and ragged with spiky bits along its outline.
+0d307142ebf366d2 gentle alpha-edge alpha minor | Effect.arc mr_wave00_ia | The smooth wave edge became jagged with spiky bits and small detached specks.
+0fb874b56f5cf2d3 smooth invented both major | ReverseGravity2DDossunPlanet.arc Crack001 | Fuzzy cracks became hard-edged cells, blotches and hatching not present in the original. The gentle copy was found wrong too: Copy shows hard-bordered cells and grid-like blotches inside the cracks that the original does not have.
+139ca183a0f535a0 smooth soft-to-hard both major | Shellfish.arc Nois2 | The soft cloudy noise became hard-edged cells and blotches. The gentle copy was found wrong too: Soft cloudy noise became hard-bordered faceted cells.
+15a32e52ac5b3b1e smooth soft-to-hard alpha major | it_BgSetUp_a.tpl it_BgSetUp_a.tpl | The soft glowing gradient strip became a hard-edged band with a visible edge at the top. The gentle copy was found wrong in the last pass: The soft alpha gradient bands of the original became hard-edged bright bands in the copy.
+16ddac009dda6611 smooth soft-to-hard both minor | Effect.arc test_magic34 | Soft sparkle specks became hard-edged blobs with grey splotches. The gentle copy was found wrong too: Soft speckled sparkle became hard-edged leaf-like blobs.
+1b054330dacaaf42 smooth halo colour minor | Effect.arc mr_lava00_i | A dark outline appears along the top edge of the shape that the original does not have. The gentle copy was found wrong too: Dark rim outline appears along the top edge of the glow that the original does not have.
+1c13f0e5c43c01c5 smooth soft-to-hard both major | Effect.arc mr_steam03_ia | Soft steam puff became crisp, blobby, speckled cells. The gentle copy was found wrong too: Soft steam became hard-edged worm-like squiggles and blobs.
+1d43e9ada40aa625 smooth invented colour minor | MemoryRoadTowerField.arc MemoryWallPaper00 | Fine horizontal lines became wavy worm-like painterly squiggles. The gentle copy was found wrong in the last pass: The copy shows worm-like wavy streaks and blotches across the wallpaper that are only faint horizontal lines in the original.
+1dd26ff71213f689 smooth invented colour minor | ClipCutLiftA.arc GhostWall03 | Scribbled scratch-like marks appear at the bottom of the stone that are not in the original. The gentle copy was found wrong in the last pass: A garbled scribble-like streak appears along the bottom of the lower stone in the copy that the original does not have.
+1f1b4517acb2bd10 smooth soft-to-hard highlight minor | MiniDimensionBigCastleGalaxy.arc GroundStarHiLight2 | From the level review: three soft spots of light in a reflection map of 16 texels drawn as white discs.
+21b6f073efda0154 gentle invented colour minor | GalaxyInfoTexture.arc MarioOnMarioGalaxy.bti | Green patches gained a hatched weave pattern that the original does not have.
+24c753c80270a0db smooth seam both minor | my_ComBtn_c2.tpl my_ComBtn_c2.tpl | The copy has a dark line along the top edge and a shorter alpha at the top that the original lacks. The gentle copy was found wrong in the last pass: The top rows of the copy differ from the rest: a dark line along the top edge and the alpha starts lower than in the original.
+259b8172d015aa02 gentle other alpha minor | MyNamePlateBeak.tpl MyNamePlateBeak.tpl | The copy's alpha has a grey stub at the top right of the beak that the original does not have.
+25ba4a957044aa17 smooth soft-to-hard alpha major | WorldMap05Model.arc WldMap05GalaxyMaskSmall | The soft cloudy mask became hard-edged worm-like wavy streaks in the lower half of the alpha. The gentle copy was found wrong in the last pass: The soft cloudy mask became hard-edged with worm-like wavy streaks in the alpha.
+270bc28f4f9e1298 gentle halo both minor | Font.arc StaffFont18.brfnt#1 | From the last pass: The soft glow around the letters became a distinct grey ring outline around each letter.
+275490fd8429c865 gentle halo colour minor | LuigiNPCMiddle.arc LuigiEyeBall | A dark fringe appears along the left edge of the eye that the original does not have.
+27ba9420c7f1d650 smooth seam colour minor | MemoryRoadTowerField.arc MemoryWall01 | Gentle with its group, and found wrong in the last pass: A dark vertical line runs along the left border of the copy that the original does not have.
+27f614a1873a52d9 smooth soft-to-hard colour minor | FreezeVolcanoMagma.arc Kw3_RockTile01 | The soft rock surface became blobby, posterised painterly patches with invented ridges. The gentle copy was found wrong in the last pass: The noisy rock became painted-looking hard-bordered blotches with higher contrast than the original.
+2979acfa4c3c762e gentle soft-to-hard both minor | th_mnsIcon_a.tpl th_mnsIcon_a.tpl | The soft glowing white bar became a flat greyish hard-edged band with a lower brightness.
+2a88ae58d01db018 smooth soft-to-hard alpha minor | FountainBig.arc Fall | The soft spray edge became spiky, hard and ragged. The gentle copy was found wrong in the last pass: The soft misty spray became spiky, speckled hard-edged wisps.
+2b12bae3e2a847a8 gentle alpha-edge alpha minor | HandPointerStarP.tpl HandPointerStarP.tpl | Small spiky tips appear at the bottom points of the star alpha that the original lacks.
+2b65a6694faf1386 gentle invented colour minor | DinoPackunBattlePlanet.arc GrassesBrown001HighColorLoop02 | Dark worm-like squiggles and specks appear on the surface that the original does not have.
+2cda8191f93b7e9d smooth soft-to-hard highlight minor | MiniTamakoroPlanetGalaxy.arc HightLight00 | From the level review: the small soft spot of light in a reflection map given a hard rim.
+2d86d3331b799344 smooth soft-to-hard both major | MemoryRoadSky.arc ForestTop | The soft cloudy foliage became hard spiky streaks and crosshatch shapes with blocky checker patches. The gentle copy was found wrong in the last pass: The soft foliage fringe in the alpha became hard spiky shards with sharp dark gaps.
+2d8901de65d1764d smooth alpha-edge both minor | Effect.arc mr_iron01_ia | The cut-out edge became ragged with dark jagged fringe along the lower edge. The gentle copy was found wrong in the last pass: The cut-out edge of the metal chunk is ragged with dark jagged fringe along the lower right.
+3468cd73caa5aa1f smooth soft-to-hard colour minor | BellyDragonLv1Planet.arc PlantColor01 | The smooth gradient became stepped with a hard-edged yellow band at the bottom. The gentle copy was found wrong too: Hard yellow band along the bottom edge where the original has a smooth gradient.
+3493b63e3f0ec037 smooth invented alpha minor | DemoKoopaArm.arc KoopaRingMask | Horizontal scan-line streaks appear across the ring in the copy's alpha that the original lacks. The gentle copy was found wrong too: Horizontal streak lines added across the ring mask alpha.
+34f5ee0c99423b3d smooth alpha-edge alpha minor | Effect.arc mr_feather01_i | The feather's alpha has dark streak-like holes and ragged hard edges where the original was soft. The gentle copy was found wrong too: Soft feather tuft got hard-edged holes and broken shapes.
+3659b84c9dcf65f4 gentle invented colour minor | MagmaSlicePlanet.arc StoneFloor00 | Smooth stone surface became blotchy cells with hard borders that the original does not have.
+382d4663526f1239 gentle soft-to-hard both major | Effect.arc mr_kirakira00_ia | Soft glow around the star was lost and the rays became hard thin spikes.
+38c5470d181283b0 smooth soft-to-hard both major | Effect.arc mr_stardust01_i | Soft speckled dust became hard-edged grey and white blotches with visible patchy cells. The gentle copy was found wrong too: Soft speckled dust became hard-edged blotches.
+3bc980a5e4a096d8 smooth seam colour minor | TimeAttackClock.arc TimeAttackClock | Bottom edge of the copy shows a coloured red and green fringe line not in the original. The gentle copy was found wrong in the last pass: The bottom edge of the copy shows a thin dark and reddish line under the white area that the original lacks.
+3d67d8cfe3828afe gentle soft-to-hard both minor | Effect.arc mr_steam01_i | Soft steam puffs became harder-edged faceted blobs.
+3e86626494b06dee gentle invented colour minor | MagmaBoatIcePlanet.arc IceRock01 | Fine speckle turned into hard-bordered cells and dark outlined blobs.
+3f019f8a7af0a1d1 gentle halo both minor | my_ComBtn_c1.tpl my_ComBtn_c1.tpl | A black outline ring appeared along the curved edge of the button that the original lacks.
+3f34c847b1cc35e5 gentle halo colour minor | GalaxyInfoTexture.arc TimerSwitchingPlatformGalaxy.bti | Bright light-green fringes appear along the edges of the green blocks and red bars.
+412ede4c16a3ab2b gentle halo both minor | BeeMario.arc MarioEyeBall | A pale blue fringe appears along the right edge of the eye.
+426152287fb5a54a gentle soft-to-hard colour minor | KoopaJrLow.arc KoopaJr_Low_Eye.0 | Soft glow became a hard-edged blob with an odd tail.
+452ece720a258d2b gentle halo colour minor | OldFortressTopCover.arc KoopaMark01 | A grey outline ring appears along the curved edge between teal and black.
+464ae208370b2b07 gentle invented colour minor | DemoAstroPlanet.arc asterdemoC | From the last pass: The soft yellow flower patch in the copy gained green worm-like squiggles and hard blotches not present in the original.
+47e5d6645db478e2 smooth soft-to-hard both minor | DemoKoopa.arc KoopaShellMask | Soft radial glow became hard streaky spikes around the shell shape. The gentle copy was found wrong too: Radial streak lines added around the shell mask alpha.
+4cc1501c7b107cd1 gentle invented colour minor | AquariumPlanetA.arc SCPPlant02 | Soft blotchy coral in the original became cells with hard borders in the copy.
+4e88d12a5a13679d smooth invented colour major | PeachCastlePlanet.arc Block00bMipBreak | Soft stone surface became painterly blotches with hard dark borders and ragged cracks. The gentle copy was found wrong in the last pass: Soft noisy stone became posterised hard-bordered blotches.
+4ecda5cfa1ff5d36 smooth invented colour minor | CrescentSeesawPlanet.arc RockPattern10 | Copy has worm-like dark squiggles and specks not present in the original's smooth stone. The gentle copy was found wrong in the last pass: Dark worm-like squiggles and specks are stronger than anything in the original.
+5076d8307e152728 gentle soft-to-hard alpha minor | Effect.arc mr_smoke01_ia | Soft smoke puff became a harder-edged blobby shape with a crisp alpha outline.
+52c57cd6012b6906 gentle soft-to-hard colour minor | MiniRedBlueExGalaxy.arc EnvMetal01_32 | Soft environment-map colours became jagged, spiky hard-edged blobs.
+53039bbef3bb5ba4 smooth halo both major | Effect.arc zl2_hahen_02 | Copy has dark jagged fringes and ragged outline along the lower right edge that the original lacks. The gentle copy was found wrong in the last pass: Lower edge became a ragged spiky dark fringe the original does not have.
+546638eaba192b46 smooth alpha-edge alpha minor | MySignBoardPaperLR.tpl MySignBoardPaperLR.tpl | Soft cut-out edge became a notched, ragged outline with bumps. (a second viewer did not see it; the gentle copy was found wrong: Straight left edge of the paper became ragged and wavy.)
+55112210fc4d896e gentle halo colour minor | BossStinkBugBomb.arc Env04 | From the last pass: A thin bright ring outlines the sphere edge that the original lacks.
+560bfb9636dd27e8 gentle seam colour minor | HighSpeedLiftRock.arc WallPattern_kodai01 | Ragged dark specks and jagged edge along the bottom border of the copy.
+57214dbcd69004fe gentle invented colour minor | CapsuleLavaPlanetA.arc RockPattern01 | From the last pass: Smooth blurry rock gained hard-bordered cells and flecks.
+5a59c72c7a704db4 gentle halo both minor | MyPichanLetterMark.tpl MyPichanLetterMark.tpl | Copy adds thin grey outline rings around the bird body and crest that the original does not have.
+5ad476edda627824 gentle halo alpha minor | DotPatternSky.arc DotBase | The copy's alpha has a thin dark grey rim along the curved edge that the original does not have.
+5b265f3d6af34d6d gentle soft-to-hard both major | MyFileNamePlateOutLine.tpl MyFileNamePlateOutLine.tpl | The soft glowing arc became a hard-edged ring with an extra grey band around it in the alpha.
+5c21adbac63d702b gentle seam alpha minor | OtaKingMagmaBloom.arc maguma5 | From the last pass: The copy's alpha shows dark lines along its left and right border that the rest of the panel does not have.
+5ea98c47a724d3ec gentle seam colour minor | BendSwanpStepA.arc WallPattern000 | The right-hand edge column of the copy differs in colour from the rest of the tile.
+61f8669b3b8ef551 smooth alpha-edge alpha minor | StarListBoard.arc Display01 | The cut-out edge of the bars in the copy's alpha is dotted and ragged. The gentle copy was found wrong in the last pass: The copy's alpha edges along the cut-out bars are dotted and jagged where the original is smooth.
+68037ed291ca2e18 gentle halo alpha minor | SkyIslandDecorateParts.arc WatageParts01 | The copy's alpha has an extra dark grey outer band around the soft shape and a faint ring in colour.
+68ac99e0b99bcdaf gentle halo alpha minor | MyBalloonStretch.tpl MyBalloonStretch.tpl | A thin grey fringe runs along the curved edge in the copy that the original lacks.
+694a6b85e2c4964c smooth soft-to-hard highlight minor | TreasureSpot.arc Env1 | From the level review: the soft spots of light in a reflection map drawn as hard discs.
+6b87d9e7ea433c97 gentle soft-to-hard both minor | Effect.arc mr_Fireanim00 | The soft puff of smoke gained hard ring-like outlines and a dark hole near the head.
+6e511403fd4350d3 smooth invented alpha minor | IceMagmaSkatePlanetIce.arc IceTex00 | The soft cloudy alpha became patchy cells with hard borders. The gentle copy was found wrong too: Soft cloudy alpha became hard-edged posterised cells.
+7166c2a6392ce216 smooth soft-to-hard both major | Effect.arc mr_steam04_ia | Soft cloudy steam became hard-edged, blobby and speckled patches in both colour and alpha. The gentle copy was found wrong too: Soft steam became hard-edged blobs.
+71b537c2025c3d20 gentle invented colour minor | PowerUpBee.arc PowerUpBeeCap | Brown stripe edges gained spiky hairlike streaks and hatching not present in the original.
+72298895385d665b smooth alpha-edge alpha minor | Petari.arc Footprint.bti | Footprint alpha has a hard square-cut jagged left edge that the soft original lacks. The gentle copy was found wrong in the last pass: The copy's alpha has a hard straight cut along its left edge that the original's soft shape does not have.
+72373a1b176584fd smooth invented colour major | SliderSnowFrontWall.arc SnowWallPattern000 | Speckled snow wall turned into hard-bordered blotches and curly brown outlines that are not in the original. The gentle copy was found wrong too: Worm-like squiggles and hard blotches invented over the speckled wall.
+72d32d451752a572 smooth soft-to-hard both major | Effect.arc dka_kirakira00 | Soft glowing sparkle became a hard-edged outlined star with a hard inner shape. The gentle copy was found wrong too: Soft glow star got hard inner structure and a hollow-looking core in alpha.
+7449550b0720a996 gentle invented colour minor | BossBussunPlanetLow.arc RockPattern17Mip | Cracked stone gained blobby cells with hard borders across the surface.
+75d9e2b8b56d07cc leave levels whole minor | FollowerDrillInsidePlanet.arc Lattice00 | As FDDPOutgate02 below: two models have the same largest level and other ones under it.
+76b0dffd730c9fd5 gentle halo colour minor | BendSwanpStepA.arc WallPattern001 | Bright white fringes along tile edges plus added noisy speckle that the original lacks.
+76c95c5e9d817e05 gentle soft-to-hard both major | DustCrystal.arc Crystal01_64 | Soft cloudy crystal texture became hard-edged posterised blobs in colour and alpha.
+76eeb41bd4fc7e05 smooth halo colour minor | Effect.arc mr_Fireanim04 | Dark outline ring appears around the soft flame puff, which the original does not have. The gentle copy was found wrong too: The soft flame blob became lumpy with a darker ring along its lower edge.
+78f02b2395f61696 gentle invented colour minor | ClipCutRoadPlanetLow.arc GhostWall02 | Stone wall gained hard-bordered crystalline cells and speckle not in the original.
+7bb01a08e79c4921 smooth soft-to-hard both major | DemoKoopa.arc KoopaBodyMask | Soft bumpy mask turned into hard-edged cells with black outlines in colour and alpha. The gentle copy was found wrong too: Soft pebbly bumps became hard black-outlined cells, especially in the alpha.
+7bf954f2b60f47d2 gentle halo alpha minor | ImWindowGuidance.tpl ImWindowGuidance.tpl | From the last pass: The copy has a thin grey fringe outside the curved edge of the alpha that the original does not have.
+7c75567fd9b1cd97 smooth invented colour minor | SpaceShipStep.arc Step_orange | Pale stripes gained crusty specks and ragged speckle along the stripe edges. The gentle copy was found wrong too: The light stripes gained blotchy speckle that is not in the original.
+8195e000c0ae612d smooth halo alpha minor | WipeRing.tpl WipeRing.tpl | A thin grey outline line runs along the curved edge in the copy's alpha. The gentle copy was found wrong in the last pass: The copy shows a thin grey rim along the curved edge in the alpha that the original lacks.
+83ee627fb52203c5 gentle soft-to-hard both minor | WorldMap02Model.arc WldMap02Asteroid | From the last pass: Soft glowing asteroid specks became small hard-edged dots.
+84008525f29788ce gentle soft-to-hard alpha minor | Effect.arc mr_glow06_ia | The soft glowing ring became a hard-edged disc with a crisp rim.
+847dfb9881be6777 gentle soft-to-hard both minor | WorldMap06Model.arc WldMap06DeepSpace | Soft cloudy patches became hard-edged blobs with thin invented lines.
+84bbb3a02c4d3a82 gentle soft-to-hard colour minor | MarioTornado.arc MarioBody.0 | From the last pass: The soft red-to-yellow gradient became a hard step.
+8568dce61a9d0683 leave levels whole minor | VsKingTossinPlanet.arc KoopaPlanetmetalamimip | As FDDPOutgate02 below: two models have the same largest level and other ones under it.
+86a4ecf58b79dd60 smooth soft-to-hard alpha minor | MiniWorld03.arc GalaxyStar01_16 | The soft star rays became spiky, bulb-ended hard shapes. The gentle copy was found wrong in the last pass: Soft star glow and rays became blobby, spiky shapes.
+87f7ec6d94087279 gentle soft-to-hard both major | InvincibleLuigi.arc IndDummy | From the last pass: Soft gradient stripes became hard black and white bands.
+8ac5b94419316cb3 gentle seam both minor | BossJugemCloud.arc jugem_eye.1 | From the last pass: A thin vertical line runs along the left edge of the copy that the original lacks.
+8b0c58965abba5ca smooth soft-to-hard both major | MiniComet.arc CometCore | A soft cloudy core became hard crinkly tendrils and speckle in the alpha. The gentle copy was found wrong too: The soft cloudy core got hairy, spiky fibres in the alpha.
+92ab30dd32a2fd02 gentle invented colour minor | MemoryRoadTowerField.arc MemoryWall02 | The bottom row has invented squiggly scratch-like marks not in the original.
+93b0e2f16744243d smooth invented colour minor | PeachCastlePlanet.arc LawnPattern01 | Pale fibre-like specks and streaks appear on the grass that the original lacks. The gentle copy was found wrong in the last pass: Light speckles and streaks appear on the grass that the original does not have.
+9546a64665aafcb5 smooth invented colour minor | UnderGroundDangeonPlanetA.arc UnderGroundWallD | The copy shows hard-bordered polygon cells and bright yellow streaks on the wall that are not in the original. The gentle copy was found wrong in the last pass: The copy shows cell-like blotches with hard borders and bright yellow specks on the water wall that the original does not have.
+970ef0686a6efe02 gentle shape colour minor | ClipAppearBattleShip.arc kz_komono01n | The plain studs on the bottom row have turned into letter-like glyph marks.
+99f45e3acd4f2031 smooth soft-to-hard both major | Effect.arc test_Bubble00 | The soft bubble spray became hard-edged, speckled and crumbly in both colour and alpha. The gentle copy was found wrong too: Soft smoke became hard-edged shards and flakes.
+9aa404d15ed2bb92 gentle halo both minor | PackunFlowerBig.arc PackunFlowerBigLeafInd | From the last pass: A bright white rim runs along the leaf edge in the copy that the original does not have.
+9c8e336452cdb7be smooth soft-to-hard both major | MysteryCandyBrightPlanetCover.arc PowderSuger01 | Soft powder sparkles became hard worm-like squiggles in colour and alpha. The gentle copy was found wrong too: Soft dust specks became worm-like squiggles.
+a083f6a13070a671 smooth seam both minor | SwitchingMoveBlockMainPlanetA.arc WallPattern000 | A dashed border line appears along the edge of the copy and its alpha has dark lines along the borders. The gentle copy was found wrong in the last pass: A dashed see-through line runs down the right border of the copy, unlike the original.
+a32e416afc46b292 gentle soft-to-hard both minor | Effect.arc mr_glow08_ia | From the last pass: The soft round glow ring became a crisp faceted ring with a hard bright outer edge.
+a37923e98809d9d3 smooth shape both major | MyTitleLogoR.tpl MyTitleLogoR.tpl | The soft dotted ring around the R became a hard-edged lens-shaped outline, changing the symbol. The gentle copy was found wrong too: The round ring around the R became a hexagon or eye shape.
+a37f0a325b66daec smooth soft-to-hard both major | Effect.arc mr_steam02_ia | Soft steam became hard, crumbly, speckled blobs in colour and alpha. The gentle copy was found wrong too: Soft steam became hard-edged, high-contrast shards.
+a45fa182a3e218e3 gentle invented alpha minor | PusherWallPlanet.arc track | From the last pass: The copy alpha has sharp white and black horizontal streaks that are not in the original's banded alpha.
+a4e751ef9cc21640 smooth soft-to-hard highlight minor | Togepin.arc PinEnv01 | From the level review: the faint small lights in a reflection map made brighter and hard.
+a83d800e698b0547 gentle invented colour minor | GraviryTimerChange2DActionPlanet.arc Brick04 | The copy has small bright white flecks and scratches on the brick surface that the original does not have.
+a8f4e9f051359e60 gentle soft-to-hard both minor | MiniWorld03.arc GalaxyStar02_32 | From the last pass: The faint soft rays of the star became hard, spiky, sharp-edged blades in the copy.
+a9b663a8c52414f5 gentle invented colour minor | ClipCutRoadA.arc GhostWall02 | The copy shows hard-bordered polygonal cells and blotches on the surface where the original is a soft dithered texture.
+ae039f3d2aff19de gentle invented colour minor | BattleMerameraPlanet.arc RockPattern05 | Pale hard-edged cells appear on the mossy surface that are not in the soft original.
+b0156477bf1dad7b smooth seam both minor | GiantRotationRockA.arc RockPattern15_2 | A dark line runs along the left (and bottom) border of the copy and its alpha, unlike the rest of the image. The gentle copy was found wrong in the last pass: The copy has a dark dashed line along the left border and dark lines along the alpha edges that the original does not have.
+b398b0d81a13c50b smooth halo both minor | MyMiiTico.tpl MyMiiTico.tpl | A bright pale-yellow fringe outlines the bottom edge of the character in the copy, which the original lacks. The gentle copy was found wrong too: A light yellow fringe appears along the bottom edge of the body.
+b5411826dfee3118 gentle soft-to-hard colour minor | JumpBranch.arc RockPattern08 | The soft camouflage-like blotches became hard-edged flat polygonal cells.
+b59cb4cd4f2b90e0 smooth invented colour minor | FlowerHighlandPlanetA.arc LawnPattern00Yokobe | The copy has added white hatching and fibre-like strokes across the lawn that are much stronger than in the original. The gentle copy was found wrong in the last pass: The soft speckle of the lawn became scratchy white streaks and fibres in the copy.
+b90dfa97a152ddf7 smooth other colour major | MiniUnderGroundDangeonGalaxy.arc SeaEffect_32 | From the game, not the sheets: the game lays two moving copies of it over each other to make the water's filled patches, and with a copy whose lines are sharper the patches turn into outlines. Its softness is what the effect is made of.
+baa4160cd4905957 smooth invented both major | Effect.arc mr_sand00_ia | The sand speckle gained invented streaks and worm-like squiggles between the dots. The gentle copy was found wrong in the last pass: The soft sand speckle burst became streaky crosshatch worm-like squiggles and bright hard blobs that the original does not have.
+bb66a8c698be5464 gentle soft-to-hard both minor | Effect.arc mr_Brock00_ia | The soft dark smudges of the original became hard-edged black blotches and the outline shape changed.
+bc59bbe9b4f929de gentle soft-to-hard alpha minor | Effect.arc mr_Fireanim10 | The soft smoke above the flame became hard-edged blobby puffs.
+bd42933ef002f76c gentle alpha-edge alpha minor | YoshiFruitStem.arc YoshiFruitStem | The leaf's right edge in the alpha got ragged notches that the original lacks.
+bffa0b4a9b89fe7f smooth halo alpha minor | MyBatteryCross.tpl MyBatteryCross.tpl | A dark fringe line runs along the left edge of the bar in the copy's alpha. The gentle copy was found wrong too: A dark line runs along the lower-left edge of the bar in the copy.
+c17d63b0566bf4b1 gentle soft-to-hard colour minor | MiniThunderFleetGalaxy.arc Thunder01_32 | The soft yellow glow became spiky, hard-edged crackle with invented detail.
+c631bcba9f713def smooth soft-to-hard both major | BeyondOrbitSky.arc BiyondOrbitPlanetCloudFar | The speckled cloud turned into hard-edged blobs with different structure in colour and alpha. The gentle copy was found wrong in the last pass: The soft cloud puffs became hard-edged blobs with dark banded rims in both colour and alpha.
+c747ad055b0a23c8 smooth invented both major | Effect.arc mr_wave04_i | Dark worm-like loops and hard outlines were invented inside the soft wave in colour and alpha. (a second viewer did not see it; the gentle copy was found wrong: Soft wave smoke became worm-like squiggles and hard rings.)
+c89d9a47e8a90f3e smooth seam colour major | NyoroponHead.arc NyoroponHead.0 | Bright green vertical lines appear along the left and right borders of the copy.
+ca2ea090389b629d gentle halo alpha minor | MyMailIconKinopio.tpl MyMailIconKinopio.tpl | The copy has a much heavier dark outer ring and thickened lettering around the stamp than the original.
+cd7e011961fd7a68 gentle invented colour major | SkateHolePlanet.arc RockPattern000 | Horizontal soft streaks in the original became hard-bordered blotchy cells with brown specks.
+ce565c2e8889c503 gentle soft-to-hard colour minor | RisePictureBookPlanet.arc BumpyIceColor | Soft cloudy ice puffs became harder shapes with added dark blue edge streaks.
+d1632d0f0d5a8468 gentle soft-to-hard alpha minor | Effect.arc mr_Fireanim02 | Soft smoke puff became a spiky hard-edged shape with ragged bits at the bottom.
+d33e97fc48521a13 smooth halo colour minor | BegomanSpring.arc BegomanSpring | Ragged bright fringe along the outer edge of the right-hand rim that the original lacks. The gentle copy was found wrong too: Thick black and white outlines with ragged speckled edges that the original lacks.
+d44bc60bf2af0d9e gentle halo colour major | Effect.arc mr_crystal02_ia | A black outline ring was added around the whole shape; the original has none.
+d5c113b273625494 gentle colour both minor | DashYoshiWallClimbCometPlanet.arc CometNoise000 | The copy is clearly lighter and lower contrast than the original over the whole area.
+d5fd6a42fd2dd7c7 smooth soft-to-hard whole minor | StarCreekPlanetIce.arc IceEdge | From the level review: blurred blotches drawn as dark patches with borders.
+d6b6cc83e28a1ca8 smooth invented colour minor | DinoPackunBattlePlanet.arc YellowRockc | Pale scratch-like fibres and veins were added in the top area that the original does not have. The gentle copy was found wrong in the last pass: The upper-left of the copy has bright scratchy streaks and squiggles that are not in the soft, blotchy original.
+d704933c17c88bd8 gentle invented colour minor | BigNokonokoLandPlanet.arc SoilPattern07 | Fine grainy soil became hard-bordered blotchy cells.
+d745e68b55ed5191 smooth soft-to-hard both major | Effect.arc dka_PunchBlur00 | Soft punch-blur smoke became a hard-edged shape with a dark outline and sharp ragged contour. The gentle copy was found wrong too: A dark outline ring surrounds the soft puff in the copy.
+d9b7a7ec871806f1 gentle other colour minor | SmallStone.arc SmallStoneBase | The soft pale blob at the top right of the original has almost vanished in the copy.
+da7b9e34c2d7f95d gentle invented colour minor | TamakoroPlanetStartPlanet.arc Concrete_00 | Fine grain became hard-bordered blotchy cells with bright patches.
+db181756051f7ebb gentle invented colour minor | SnowDiskPlanet.arc SoilSnow000 | Fine grainy soil became hard-bordered blotchy cells with bright flecks.
+db1ed084a44d91b4 gentle invented colour minor | JumpStand.arc JumpStand | Streaky doubled lines and light scratches appear inside the white zigzag bands.
+dbb826febe3d0f62 leave levels whole major | JrRobotStep.arc FDDPOutgate02 | From the game: a fence whose second level has twice the bars, so that it can be seen from afar, and another model's grating with the same largest level and a plain second one. A copy is known by the largest level alone, so one of the two got the other's levels: every other bar of the fence was missing.
+dca4af0d9596ae94 gentle invented colour minor | SnowBlockTicoSearchPlanet.arc SnowWallPattern001 | The dithered snow pattern became worm-like blotches with hard borders that are not in the original.
+e044a55a2ca3896f gentle invented colour minor | WorldMap01Model.arc WldMap01Planet01S3tc | The blocky dither became finer squiggly worm-like shapes with more detail than the original.
+e981bc1a488b7473 gentle other colour minor | KoopaDemoChamber.arc KoopaBlockA | From the last pass: Brick joints and edges in the copy are ragged and blotchy along the lower brick, where the original has smooth dark joints.
+ea630878e44daf74 gentle halo colour minor | KoteBug.arc hane | A thin dark brown outline runs along the edge of the shape that the original does not have.
+ead916240527d942 gentle soft-to-hard both minor | Effect.arc mr_SpinBlur | The soft spin blur gained hard thin ring lines near the centre and sharper streaks.
+eb162a4d8c095af0 smooth other colour minor | FlipPanel.arc Flip00 | The soft inner blue rectangle got a hard notch at its top-left corner and a harder edge. The gentle copy was found wrong in the last pass: A small step or notch appears at the top-left corner of the inner blue square in the copy that the original does not have.
+f102db939c36a562 gentle halo alpha minor | MyHitPoint3Piece.tpl MyHitPoint3Piece.tpl | From the last pass: A thin grey rim runs along the curved edge of the copy's alpha that the original does not have.
+f21f9e7cf613b3d1 gentle halo alpha minor | MyPointerPlayerBase.tpl MyPointerPlayerBase.tpl | The copy's rounded edge has a faint grey rim along it that the soft original does not have.
+f2e5f100aacff7d3 gentle halo alpha minor | MyGalaxyState.tpl MyGalaxyState.tpl | The copy's curved edge shows a thin darker crescent fringe along the edge in the alpha.
+f36dc566bd320d61 gentle invented colour minor | DinoPackunBattlePlanet.arc Grasses001HighColorLoop02 | The plain speckled grass became dark-green blade-like strokes that are not in the original.
+f3fc7f44d80ac4f4 smooth invented colour minor | UnderGroundDangeonPlanetA.arc UnderGroundWallA | The soft mottled blue surface became hard-bordered crystalline cells. The gentle copy was found wrong in the last pass: The soft cloudy surface became hard-bordered polygon cells in the copy.
+f4fd8503815e07ec smooth invented colour major | HipDropSwitch.arc HipDropSwitch | The clean white zigzag outline became smeared, broken, streaky grey strokes. The gentle copy was found wrong too: The zigzag stripe became uneven with blotchy white patches and broken segments.
+f582e40f0599ba48 gentle other alpha minor | MyCaretakerLetterMark.tpl MyCaretakerLetterMark.tpl | From the last pass: The copy's alpha has a thin extra curved line and a ragged outline along the top and right that the original lacks.
+f9676ad455d75608 gentle halo colour minor | MyYoshiPointer.tpl MyYoshiPointer.tpl | The copy has a dark ring along the curved edge that the original does not have.
+f9c713d2c50a3e04 gentle other both major | th_plsIcon_a.tpl th_plsIcon_a.tpl | The horizontal bar of the cross is thinner on the left half than on the right, with a visible step in the middle.
+f9d152c2cedd6b29 gentle soft-to-hard both minor | Effect.arc mr_Fireanim01 | The soft fire puff became hard-edged, angular, blobby shapes.
+fb8b10c5c37f2e17 gentle alpha-edge alpha minor | ImIconX.tpl ImIconX.tpl | From the last pass: Small spikes stick out of the top edge of the X in the copy's alpha.
+fc260d2998c6fbc0 gentle soft-to-hard colour minor | LuigiTornado.arc MarioBody.0 | From the last pass: The soft green-to-yellow gradient became a hard step in the copy.
+fd6ee45afab00e6c smooth soft-to-hard highlight minor | PowerUpLife.arc PowerUpLifeHilight | From the level review: the small soft spot of light in a reflection map made a bright hard dot.
+ff068475523d182b gentle halo alpha minor | MyFileInfoNumber.tpl MyFileInfoNumber.tpl | The copy's curved edge has a grey crescent fringe along the inside of the edge in the alpha.
+ff9a13281eca6449 gentle invented colour minor | BothSideMazeRoomPlanet.arc ParmTree01 | Fine red crosshatch lines are stronger and more regular in the copy than in the original.

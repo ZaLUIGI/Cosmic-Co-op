@@ -1,0 +1,65 @@
+[package]
+name = "sb4-render"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Vulkan renderer for the frames the graphics command stream produces"
+
+[dependencies]
+sb4-gx = { path = "../gx" }
+sb4-hd = { path = "../hd" }
+sb4-input = { path = "../input" }
+sb4-settings = { path = "../settings" }
+sb4-saves = { path = "../saves" }
+sb4-perf = { path = "../perf" }
+sb4-formats = { path = "../formats" }
+sb4-j3d = { path = "../j3d" }
+sb4-runtime = { path = "../runtime" }
+sb4-xr = { path = "../xr" }
+# The launcher's look, for the game's settings menu (drawn with egui, painted by `painter`).
+sb4-look = { path = "../look" }
+sb4-cosmic-ui = { path = "../cosmic-ui" }
+egui = { version = "0.29", features = ["bytemuck", "default_fonts"] }
+bytemuck = "1"
+ash = { version = "0.38", features = ["loaded", "std", "debug"] }
+png = "0.17"
+
+[dev-dependencies]
+sb4-formats = { path = "../formats", features = ["test-support"] }
+sb4-look = { path = "../look", features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+# The game window: winit makes it and is pumped from the main thread; the layer the renderer
+# draws on is made by hand, on the window's view.
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+objc2 = "0.5"
+objc2-foundation = { version = "0.2", features = ["NSGeometry", "NSArray", "NSString"] }
+objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSPasteboard", "NSResponder", "NSScreen", "NSView", "NSWindow", "objc2-quartz-core"] }
+objc2-quartz-core = { version = "0.2", features = ["CALayer", "CAMetalLayer", "CATransaction", "objc2-metal"] }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+# The Linux window, keyboard and mouse.
+sb4-sdl = { path = "../sdl" }
+# The compiling threads' priority, and the program's end.
+libc = "0.2"
+# Loads the FSR kit's library (`kits/mod.rs`).
+libloading = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security_Cryptography",
+    "Win32_Security_WinTrust",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

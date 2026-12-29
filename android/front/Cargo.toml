@@ -1,0 +1,37 @@
+[package]
+name = "faceship-front"
+edition = "2024"
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+publish = false
+description = "The launcher as the Android app's home screen: its start under SDL's activity, what it asks of the app over JNI, and the 7z and rar mods Android has no program for"
+
+# A workspace of its own: it links libarchive, which only the app's build makes.
+[workspace]
+
+[lib]
+name = "faceship_front"
+crate-type = ["cdylib"]
+
+[dependencies]
+# The launcher itself, the one of the other systems.
+sb4-launcher = { path = "../../launcher" }
+# 7z mods (Android has no 7-Zip for mod_install to run). Pure Rust, Apache-2.0. Reading only: no
+# encoder, no AES (a mod behind a password is refused).
+sevenz-rust2 = { version = "=0.27.0", default-features = false, features = ["bzip2", "deflate", "ppmd"] }
+# rar mods: libarchive (BSD-2-Clause), linked statically from android/build-libarchive.sh (see
+# build.rs). Not UnRAR, whose license is not GPL-compatible. libc for mode_t in the bindings.
+libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+sb4-sdl = { path = "../../crates/sdl" }
+jni = "0.21"
+
+[dev-dependencies]
+# The tests write their own small 7z archives.
+sevenz-rust2 = { version = "=0.27.0", default-features = false, features = ["compress"] }
+
+[profile.release]
+# (Whole, it keeps one core busy for minutes at each build.)
+lto = "thin"
+strip = true

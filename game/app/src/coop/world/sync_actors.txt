@@ -1,0 +1,250 @@
+# The placed actors the players share, by the name they have in the stage's placement files: one a
+# line under its section ('#' starts a comment). What happens to one placed in a stage's files
+# happens to it for every player in that stage.
+
+[items]
+# taken: gone for everyone (the coin and life counters are shared on their own)
+Coin
+PurpleCoin
+TicoCoin
+BenefitItemOneUp
+BenefitItemLifeUp
+# a clock gives its time to everyone's comet timer
+TimeAttackClock
+KinokoOneUp
+KinokoLifeUp
+# broken or taken: gone for everyone (a cage's content goes to whoever broke it); crackable
+# chests: opened for everyone
+CrystalCageS
+CrystalCageM
+CrystalCageL
+KeySwitch
+StarPieceCluster
+StarPieceClusterRock
+TreasureBox
+TreasureBoxEmpty
+TreasureBoxKinokoOneUp
+TreasureBoxKinokoLifeUp
+TreasureBoxCoin
+TreasureBoxGold
+TreasureBoxGoldEmpty
+TreasureBoxCracked
+TreasureBoxCrackedAirBubble
+TreasureBoxCrackedBlueChip
+TreasureBoxCrackedCoin
+TreasureBoxCrackedEmpty
+TreasureBoxCrackedKinokoLifeUp
+TreasureBoxCrackedKinokoOneUp
+TreasureBoxCrackedPowerStar
+TreasureBoxCrackedYellowChip
+TreasureSpot
+
+[chips]
+# star chips: one got counts for everyone's group (five make the star)
+YellowChip
+
+[silver stars]
+# the Silver Stars' holder (CollectTico): each one rescued is rescued for everyone
+CollectTico
+
+[enemies]
+# defeated for everyone; one that comes back (respawns) comes back for everyone
+Kuribo
+KuriboMini
+Patakuri
+Karon
+Teresa
+Jugem
+Gesso
+Takobo
+Unizo
+Dossun
+Wanwan
+Kiraira
+Hanachan
+Meramera
+Mogucchi
+Pukupuku
+Petari
+Kameck
+KameckKuriboMini
+KameckMeramera
+CocoNutBall
+NokonokoLand
+BombHei
+Bikubiku
+Poihana
+Karikari
+Mogu
+PackunPetit
+KoteBug
+Kabokuri
+Metbo
+Menbo
+TakoHei
+Kanina
+KaninaRed
+WanwanSearch
+TeresaAtomic
+TeresaWater
+HammerHeadPackun
+HammerHeadPackunSpike
+StringSpider
+JumpSpider
+BasaBasa
+MechanicKoopaMini
+Birikyu
+BigBirikyu
+Chorobon
+KuriboChief
+Jellyfish
+JellyfishElectric
+StinkBugSmall
+StinkBugParent
+BegomanBaby
+JumpBeamer
+BombBird
+SamboHead
+UnizoLand
+Snakehead
+SnakeheadSmall
+DossunBig
+HammerBros
+BoomerangBros
+Battan
+PatakuriBig
+HanachanBig
+NokonokoLandBig
+BakuBaku
+Nyoropon
+Popo
+Pyudon
+Grapyon
+Peto
+Nigero
+Terebo
+Buzz
+Tongari
+Tongari2D
+KirairaRail
+Unbaba
+UnbabaSlim
+TakoSho
+IceMeramera
+PukupukuWaterSurface
+Bussun
+PunchingKinoko
+SpaceMine
+SearchBeamer
+LavaBubble
+BombHeiRed
+Garigari
+GarigariMini
+OtaRock
+Foomin
+SnowDollKuribo
+SnowDollKoopa
+Togepin
+BeeEater
+Balloonfish
+Tsukidashikun
+BirdLouseL
+TubeSliderEnemy
+RingBeamer
+
+[groups]
+# what makes a group of enemies as it is set up: they are shared, itself is nothing
+TereboGroup
+
+[projectiles]
+# launchers: their shots (the actors each makes) fire as the stage lead's do and fly where its do; any player can stop one.
+HomingKiller
+MagnumKiller
+Torpedo
+BombHeiLauncher
+# (fixed sets made as the stage loads: Spiky/Spring Topmen, Bullet Bill shooters, rolling Chomps;
+# a spawner that makes its actors mid-stage isn't shared, each player's runs on its own)
+BegomanLauncher
+TogeBegomanLauncher
+BegomanBabyLauncher
+KillerShooter
+GliderShooter
+WanwanRolling
+WanwanRollingMini
+WanwanRollingGold
+RollingWater
+RockCreator
+
+[thrown]
+# actors another throws from a placed set (Lakitu's Spinies): they appear as the stage lead's do and fly where the driver's do
+Togezo
+
+[panels]
+# Fiery Flotilla's flip panels: one turned yellow by anyone is yellow for everyone
+FlipPanel
+FlipPanelReverse
+
+[blocks]
+# moved by a ground pound: at the same step for everyone
+HipDropMoveBlockHShape
+HipDropMovePicturePartsA
+HipDropMovePicturePartsB
+HipDropMovePicturePartsC
+HipDropMoveCylinderSmall
+HipDropMoveCylinderMiddle
+HipDropMoveCylinderBig
+HipDropMoveRock
+
+[cubes]
+# great cubes that roll along a rail: they land on each corner together
+Onimasu
+
+[breakable]
+# broken by anyone: broken for everyone (what was in it goes to whoever broke it), and whole again on its own
+BreakableCage
+BreakableCageL
+BreakableCageRotate
+BreakableCapsuleCage
+BreakableFixation
+BreakableTrash
+CrystalCageOpa
+CrystalCageOpaLarge
+CrystalCageOpaLL
+WoodBox
+HatenaWoodBox
+PicketSwitch
+PicketSwitchBig
+HipDropRock
+GravityFallBlock
+GravityFallBlockSnow
+RockBreakCage
+RockBreakCageL
+AttackRockFinal
+
+[fed]
+# Gourmet Lumas (the hungry Luma that becomes a planet): star bits fed by anyone count on one
+# meter for everyone
+TicoFatStarPiece
+
+[coin sets]
+# circles, rails and slides of coins: each coin taken is gone for everyone
+CircleCoinGroup
+CirclePurpleCoinGroup
+RailCoin
+PurpleRailCoin
+TubeSliderCoinCreator
+TubeSliderCoinCreatorPurple
+
+[coin lumas]
+# Luma that eats coins and becomes a planet or a launch star: when one player's has eaten its fill, it is
+# done for everyone (its planet there, no scene), also for a player who arrives later
+TicoFatCoin
+
+[markers]
+# checkpoint flags: the restart point a flag sets is shared, the flag itself is each player's
+RestartObj
+BlackHole
+BlackHoleCube
+Tamakoro
+MorphItemRock
+SuperSpinDriver

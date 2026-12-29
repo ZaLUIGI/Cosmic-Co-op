@@ -1,0 +1,15 @@
+Test archives from libarchive 3.8.11's own test suite (libarchive/test/*.rar.uu, uudecoded),
+under libarchive's BSD-2-Clause license: see android/app/src/main/assets/licenses/libarchive-COPYING.txt.
+Source: https://github.com/libarchive/libarchive/releases/download/v3.8.11/libarchive-3.8.11.tar.xz
+
+SHA-256                                                           file here                   libarchive's name
+8d689455e9ecd92c19426604e2360b5ef8eb023890fe46aabbe2864260b70fc9  rar4_windows.rar            test_read_format_rar_windows.rar
+d421b86f6290aefad61b2a36737253b2b30fe27c156bd95abfc230f24fe0307e  rar4_symlink.rar            test_read_format_rar.rar
+c30dc6d10e59aaab1c863afa469d188c644a22d67d6e50ac7ca887e520f5fc8b  rar4_encrypted.rar          test_read_format_rar4_encrypted.rar
+67fa99d6f1d07d6dce56da85d22cd6271c16fbc7aad5efc6046b30425cc799b0  rar4_encrypted_headers.rar  test_read_format_rar_encryption_header.rar
+35d75e315d164d2e329afc28f7d844f013271b4fcffd4ddd78efcdd114a383a7  rar5_stored.rar             test_read_format_rar5_stored.rar
+1149dda288494ab6c954d0e3f2a8831318aaf9c69e7da741729bb0c681f924b5  rar5_solid.rar              test_read_format_rar5_solid.rar
+a7336968564786ea5ff106fff2f6ef8dfd8ad5ecca86fbd1db3d63ba42bcd29a  rar5_symlink.rar            test_read_format_rar5_symlink.rar
+2a0494afad63dcf7a5522afd593bde0cb42f53744888397febf112c00853f3d0  rar5_hardlink.rar           test_read_format_rar5_hardlink.rar
+72b69a1d5f5757511e683a9207166c60e91ce0846ae446b8b332b085f9e0ba48  rar5_encrypted.rar          test_read_format_rar5_encrypted.rar
+b2b98004c9cbf4f2a4000380ad47a16dea99f2d50835b1602c40d724eb82c300  rar5_encrypted_headers.rar  test_read_format_rar5_encrypted_filenames.rar

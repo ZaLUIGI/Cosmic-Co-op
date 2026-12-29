@@ -1,0 +1,13 @@
+[package]
+name = "cosmic-coop-starter"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Starts Cosmic Co-op, or the launcher while the game's files are still missing"
+
+[[bin]]
+name = "CosmicCoopR"
+path = "src/main.rs"
+
+[dependencies]
+sb4-settings = { path = "../crates/settings" }

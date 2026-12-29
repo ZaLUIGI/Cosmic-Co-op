@@ -1,0 +1,79 @@
+# Builds AMD FSR 3.1's upscaler for Linux (tools/fsr-linux/build.sh) and adds the two libraries,
+# with their checksums, to a release of their own, from where `sb4 build --fsr` fetches them on
+# Linux. Started by hand (Actions, "FSR for Linux", Run workflow) with the release's tag, such as
+# fsr-linux-1; the release is made if it is not there. After a first run, or a run with a new
+# tag, the SHA-256 and sizes it prints go into crates/kits/src/lib.rs (FSR_LINUX), which is what
+# makes `sb4 build` offer it.
+#
+# Built on the oldest Ubuntu GitHub offers, so that the libraries run on Linux systems with
+# glibc 2.35 or later. The build runs with read-only access; only the second job, which runs
+# none of the project's code, can add files to the release.
+name: FSR for Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release's tag, such as fsr-linux-1"
+        required: true
+        default: fsr-linux-1
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check the tag's name
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^fsr-linux-[0-9]+$ ]] || { echo "not an FSR for Linux tag: $TAG"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ python3 libvulkan-dev
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          tools/fsr-linux/build.sh "$RUNNER_TEMP/fsr" out
+          ls -l out
+          for f in out/*.so; do echo "$(basename "$f"): $(stat -c %s "$f") bytes"; done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fsr-linux
+          path: out/
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fsr-linux
+
+      - name: Add them to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS.txt
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --prerelease --target "$SHA" --title "AMD FSR 3.1 for Linux ($TAG)" \
+              --notes "AMD FSR 3.1's upscaler built for Linux (x86-64) by tools/fsr-linux/build.sh, from a community port of AMD's FidelityFX SDK under AMD's MIT licence. \`sb4 build --fsr\` fetches these on Linux; they are not meant to be downloaded by hand."
+          fi
+          gh release upload "$TAG" libamd_fidelityfx_vk.so libffx_backend_vk_x64.so SHA256SUMS.txt --clobber

@@ -1,0 +1,8 @@
+# Where what is at an address of SB4E01 is in SB4P01: made by tools/region-map.py, which says how.
+# `range <from> <to> <distance>`: from there up to there (SB4E01's addresses) is this much further on.
+game SB4P01
+sha256 90f5fc3441b316db685523d853cd70c14c2112cf87bb6277cc65aeaeb1ec7998
+range 80004000 8064e224 0
+range 8064e685 8064e72c 320
+range 8064e742 8064e78c 3ef
+range 806542a0 807e3184 5700

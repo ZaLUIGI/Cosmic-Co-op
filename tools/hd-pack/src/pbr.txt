@@ -1,0 +1,9 @@
+# The textures whose material is told another way than `maps.rs` tells it from their name and
+# picture: hand decisions, each from looking at the texture in the game with the light traced.
+# One texture a line: its key (16 hex digits, as `sb4-hd-pack list` gives it), a word, then
+# ` | ` where it was seen ` | ` what was wrong. The words:
+#   plain  no maps: a plain surface's numbers
+#   flat   no relief (a painted sheet whose lines came out engraved)
+#   metal  a metal
+#   glows  it gives light of its own where its colour says so
+#   dull   neither a metal nor a light, whatever its name says

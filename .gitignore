@@ -1,14 +1,50 @@
-# Build output
-build/
-build-*/
-# The player's own game files, saves, mods and the built exe
-bin/
-game_data/
-# Local, game-derived files (the app icon)
-local/
-# Downloaded tools
-tools/dxc/
-__pycache__/
-# Shortcuts (they hold this PC's paths)
-*.lnk
-build_*/
+/target
+/Cosmic Co-op.exe
+/toolchain
+/.cargo
+/extracted
+/extracted.partial
+/extracted.old-*
+/extracted-*
+/.setup-files
+/setup-log.txt
+/generated
+*.wbfs
+*.iso
+*.rvz
+*.dol
+*.rel
+keys/
+common-key.bin
+/target-tools
+/game/code
+/game/target
+/game/nand
+/notes
+*.log
+/launcher/icon.ico
+/game/app/icon.ico
+/hd
+/sdl
+/tools/hd-pack/target
+texture-dump/
+# Android's app (android/): what its scripts fetch and build.
+/android/.gradle
+/android/.kotlin/
+/android/build
+/android/app/build
+/android/app/libs
+/android/app/src/main/jniLibs
+/android/local.properties
+/android/adrenotools/libadrenotools
+/android/adrenotools/build
+/android/turnip
+/android/libarchive
+# The app's icon and pictures drawn from the player's game files: never committed.
+/android/app/icon-from-game
+/android/app/src/main/res/*/ship_hero*
+# The app's signing: the keystore, its password and what names them.
+/android/keystore.properties
+*.jks
+*.keystore
+*.password

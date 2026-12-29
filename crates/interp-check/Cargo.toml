@@ -1,0 +1,18 @@
+[package]
+name = "sb4-interp-check"
+description = "Checks that the interpreter runs instructions as the recompiled code does"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+sb4-runtime = { path = "../runtime" }
+
+[dev-dependencies]
+sb4-interp = { path = "../interp" }
+
+[build-dependencies]
+sb4-dol = { path = "../dol" }
+sb4-ppc = { path = "../ppc" }
+sb4-recomp = { path = "../recomp" }

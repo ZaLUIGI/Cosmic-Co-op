@@ -1,0 +1,6 @@
+[package]
+name = "sb4-presence"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Discord Rich Presence over Discord's local IPC, on a thread of its own, with no outside crates"

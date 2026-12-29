@@ -1,0 +1,9 @@
+[package]
+name = "sb4-j3d"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Readers for the game's J3D models (.bdl, .bmd) and their joint and texture animations (.bck, .btk), and a feeder that draws them through the GX command stream"
+
+[dependencies]
+sb4-assets = { path = "../assets" }

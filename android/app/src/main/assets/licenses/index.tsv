@@ -1,0 +1,197 @@
+app	FaceShip		GPL-3.0-or-later	faceship-GPL-3.0.txt
+native	SDL	3.4.22	Zlib	sdl-LICENSE.txt
+native	HIDAPI (in SDL)	3.4.22	BSD-3-Clause OR HIDAPI	sdl-hidapi.txt
+native	yuv2rgb (in SDL)	3.4.22	BSD-3-Clause	sdl-yuv2rgb.txt
+native	fdlibm (in SDL)	3.4.22	SunPro	sdl-fdlibm.txt
+native	stb_image (in SDL)	3.4.22	MIT OR Unlicense	sdl-stb_image.txt
+native	miniz (in SDL)	3.4.22	Unlicense	sdl-miniz.txt
+native	Khronos EGL, OpenGL ES and Vulkan headers (in SDL)	3.4.22	Apache-2.0 AND MIT	sdl-khronos.txt
+native	libadrenotools	8fae8ce254df	BSD-2-Clause	libadrenotools-LICENSE.txt
+native	liblinkernsbypass		BSD-2-Clause	libadrenotools-LICENSE.txt
+native	libarchive	3.8.11	BSD-2-Clause	libarchive-COPYING.txt
+rust	ab_glyph	0.2.33	Apache-2.0	rust-ab_glyph.txt
+rust	ab_glyph_rasterizer	0.1.10	Apache-2.0	rust-ab_glyph.txt
+rust	adler2	2.0.1	0BSD OR MIT OR Apache-2.0	rust-adler2.txt
+rust	ahash	0.8.17	MIT OR Apache-2.0	rust-ahash.txt
+rust	android-activity	0.6.1	MIT OR Apache-2.0	rust-android-activity.txt
+rust	android-properties	0.2.2	MIT	rust-android-properties.txt
+rust	android_system_properties	0.1.7	MIT OR Apache-2.0	rust-android_system_properties.txt
+rust	arrayvec	0.7.9	MIT OR Apache-2.0	rust-arrayvec.txt
+rust	ash	0.38.0+1.3.281	MIT OR Apache-2.0	rust-ash.txt
+rust	aws-lc-rs	1.20.0	ISC AND (Apache-2.0 OR ISC)	rust-aws-lc-rs.txt
+rust	aws-lc-sys	0.48.0	ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)	rust-aws-lc-sys.txt
+rust	base64	0.23.1	MIT OR Apache-2.0	rust-base64.txt
+rust	bcdec_rs	0.2.1	MIT	rust-bcdec_rs.txt
+rust	bit-set	0.6.0	MIT/Apache-2.0	rust-bit-set.txt
+rust	bit-vec	0.7.0	MIT/Apache-2.0	rust-bit-set.txt
+rust	bitflags	1.3.2	MIT/Apache-2.0	rust-bitflags.txt
+rust	bitflags	2.13.2	MIT OR Apache-2.0	rust-bitflags.txt
+rust	block-buffer	0.10.4	MIT OR Apache-2.0	rust-block-buffer.txt
+rust	bytemuck	1.25.2	Zlib OR Apache-2.0 OR MIT	rust-bytemuck.txt
+rust	byteorder-lite	0.1.0	Unlicense OR MIT	rust-byteorder-lite.txt
+rust	bytes	1.12.2	MIT	rust-bytes.txt
+rust	bzip2	0.4.4	MIT/Apache-2.0	rust-bzip2.txt
+rust	bzip2	0.6.1	MIT OR Apache-2.0	rust-bzip2-2.txt
+rust	bzip2-sys	0.1.13+1.0.8	MIT/Apache-2.0	rust-bzip2-sys.txt
+rust	cesu8	1.1.0	Apache-2.0/MIT	rust-cesu8.txt
+rust	cfg-if	1.0.5	MIT OR Apache-2.0	rust-bzip2.txt
+rust	codespan-reporting	0.11.1	Apache-2.0	rust-codespan-reporting.txt
+rust	combine	4.6.10	MIT	rust-combine.txt
+rust	constant_time_eq	0.6.2	CC0-1.0 OR MIT-0 OR Apache-2.0	rust-constant_time_eq.txt
+rust	cpufeatures	0.2.17	MIT OR Apache-2.0	rust-cpufeatures.txt
+rust	crc32fast	1.5.6	MIT OR Apache-2.0	rust-crc32fast.txt
+rust	crypto-common	0.1.7	MIT OR Apache-2.0	rust-crypto-common.txt
+rust	cursor-icon	1.2.0	MIT OR Apache-2.0 OR Zlib	rust-cursor-icon.txt
+rust	digest	0.10.7	MIT OR Apache-2.0	rust-digest.txt
+rust	dpi	0.1.2	Apache-2.0 AND MIT	rust-dpi.txt
+rust	ecolor	0.29.1	MIT OR Apache-2.0	rust-ecolor.txt
+rust	egui	0.29.1	MIT OR Apache-2.0	rust-egui.txt
+rust	egui-wgpu	0.29.1	MIT OR Apache-2.0	rust-egui-wgpu.txt
+rust	emath	0.29.1	MIT OR Apache-2.0	rust-emath.txt
+rust	epaint	0.29.1	MIT OR Apache-2.0	rust-epaint.txt
+rust	epaint_default_fonts	0.29.1	(MIT OR Apache-2.0) AND OFL-1.1 AND LicenseRef-UFL-1.0	rust-epaint_default_fonts.txt
+rust	equivalent	1.0.3	Apache-2.0 OR MIT	rust-equivalent.txt
+rust	fdeflate	0.3.7	MIT OR Apache-2.0	rust-fdeflate.txt
+rust	flate2	1.1.11	MIT OR Apache-2.0	rust-flate2.txt
+rust	foldhash	0.1.5	Zlib	rust-foldhash.txt
+rust	generic-array	0.14.7	MIT	rust-generic-array.txt
+rust	getrandom	0.2.17	MIT OR Apache-2.0	rust-getrandom.txt
+rust	getrandom	0.4.4	MIT OR Apache-2.0	rust-getrandom-2.txt
+rust	glow	0.13.1	MIT OR Apache-2.0 OR Zlib	rust-glow.txt
+rust	gpu-alloc	0.6.2	MIT OR Apache-2.0	rust-gpu-alloc.txt
+rust	gpu-alloc-types	0.3.1	MIT OR Apache-2.0	rust-gpu-alloc-types.txt
+rust	gpu-descriptor	0.3.2	MIT OR Apache-2.0	rust-gpu-descriptor.txt
+rust	gpu-descriptor-types	0.2.0	MIT OR Apache-2.0	rust-gpu-descriptor-types.txt
+rust	hashbrown	0.15.5	MIT OR Apache-2.0	rust-hashbrown.txt
+rust	hashbrown	0.17.2	MIT OR Apache-2.0	rust-hashbrown.txt
+rust	hexf-parse	0.2.1	CC0-1.0	rust-hexf-parse.txt
+rust	http	1.6.0	MIT OR Apache-2.0	rust-http.txt
+rust	httparse	1.10.1	MIT OR Apache-2.0	rust-httparse.txt
+rust	image	0.25.10	MIT OR Apache-2.0	rust-fdeflate.txt
+rust	image-webp	0.2.5	MIT OR Apache-2.0	rust-fdeflate.txt
+rust	indexmap	2.15.0	Apache-2.0 OR MIT	rust-indexmap.txt
+rust	itoa	1.0.19	MIT OR Apache-2.0	rust-itoa.txt
+rust	jni	0.21.1	MIT/Apache-2.0	rust-jni.txt
+rust	jni	0.22.4	MIT OR Apache-2.0	rust-jni-2.txt
+rust	jni-sys	0.3.1	MIT OR Apache-2.0	rust-jni-sys.txt
+rust	jni-sys	0.4.1	MIT OR Apache-2.0	rust-jni-sys.txt
+rust	khronos-egl	6.0.0	MIT/Apache-2.0	rust-khronos-egl.txt
+rust	libbz2-rs-sys	0.2.8	bzip2-1.0.6	rust-libbz2-rs-sys.txt
+rust	libc	0.2.191	MIT OR Apache-2.0	rust-libc.txt
+rust	libloading	0.8.9	ISC	rust-libloading.txt
+rust	liblzma	0.4.9	MIT OR Apache-2.0	rust-liblzma.txt
+rust	liblzma-sys	0.4.11	MIT OR Apache-2.0	rust-liblzma-sys.txt
+rust	lock_api	0.4.14	MIT OR Apache-2.0	rust-lock_api.txt
+rust	log	0.4.35	MIT OR Apache-2.0	rust-bitflags.txt
+rust	lzma-rust2	0.26.1	Apache-2.0	rust-lzma-rust2.txt
+rust	md-5	0.10.6	MIT OR Apache-2.0	rust-md-5.txt
+rust	memchr	2.8.4	Unlicense OR MIT	rust-memchr.txt
+rust	miniz_oxide	0.8.9	MIT OR Zlib OR Apache-2.0	rust-miniz_oxide.txt
+rust	miniz_oxide	0.9.1	MIT OR Zlib OR Apache-2.0	rust-miniz_oxide.txt
+rust	moxcms	0.8.2	BSD-3-Clause OR Apache-2.0	rust-moxcms.txt
+rust	naga	22.1.0	MIT OR Apache-2.0	rust-naga.txt
+rust	ndk	0.9.0	MIT OR Apache-2.0	rust-ndk.txt
+rust	ndk-context	0.1.1	MIT OR Apache-2.0	rust-ndk-context.txt
+rust	ndk-sys	0.5.0+25.2.9519653	MIT OR Apache-2.0	rust-ndk-sys.txt
+rust	ndk-sys	0.6.0+11769913	MIT OR Apache-2.0	rust-ndk-sys.txt
+rust	nohash-hasher	0.2.0	Apache-2.0 OR MIT	rust-nohash-hasher.txt
+rust	num-traits	0.2.19	MIT OR Apache-2.0	rust-bitflags.txt
+rust	num_enum	0.7.6	BSD-3-Clause OR MIT OR Apache-2.0	rust-num_enum.txt
+rust	once_cell	1.21.4	MIT OR Apache-2.0	rust-khronos-egl.txt
+rust	owned_ttf_parser	0.25.3	Apache-2.0	rust-ab_glyph.txt
+rust	parking_lot	0.12.5	MIT OR Apache-2.0	rust-lock_api.txt
+rust	parking_lot_core	0.9.12	MIT OR Apache-2.0	rust-lock_api.txt
+rust	percent-encoding	2.3.2	MIT OR Apache-2.0	rust-percent-encoding.txt
+rust	pin-project-lite	0.2.19	Apache-2.0 OR MIT	rust-pin-project-lite.txt
+rust	png	0.17.16	MIT OR Apache-2.0	rust-png.txt
+rust	png	0.18.1	MIT OR Apache-2.0	rust-png.txt
+rust	pollster	0.4.0	Apache-2.0/MIT	rust-pollster.txt
+rust	ppmd-rust	1.6.0	CC0-1.0 OR MIT-0	rust-ppmd-rust.txt
+rust	profiling	1.0.18	MIT OR Apache-2.0	rust-profiling.txt
+rust	pxfm	0.2.1	BSD-3-Clause OR Apache-2.0	rust-moxcms.txt
+rust	quick-error	2.0.1	MIT/Apache-2.0	rust-quick-error.txt
+rust	raw-window-handle	0.6.2	MIT OR Apache-2.0 OR Zlib	rust-raw-window-handle.txt
+rust	renderdoc-sys	1.1.0	MIT OR Apache-2.0	rust-renderdoc-sys.txt
+rust	ring	0.17.14	Apache-2.0 AND ISC	rust-ring.txt
+rust	rustc-hash	1.1.0	Apache-2.0/MIT	rust-khronos-egl.txt
+rust	rustc-hash	2.1.4	Apache-2.0 OR MIT	rust-itoa.txt
+rust	rustls	0.23.49	Apache-2.0 OR ISC OR MIT	rust-rustls.txt
+rust	rustls-pki-types	1.16.0	MIT OR Apache-2.0	rust-rustls-pki-types.txt
+rust	rustls-webpki	0.103.17	ISC	rust-rustls-webpki.txt
+rust	ruzstd	0.9.1	MIT	rust-ruzstd.txt
+rust	scopeguard	1.2.0	MIT OR Apache-2.0	rust-scopeguard.txt
+rust	serde	1.0.230	MIT OR Apache-2.0	rust-itoa.txt
+rust	serde_core	1.0.230	MIT OR Apache-2.0	rust-itoa.txt
+rust	serde_json	1.0.157	MIT OR Apache-2.0	rust-itoa.txt
+rust	serde_spanned	1.1.3	MIT OR Apache-2.0	rust-serde_spanned.txt
+rust	sevenz-rust2	0.27.0	Apache-2.0	rust-lzma-rust2.txt
+rust	sha1	0.10.7	MIT OR Apache-2.0	rust-md-5.txt
+rust	sha2	0.10.9	MIT OR Apache-2.0	rust-md-5.txt
+rust	simd-adler32	0.3.10	MIT	rust-simd-adler32.txt
+rust	simd_cesu8	1.2.1	Apache-2.0 OR MIT	rust-khronos-egl.txt
+rust	simdutf8	0.1.5	MIT OR Apache-2.0	rust-simdutf8.txt
+rust	smallvec	1.16.6	MIT OR Apache-2.0	rust-smallvec.txt
+rust	smol_str	0.2.2	MIT OR Apache-2.0	rust-khronos-egl.txt
+rust	spirv	0.3.0+sdk-1.3.268.0	Apache-2.0	rust-spirv.txt
+rust	static_assertions	1.1.0	MIT OR Apache-2.0	rust-static_assertions.txt
+rust	subtle	2.6.1	BSD-3-Clause	rust-subtle.txt
+rust	termcolor	1.4.1	Unlicense OR MIT	rust-memchr.txt
+rust	thiserror	1.0.69	MIT OR Apache-2.0	rust-itoa.txt
+rust	thiserror	2.0.21	MIT OR Apache-2.0	rust-itoa.txt
+rust	toml	1.2.3+spec-1.1.0	MIT OR Apache-2.0	rust-serde_spanned.txt
+rust	toml_datetime	1.1.3+spec-1.1.0	MIT OR Apache-2.0	rust-serde_spanned.txt
+rust	toml_parser	1.1.7+spec-1.1.0	MIT OR Apache-2.0	rust-serde_spanned.txt
+rust	toml_writer	1.2.0+spec-1.1.0	MIT OR Apache-2.0	rust-serde_spanned.txt
+rust	tracing	0.1.44	MIT	rust-tracing.txt
+rust	tracing-core	0.1.37	MIT	rust-tracing.txt
+rust	ttf-parser	0.25.1	MIT OR Apache-2.0	rust-ttf-parser.txt
+rust	type-map	0.5.1	MIT/Apache-2.0	rust-type-map.txt
+rust	typed-path	0.13.0	MIT OR Apache-2.0	rust-itoa.txt
+rust	typenum	1.20.1	MIT OR Apache-2.0	rust-typenum.txt
+rust	unicode-width	0.1.14	MIT OR Apache-2.0	rust-unicode-width.txt
+rust	unicode-xid	0.2.6	MIT OR Apache-2.0	rust-unicode-width.txt
+rust	untrusted	0.9.0	ISC	rust-untrusted.txt
+rust	ureq	3.6.0	MIT OR Apache-2.0	rust-ureq.txt
+rust	ureq-proto	0.7.2	MIT OR Apache-2.0	rust-ureq-proto.txt
+rust	utf8-zero	0.8.1	MIT OR Apache-2.0	rust-itoa.txt
+rust	web-time	1.1.0	MIT OR Apache-2.0	rust-web-time.txt
+rust	webpki-roots	1.0.12	CDLA-Permissive-2.0	rust-webpki-roots.txt
+rust	wgpu	22.1.0	MIT OR Apache-2.0	rust-wgpu.txt
+rust	wgpu-core	22.1.0	MIT OR Apache-2.0	rust-wgpu.txt
+rust	wgpu-hal	22.0.0	MIT OR Apache-2.0	rust-wgpu.txt
+rust	wgpu-types	22.0.0	MIT OR Apache-2.0	rust-wgpu.txt
+rust	winit	0.30.13	Apache-2.0	rust-winit.txt
+rust	winnow	1.0.5	MIT	rust-winnow.txt
+rust	xxhash-rust	0.8.21	BSL-1.0	rust-xxhash-rust.txt
+rust	zerocopy	0.8.66	BSD-2-Clause OR Apache-2.0 OR MIT	rust-zerocopy.txt
+rust	zeroize	1.9.2	Apache-2.0 OR MIT	rust-zeroize.txt
+rust	zip	9.9.0	MIT	rust-zip.txt
+rust	zlib-rs	0.6.9	Zlib	rust-zlib-rs.txt
+rust	zmij	1.0.23	MIT	rust-zmij.txt
+rust	zune-core	0.5.5	MIT OR Apache-2.0 OR Zlib	rust-zune-core.txt
+rust	zune-jpeg	0.5.17	MIT OR Apache-2.0 OR Zlib	rust-zune-core.txt
+android	androidx.annotation:annotation	1.8.1	Apache-2.0	apache-2.0.txt
+android	androidx.annotation:annotation-experimental	1.4.1	Apache-2.0	apache-2.0.txt
+android	androidx.annotation:annotation-jvm	1.8.1	Apache-2.0	apache-2.0.txt
+android	androidx.arch.core:core-common	2.2.0	Apache-2.0	apache-2.0.txt
+android	androidx.arch.core:core-runtime	2.2.0	Apache-2.0	apache-2.0.txt
+android	androidx.collection:collection	1.4.2	Apache-2.0	apache-2.0.txt
+android	androidx.collection:collection-jvm	1.4.2	Apache-2.0	apache-2.0.txt
+android	androidx.concurrent:concurrent-futures	1.1.0	Apache-2.0	apache-2.0.txt
+android	androidx.core:core	1.17.0	Apache-2.0	apache-2.0.txt
+android	androidx.core:core-ktx	1.17.0	Apache-2.0	apache-2.0.txt
+android	androidx.core:core-viewtree	1.0.0	Apache-2.0	apache-2.0.txt
+android	androidx.interpolator:interpolator	1.0.0	Apache-2.0	apache-2.0.txt
+android	androidx.lifecycle:lifecycle-common	2.6.2	Apache-2.0	apache-2.0.txt
+android	androidx.lifecycle:lifecycle-runtime	2.6.2	Apache-2.0	apache-2.0.txt
+android	androidx.profileinstaller:profileinstaller	1.3.0	Apache-2.0	apache-2.0.txt
+android	androidx.startup:startup-runtime	1.1.1	Apache-2.0	apache-2.0.txt
+android	androidx.tracing:tracing	1.2.0	Apache-2.0	apache-2.0.txt
+android	androidx.versionedparcelable:versionedparcelable	1.1.1	Apache-2.0	apache-2.0.txt
+android	com.google.guava:listenablefuture	1.0	Apache-2.0	apache-2.0.txt
+android	org.jetbrains:annotations	23.0.0	Apache-2.0	apache-2.0.txt
+android	org.jetbrains.kotlin:kotlin-stdlib	2.2.10	Apache-2.0	apache-2.0.txt
+android	org.jetbrains.kotlinx:kotlinx-coroutines-android	1.9.0	Apache-2.0	apache-2.0.txt
+android	org.jetbrains.kotlinx:kotlinx-coroutines-core	1.9.0	Apache-2.0	apache-2.0.txt
+android	org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm	1.9.0	Apache-2.0	apache-2.0.txt
+android	org.jspecify:jspecify	1.0.0	Apache-2.0	apache-2.0.txt

@@ -1,0 +1,16 @@
+[package]
+name = "sb4-hd"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "The HD texture pack (texture keys and the DDS files the upscaled textures are stored in), texture packs in Dolphin's format, and texture dumps"
+
+[dependencies]
+xxhash-rust = { version = "0.8", features = ["xxh3", "xxh64"] }
+bcdec_rs = "0.2"
+png = "0.17"
+
+[dev-dependencies]
+# For the test that measures what reading a picture holds: PNGs written interlaced.
+flate2 = "1"
+crc32fast = "1"

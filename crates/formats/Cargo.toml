@@ -1,0 +1,17 @@
+[package]
+name = "sb4-formats"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Readers for the game's own file formats (archives, Yaz0, fonts, layouts, textures, sounds), shared by the launcher and the game"
+
+[features]
+# The encoders and file builders that the tests of this crate and of its users make test data with.
+test-support = ["sb4-assets/encode"]
+
+[dependencies]
+sb4-assets = { path = "../assets" }
+sb4-hd = { path = "../hd" }
+
+[dev-dependencies]
+sb4-assets = { path = "../assets", features = ["encode"] }

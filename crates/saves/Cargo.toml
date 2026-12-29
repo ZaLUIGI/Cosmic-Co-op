@@ -1,0 +1,6 @@
+[package]
+name = "sb4-saves"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "The player's saves: as many as wanted, each in a folder of its own"

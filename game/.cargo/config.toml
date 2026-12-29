@@ -1,0 +1,8 @@
+# Recompiled code leans on fused multiply-add and byte-swapping loads. On x86-64, v3 (Haswell /
+# Zen and newer) makes each of those a single instruction. On Apple Silicon both are native, and
+# apple-m1 is the oldest chip any Apple Silicon Mac has.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "target-cpu=apple-m1"]

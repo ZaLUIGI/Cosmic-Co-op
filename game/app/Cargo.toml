@@ -1,0 +1,30 @@
+[package]
+name = "sb4-game"
+version = "0.9.8"
+edition = "2024"
+
+[dependencies]
+sb4-code = { path = "../code/table" }
+sb4-runtime = { path = "../../crates/runtime" }
+sb4-dol = { path = "../../crates/dol" }
+sb4-hw = { path = "../../crates/hw" }
+sb4-interp = { path = "../../crates/interp" }
+sb4-hd = { path = "../../crates/hd" }
+sb4-formats = { path = "../../crates/formats" }
+sb4-render = { path = "../../crates/render" }
+sb4-input = { path = "../../crates/input" }
+sb4-look = { path = "../../crates/look" }
+sb4-settings = { path = "../../crates/settings" }
+sb4-saves = { path = "../../crates/saves" }
+sb4-audio = { path = "../../crates/audio" }
+sb4-coop = { path = "../../crates/coop" }
+sb4-cosmic-ui = { path = "../../crates/cosmic-ui" }
+sb4-disc = { path = "../../crates/disc" }
+sb4-presence = { path = "../../crates/presence" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+# SDL's signals in a headless run.
+sb4-sdl = { path = "../../crates/sdl" }

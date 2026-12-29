@@ -1,0 +1,26 @@
+[package]
+name = "sb4-xr"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "VR through OpenXR: finds the headset's runtime, and makes the session, its images, the frame loop and the controllers"
+
+[dependencies]
+sb4-input = { path = "../input" }
+sb4-settings = { path = "../settings" }
+# The runtime is loaded by this crate itself (see `loader`), so not by the openxr crate.
+openxr = { version = "0.23", default-features = false }
+ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Registry",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+# The runtime's library, opened through the system's loader.
+libloading = "0.8"

@@ -1,0 +1,18 @@
+# The game workspace: hand-written `app` plus the generated code crates under `code/`.
+# `code/` is produced by `sb4 recompile` from your own disc image and is never committed.
+# Run cargo from this folder so `.cargo/config.toml` applies.
+[workspace]
+resolver = "3"
+members = ["app", "android", "code/*"]
+# (`android` is the same program as a library: built by name, see its Cargo.toml.)
+default-members = ["app"]
+
+[profile.release]
+opt-level = 2
+debug = false
+incremental = false
+
+[profile.dev]
+opt-level = 1
+debug = false
+incremental = false

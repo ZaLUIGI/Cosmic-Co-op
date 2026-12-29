@@ -1,0 +1,16 @@
+# What the game's program needs of the code that `sb4 recompile` generates, with none of the game in
+# it: put in `game/code/table` where there is no copy of the game, to check that the program
+# compiles (CI does, for Linux and for Android). What it makes does not run. A player's build never
+# has it: `game/code` is generated there.
+[package]
+name = "sb4-code"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+doctest = false
+test = false
+
+[dependencies]
+sb4-runtime = { path = "../../../crates/runtime" }

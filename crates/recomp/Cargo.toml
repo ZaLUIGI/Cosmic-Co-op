@@ -1,0 +1,9 @@
+[package]
+name = "sb4-recomp"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+sb4-dol = { path = "../dol" }
+sb4-ppc = { path = "../ppc" }

@@ -1,0 +1,10 @@
+[package]
+name = "sb4-assets"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Readers for the game's containers (Yaz0, RARC, U8) and the textures stored in its files"
+
+[features]
+# Writers for the containers, for other crates' tests.
+encode = []

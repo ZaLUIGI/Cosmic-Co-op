@@ -1,0 +1,26 @@
+[package]
+name = "sb4-hw"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+sb4-runtime = { path = "../runtime" }
+sb4-disc = { path = "../disc" }
+sb4-gx = { path = "../gx" }
+sb4-hd = { path = "../hd" }
+sb4-audio = { path = "../audio" }
+sb4-perf = { path = "../perf" }
+# Riivolution's XML, for the mods turned on (`src/riivolution.rs`).
+roxmltree = "0.21"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time"] }
+
+[target.'cfg(unix)'.dependencies]
+# macOS and Linux: the player's time zone, and catching faults for the crash report.
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSProcessInfo", "NSString"] }

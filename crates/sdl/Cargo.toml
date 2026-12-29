@@ -1,0 +1,16 @@
+[package]
+name = "sb4-sdl"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "SDL 3, loaded while the program runs (never linked): the Linux build's window, sound and gamepads go through it"
+
+[features]
+# On Windows too, for a development build of the launcher (its feature `sdl-window`).
+windows = ["dep:libloading"]
+
+[target.'cfg(not(windows))'.dependencies]
+libloading = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+libloading = { version = "0.8", optional = true }

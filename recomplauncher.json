@@ -1,0 +1,100 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "FaceShip",
+  "repo": "tangerineturtle1/Faceship",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your copy of Super Mario Galaxy 2 (North America, Europe, Japan or Asia): an RVZ or WIA image made with Dolphin, an ISO, WBFS or CISO image (with the Wii's common key), or a folder Dolphin extracted it to.",
+      "role": "game",
+      "formats": [
+        { "type": "file", "extensions": ["rvz", "wia"] },
+        { "type": "file", "extensions": ["iso", "wbfs", "ciso"], "requires": ["key"] },
+        { "type": "folder" }
+      ],
+      "check": { "ids": ["SB4E01", "SB4P01", "SB4J01", "SB4W01"] }
+    },
+    {
+      "id": "key",
+      "label": "The Wii's common key, which an ISO, WBFS or CISO image needs: a 16-byte file, or 32 hex digits in a text file.",
+      "role": "key",
+      "formats": [{ "type": "file" }]
+    }
+  ],
+  "prepare": {
+    "program": ["FaceShip.exe", "FaceShip"],
+    "args": ["prepare", "--game={input:game}", "--common-key={input:key}", "--out={data}/FaceShip"],
+    "label": "Building FaceShip from your copy (about 15 minutes the first time)",
+    "done": ["{data}/faceship-built.txt"],
+    "keeps_copy": true,
+    "options": [
+      {
+        "id": "rust",
+        "label": "Rust",
+        "note": "FaceShip is built on this PC with Rust. Where Rust is missing or too old, setup installs or updates it with Rust's own installer, rustup (about 1.5 GB from rust-lang.org, for your user).",
+        "required": true,
+        "args": ["--accept-rust-license"],
+        "license": { "name": "Rust's licences (MIT and Apache 2.0)", "url": "https://www.rust-lang.org/policies/licenses" }
+      },
+      {
+        "id": "msvc",
+        "label": "Microsoft's C++ build tools",
+        "note": "On Windows the build needs Microsoft's C++ build tools. Where they are missing, setup installs them with Microsoft's own installer (about 5 GB from Microsoft; Windows asks you to allow it).",
+        "os": ["windows"],
+        "required": true,
+        "args": ["--accept-microsoft-license"],
+        "license": { "name": "Microsoft Software License Terms", "url": "https://visualstudio.microsoft.com/license-terms/" }
+      },
+      {
+        "id": "dlss",
+        "label": "NVIDIA DLSS",
+        "note": "DLSS upscaling, Ray Reconstruction and frame generation, from NVIDIA's GitHub (276 MB). While DLSS is on in the game, NVIDIA's driver updater runs at each start and contacts NVIDIA.",
+        "os": ["windows"],
+        "gpu": "nvidia",
+        "args": ["--dlss", "--accept-nvidia-license"],
+        "license": { "name": "NVIDIA RTX SDKs license", "url": "https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt" }
+      },
+      {
+        "id": "fsr",
+        "label": "AMD FSR (AMD's own library)",
+        "note": "AMD's own FSR 3.1 upscaler and FSR 3 frame generation, from AMD's GitHub (73 MB). They work on any graphics card; FSR 4, a neural network, comes with them for Radeon RX 6000 cards and newer. Without it, FSR is still there: the game carries its own FSR 3.1 passes.",
+        "os": ["windows"],
+        "args": ["--fsr", "--accept-amd-license"],
+        "license": { "name": "AMD FidelityFX SDK license", "url": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/docs/license.md" }
+      },
+      {
+        "id": "xess",
+        "label": "Intel XeSS",
+        "note": "XeSS upscaling, from Intel's GitHub (77 MB): best on Intel Arc, slower on other cards.",
+        "os": ["windows"],
+        "args": ["--xess", "--accept-intel-license"],
+        "license": { "name": "Intel Simplified Software License", "url": "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt" }
+      },
+      {
+        "id": "hd",
+        "label": "HD texture pack",
+        "note": "Every texture made four times as sharp on your graphics card: about 50 minutes more the first time.",
+        "default": false,
+        "args": ["--hd"]
+      }
+    ]
+  },
+  "start": {
+    "program": ["FaceShip.exe", "FaceShip"],
+    "args": ["play", "--out={data}/FaceShip"]
+  },
+  "saves": ["{data}/nand", "{data}/settings.toml"],
+  "folders": {
+    "game": [{ "path": "{data}/FaceShip/extracted" }],
+    "logs": [{ "path": "{data}/logs" }]
+  },
+  "actions": [
+    { "id": "logs", "label": "Logs", "help": "The game's log from its last two starts, for a bug report.", "open": "logs" }
+  ],
+  "system": {
+    "windows": { "version": "10", "graphics": { "vulkan": "1.3" } },
+    "linux": { "glibc": "2.39", "graphics": { "vulkan": "1.3" } },
+    "macos": {}
+  }
+}

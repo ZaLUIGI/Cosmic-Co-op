@@ -1,0 +1,1 @@
+FaceShip mod check: the game never reads this file.
