@@ -70,7 +70,6 @@ the new version. Your old folder and saves stay as they are.
 
 - The Linux version hasn't been tried on a real Linux PC by us yet. Tell us how it goes.
 - On one M1 Mac the game ran at about 20 FPS. We are looking into it.
-- Nobody has played the whole game in co-op from start to finish yet.
 
 ## Thank you
 
